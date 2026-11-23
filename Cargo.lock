@@ -1259,6 +1259,7 @@ dependencies = [
  "sha2",
  "similar",
  "sqlx",
+ "system-configuration",
  "tempfile",
  "thiserror 2.0.21",
  "time",

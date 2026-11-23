@@ -122,3 +122,6 @@ jobs:
 
       - name: Run platform Clippy
         run: cargo clippy --locked --package cursor-byok-desktop --all-targets -- -D warnings
+
+      - name: Test SQLite storage reclamation on the native host
+        run: cargo test --locked --package cursor-server --lib store::storage::

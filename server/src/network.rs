@@ -1,6 +1,10 @@
 //! Owns reusable outbound HTTP clients configured from persisted proxy settings.
 
-use std::{sync::Arc, time::Duration};
+use std::{
+    hash::{Hash, Hasher},
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 use tokio::sync::RwLock;
 
@@ -11,6 +15,21 @@ use crate::{
 
 const LOCAL_NO_PROXY: &str =
     "localhost,127.0.0.0/8,::1,10.0.0.0/8,172.16.0.0/12,192.168.0.0/16,169.254.0.0/16,fe80::/10";
+
+/// How often cached clients re-check the effective proxy configuration.
+///
+/// reqwest resolves the OS system proxy once when a `Client` is built and
+/// freezes it into the connector, so a running process never notices when a
+/// system-wide proxy is toggled (e.g. Clash on/off or a port change).
+const FINGERPRINT_CHECK_INTERVAL: Duration = Duration::from_secs(2);
+/// A dead local proxy or upstream node should fail quickly so Cursor can retry
+/// instead of showing a reconnecting state for the OS-level TCP timeout.
+const OUTBOUND_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
+/// Detect half-open proxy connections after sleep/wake before the next RPC.
+const OUTBOUND_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
+/// Drop stale pooled connections sooner; a long-lived pool otherwise reuses a
+/// connection the local proxy closed while the machine was suspended.
+const OUTBOUND_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
 
 #[derive(Clone)]
 pub struct NetworkClients {
@@ -23,6 +42,9 @@ struct ClientCache {
     default: Option<reqwest::Client>,
     cursor: Option<reqwest::Client>,
     provider: Option<(Duration, reqwest::Client)>,
+    /// Fingerprint of the proxy configuration the cached clients were built
+    /// with, and when it was last recomputed.
+    fingerprint: Option<(u64, Instant)>,
 }
 
 impl NetworkClients {
@@ -34,6 +56,7 @@ impl NetworkClients {
     }
 
     pub async fn default_client(&self) -> Result<reqwest::Client> {
+        self.invalidate_if_proxy_changed().await;
         if let Some(client) = self.cache.read().await.default.clone() {
             return Ok(client);
         }
@@ -47,6 +70,7 @@ impl NetworkClients {
     }
 
     pub async fn cursor_client(&self) -> Result<reqwest::Client> {
+        self.invalidate_if_proxy_changed().await;
         if let Some(client) = self.cache.read().await.cursor.clone() {
             return Ok(client);
         }
@@ -63,6 +87,7 @@ impl NetworkClients {
     }
 
     pub async fn provider_client(&self, timeout: Duration) -> Result<reqwest::Client> {
+        self.invalidate_if_proxy_changed().await;
         if let Some((_, client)) = self
             .cache
             .read()
@@ -92,13 +117,136 @@ impl NetworkClients {
     pub async fn invalidate(&self) {
         *self.cache.write().await = ClientCache::default();
     }
+
+    /// Drops cached clients when the effective proxy configuration changed
+    /// since they were built. Rate-limited to one fingerprint computation per
+    /// `FINGERPRINT_CHECK_INTERVAL`; read failures keep the current cache.
+    async fn invalidate_if_proxy_changed(&self) {
+        {
+            let cache = self.cache.read().await;
+            if let Some((_, checked_at)) = cache.fingerprint {
+                if checked_at.elapsed() < FINGERPRINT_CHECK_INTERVAL {
+                    return;
+                }
+            }
+        }
+        let Some(fingerprint) = proxy_fingerprint(&self.store).await else {
+            return;
+        };
+        let mut cache = self.cache.write().await;
+        match cache.fingerprint {
+            Some((cached, _)) if cached == fingerprint => {
+                cache.fingerprint = Some((fingerprint, Instant::now()));
+            }
+            previous => {
+                if previous.is_some() {
+                    tracing::info!("proxy configuration changed; rebuilding cached HTTP clients");
+                }
+                *cache = ClientCache {
+                    fingerprint: Some((fingerprint, Instant::now())),
+                    ..ClientCache::default()
+                };
+            }
+        }
+    }
+}
+
+/// Hashes everything that influences how outbound clients route requests:
+/// persisted custom proxy settings and, on macOS, the live system proxy.
+async fn proxy_fingerprint(store: &Store) -> Option<u64> {
+    let settings = store.proxy_settings_secret().await.ok()?;
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    settings.mode.is_custom().hash(&mut hasher);
+    if settings.mode.is_custom() {
+        settings.address.hash(&mut hasher);
+        settings.auth_enabled.hash(&mut hasher);
+        settings.username.hash(&mut hasher);
+        settings.password.hash(&mut hasher);
+    }
+    #[cfg(target_os = "macos")]
+    macos::hash_system_proxy(&mut hasher);
+    Some(hasher.finish())
+}
+
+#[cfg(target_os = "macos")]
+mod macos {
+    use std::hash::Hasher;
+
+    use system_configuration::core_foundation::base::CFType;
+    use system_configuration::core_foundation::dictionary::CFDictionary;
+    use system_configuration::core_foundation::number::CFNumber;
+    use system_configuration::core_foundation::string::{CFString, CFStringRef};
+    use system_configuration::dynamic_store::SCDynamicStoreBuilder;
+    use system_configuration::sys::schema_definitions::{
+        kSCPropNetProxiesHTTPEnable, kSCPropNetProxiesHTTPPort, kSCPropNetProxiesHTTPProxy,
+        kSCPropNetProxiesHTTPSEnable, kSCPropNetProxiesHTTPSPort, kSCPropNetProxiesHTTPSProxy,
+    };
+
+    pub fn hash_system_proxy(hasher: &mut impl Hasher) {
+        let Some(store) = SCDynamicStoreBuilder::new("cursor-byok").build() else {
+            return;
+        };
+        let Some(proxies) = store.get_proxies() else {
+            return;
+        };
+        unsafe {
+            hash_setting(
+                &proxies,
+                kSCPropNetProxiesHTTPEnable,
+                kSCPropNetProxiesHTTPProxy,
+                kSCPropNetProxiesHTTPPort,
+                hasher,
+            );
+            hash_setting(
+                &proxies,
+                kSCPropNetProxiesHTTPSEnable,
+                kSCPropNetProxiesHTTPSProxy,
+                kSCPropNetProxiesHTTPSPort,
+                hasher,
+            );
+        }
+    }
+
+    fn hash_setting(
+        proxies: &CFDictionary<CFString, CFType>,
+        enable_key: CFStringRef,
+        host_key: CFStringRef,
+        port_key: CFStringRef,
+        hasher: &mut impl Hasher,
+    ) {
+        let enabled = proxies
+            .find(enable_key)
+            .and_then(|flag| flag.downcast::<CFNumber>())
+            .and_then(|flag| flag.to_i32())
+            .unwrap_or(0);
+        hasher.write_i32(enabled);
+        if enabled == 1 {
+            if let Some(host) = proxies
+                .find(host_key)
+                .and_then(|host| host.downcast::<CFString>())
+            {
+                hasher.write(host.to_string().as_bytes());
+            }
+            if let Some(port) = proxies
+                .find(port_key)
+                .and_then(|port| port.downcast::<CFNumber>())
+                .and_then(|port| port.to_i32())
+            {
+                hasher.write_i32(port);
+            }
+        }
+    }
 }
 
 pub async fn client_builder(store: &Store) -> Result<reqwest::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
     // Use the platform TLS stack for compatibility with provider gateways that
     // only offer legacy TLS 1.2 cipher suites unsupported by rustls.
-    let mut builder = reqwest::Client::builder().use_native_tls();
+    let mut builder = reqwest::Client::builder()
+        .use_native_tls()
+        .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
+        .tcp_keepalive(OUTBOUND_TCP_KEEPALIVE)
+        .pool_idle_timeout(OUTBOUND_POOL_IDLE_TIMEOUT);
     if settings.mode.is_custom() {
         builder = builder.proxy(custom_proxy(&settings)?);
     }
@@ -111,7 +259,11 @@ pub async fn client(store: &Store) -> Result<reqwest::Client> {
 
 pub async fn blocking_client_builder(store: &Store) -> Result<reqwest::blocking::ClientBuilder> {
     let settings = store.proxy_settings_secret().await?;
-    let mut builder = reqwest::blocking::Client::builder().use_native_tls();
+    let mut builder = reqwest::blocking::Client::builder()
+        .use_native_tls()
+        .connect_timeout(OUTBOUND_CONNECT_TIMEOUT)
+        .tcp_keepalive(OUTBOUND_TCP_KEEPALIVE)
+        .pool_idle_timeout(OUTBOUND_POOL_IDLE_TIMEOUT);
     if settings.mode.is_custom() {
         builder = builder.proxy(custom_proxy(&settings)?);
     }
@@ -201,6 +353,31 @@ mod tests {
         assert!(reject_self_proxy("http://127.0.0.1:7890", 15721).is_ok());
         assert!(reject_self_proxy("http://192.168.1.2:15721", 15721).is_ok());
         assert!(reject_self_proxy("http://127.0.0.1:15721", 0).is_ok());
+    }
+
+    #[tokio::test]
+    async fn proxy_fingerprint_tracks_persisted_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("network.db").display()
+        ))
+        .await
+        .unwrap();
+        let baseline = proxy_fingerprint(&store).await.unwrap();
+        assert_eq!(baseline, proxy_fingerprint(&store).await.unwrap());
+
+        store
+            .set_proxy_settings(crate::store::ProxySettingsInput {
+                mode: ProxyMode::Custom,
+                address: "http://127.0.0.1:7890".into(),
+                auth_enabled: false,
+                username: String::new(),
+                password: None,
+            })
+            .await
+            .unwrap();
+        assert_ne!(baseline, proxy_fingerprint(&store).await.unwrap());
     }
 
     #[tokio::test]

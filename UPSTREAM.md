@@ -1,4 +1,42 @@
-<!-- Provenance for the Rust reimplementation and its compatibility fixtures. -->
+<!-- Provenance for this repository and for the Rust reimplementation with its compatibility fixtures. -->
+# cursor-byok upstream
+
+- Repository: https://github.com/hainuoli/cursor-byok
+- Baseline commit: `d06c85d16620bef63c43fd58408285fbc9fef0b9` (`v1.1.0`)
+- License: MIT
+
+This repository was cloned from the upstream at the baseline commit and is maintained independently. The upstream is the mainline of this repository: its `main` is merged as a whole. It is kept as the `upstream` remote so later changes can be compared and merged against the baseline:
+
+```bash
+git fetch upstream
+git log --oneline d06c85d..upstream/main   # upstream commits since the baseline
+git merge upstream/main                    # or cherry-pick individual commits
+```
+
+# ApexGP cursor-byok
+
+- Repository: https://github.com/ApexGP/cursor-byok
+- Ported from commit: `36571aca2f3ecdf8c73f105f905af5a94bc1ac74` (`apexgp` remote; later commits have not been reviewed)
+- License: MIT
+
+ApexGP maintains an independent fork of leookun/cursor-byok, the original project behind the upstream above. Its history is unrelated to this repository, so the following changes were ported by hand instead of merged:
+
+- `ba4e066`: reclaim SQLite space after clearing statistics.
+- `f86a89b`, `5423215`: outbound client timeouts, proxy-change detection, buffered-upstream timeout and retry, RunSSE disconnect grace, BidiAppend decode-failure capture (transport changes only).
+- `b090fb4`, `adca1f1`: removal of the built-in ads and promotions.
+- `b090fb4`, `781efc7`: stable model identities, the persisted default model, and the model card layout.
+
+Migrations ported from ApexGP are renumbered into the `1000+` range (ApexGP numbers the stable-identity migration `0010`). Upstream continues its own `0010`, `0011`, … sequence, and a database that applied a conflicting number can no longer be opened by the other build.
+
+ApexGP is a source of individual features and fixes only, never a merge target: it removed the plugin runtime and forces the legacy agent transport, so merging it as a whole would conflict and drop the plugins. Take commits one feature at a time and record each port in the list above:
+
+```bash
+git fetch --no-tags apexgp                    # its release numbers overlap ours
+git log --oneline <ported-from commit>..apexgp/main
+git merge-tree --write-tree --name-only --merge-base='<commit>^' HEAD <commit>   # preview; exit 1 = conflicts
+git cherry-pick -x <commit>
+```
+
 # Semble upstream
 
 - Repository: https://github.com/MinishLab/semble

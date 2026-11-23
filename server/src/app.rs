@@ -71,13 +71,17 @@ impl App {
             plugins.clone(),
             crate::config::managed_data_dir()?.join("rules"),
         );
+        api::cursor::bidi::configure_decode_failure_dir(
+            crate::config::managed_data_dir()?
+                .join("logs")
+                .join("bidi-decode-failures"),
+        );
         let control = control::ControlService::new(
             store.clone(),
             provider,
             plugin_runtime,
             plugins,
             clients.clone(),
-            config.app_version.clone(),
         )?;
         let harness = control.cursor_harness().clone();
         let mut router = api::router(registry.clone(), clients)?.merge(byok);

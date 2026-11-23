@@ -34,7 +34,6 @@
     "keepalive-for-react-router": "^5.0.7",
     "monaco-editor": "0.56.0",
     "react": "^19.3.1",
-    "react-css-marquee": "^1.0.1",
     "react-dom": "^19.3.1",
     "react-router-dom": "^7.18.5",
     "sortablejs": "^1.15.7",

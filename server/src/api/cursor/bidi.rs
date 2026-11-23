@@ -1,4 +1,6 @@
 //! Accepts ordered Cursor Bidi append requests and routes them by request_id.
+use std::{path::PathBuf, sync::OnceLock};
+
 use prost::Message;
 
 use crate::{
@@ -13,13 +15,36 @@ use crate::{
     Error, Result,
 };
 
+/// Directory that receives undecodable BidiAppend payloads. `App` configures it
+/// once at startup; while it is unset (tests, embedded use) nothing is written.
+static DECODE_FAILURE_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+pub(crate) fn configure_decode_failure_dir(dir: PathBuf) {
+    let _ = DECODE_FAILURE_DIR.set(dir);
+}
+
 pub struct DecodedAppend {
     pub request_id: String,
     pub seqno: i64,
+    pub payload_len: usize,
     pub message: agent::AgentClientMessage,
 }
 
 impl DecodedAppend {
+    pub fn summary_len(&self) -> Option<usize> {
+        let agent::agent_client_message::Message::RunRequest(request) =
+            self.message.message.as_ref()?
+        else {
+            return None;
+        };
+        request
+            .conversation_state
+            .as_ref()?
+            .summary
+            .as_ref()
+            .map(Vec::len)
+    }
+
     pub fn model_id(&self) -> Option<&str> {
         let agent::agent_client_message::Message::RunRequest(request) =
             self.message.message.as_ref()?
@@ -109,7 +134,9 @@ impl DecodedAppend {
             "conversation_history_images": history_images,
             "root_message_count": state.map_or(0, |state| state.root_prompt_messages_json.len()),
             "turn_count": state.map_or(0, |state| state.turns.len()),
+            "summary_bytes": state.and_then(|state| state.summary.as_ref().map(Vec::len)),
             "prefetched_blob_count": request.pre_fetched_blobs.len(),
+            "payload_bytes": self.payload_len,
         })
     }
 }
@@ -161,12 +188,13 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
         .filter(|id| !id.is_empty())
         .ok_or_else(|| Error::Protocol("BidiAppend request_id is required".into()))?;
     // Cursor sends the same protobuf as either raw bytes or hex.
-    let message = match (request.data.is_empty(), request.data_binary.is_empty()) {
-        (true, false) => agent::AgentClientMessage::decode(request.data_binary.as_slice())?,
+    let decoded_hex;
+    let payload: &[u8] = match (request.data.is_empty(), request.data_binary.is_empty()) {
+        (true, false) => request.data_binary.as_slice(),
         (false, true) => {
-            let payload = hex::decode(&request.data)
+            decoded_hex = hex::decode(&request.data)
                 .map_err(|error| Error::Protocol(format!("invalid BidiAppend hex: {error}")))?;
-            agent::AgentClientMessage::decode(payload.as_slice())?
+            decoded_hex.as_slice()
         }
         (true, true) => {
             return Err(Error::Protocol(
@@ -179,11 +207,69 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
             ));
         }
     };
+    let message = match agent::AgentClientMessage::decode(payload) {
+        Ok(message) => message,
+        Err(error) => {
+            match capture_decode_failure(request_id, request.append_seqno, payload) {
+                Ok(path) => tracing::warn!(
+                    request_id,
+                    seqno = request.append_seqno,
+                    bytes = payload.len(),
+                    path = %path.display(),
+                    %error,
+                    "BidiAppend decode failed; saved raw payload"
+                ),
+                Err(capture_error) => tracing::warn!(
+                    request_id,
+                    seqno = request.append_seqno,
+                    bytes = payload.len(),
+                    %capture_error,
+                    %error,
+                    "BidiAppend decode failed; could not save raw payload"
+                ),
+            }
+            return Err(Error::Protocol(format!(
+                "decoding AgentClientMessage: {error}"
+            )));
+        }
+    };
     Ok(DecodedAppend {
         request_id: request_id.into(),
         seqno: request.append_seqno,
+        payload_len: payload.len(),
         message,
     })
+}
+
+fn capture_decode_failure(
+    request_id: &str,
+    seqno: i64,
+    payload: &[u8],
+) -> std::io::Result<PathBuf> {
+    const MAX_CAPTURED_BYTES: usize = 8 * 1024 * 1024;
+    if payload.len() > MAX_CAPTURED_BYTES {
+        return Err(std::io::Error::other("payload exceeds capture limit"));
+    }
+    let base = DECODE_FAILURE_DIR.get().ok_or_else(|| {
+        std::io::Error::other("decode-failure capture directory is not configured")
+    })?;
+    let safe_request_id = request_id
+        .chars()
+        .map(|character| {
+            if character.is_ascii_alphanumeric() || character == '-' {
+                character
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    let path = base.join(format!(
+        "{}-{safe_request_id}-seq{seqno}.bin",
+        chrono::Utc::now().format("%Y%m%dT%H%M%S%.3fZ")
+    ));
+    std::fs::create_dir_all(base)?;
+    std::fs::write(&path, payload)?;
+    Ok(path)
 }
 
 pub async fn append(
