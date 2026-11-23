@@ -92,22 +92,26 @@ class FakeOss:
             def respond(self):
                 key = unquote(self.path.split("?", 1)[0]).removeprefix("/cursor-byok/")
                 length = int(self.headers.get("Content-Length") or 0)
-                self.rfile.read(length)
+                body = self.rfile.read(length)
                 outer.requests.append((self.command, key, self.headers.get("Cache-Control")))
                 if self.command == "PUT":
-                    outer.objects[key] = {"Cache-Control": self.headers.get("Cache-Control")}
+                    # Like OSS, a plain upload is identified by the MD5 of its content.
+                    outer.objects[key] = {
+                        "Cache-Control": self.headers.get("Cache-Control"),
+                        "md5": hashlib.md5(body).hexdigest(),
+                    }
                     status = 200
                 elif self.command == "GET":
                     status = outer.status_for_get if key in outer.objects else 404
                 else:
                     status = 200 if key in outer.objects else 404
-                body = json.dumps({"version": "1.2.3"}).encode() if self.command == "GET" and status == 200 else b""
+                payload = json.dumps({"version": "1.2.3"}).encode() if self.command == "GET" and status == 200 else b""
                 self.send_response(status)
-                self.send_header("ETag", '"etag"')
+                self.send_header("ETag", f'"{outer.objects.get(key, {}).get("md5", "missing")}"')
                 self.send_header("x-oss-request-id", "test")
-                self.send_header("Content-Length", str(len(body)))
+                self.send_header("Content-Length", str(len(payload)))
                 self.end_headers()
-                self.wfile.write(body)
+                self.wfile.write(payload)
 
             do_PUT = do_HEAD = do_GET = respond
 
@@ -118,6 +122,13 @@ class FakeOss:
 
     def bucket(self):
         return oss2.Bucket(oss2.Auth("key-id", "key-secret"), self.channel.endpoint, self.channel.bucket)
+
+    def store(self, key: str, content: bytes) -> None:
+        """Pretend an object was already published, as an earlier part would leave it."""
+        self.objects[key] = {"Cache-Control": release.IMMUTABLE, "md5": hashlib.md5(content).hexdigest()}
+
+    def uploads(self) -> list[tuple[str, str]]:
+        return [(method, key) for method, key, _ in self.requests if method == "PUT"]
 
     def close(self):
         self.server.shutdown()
@@ -576,18 +587,58 @@ class PublishTests(ReleaseTestCase):
         self.publish()
         self.assertIn(self.oss.channel.base_url, (self.stage / "latest.json").read_text())
 
-    def test_publish_never_replaces_a_version_that_is_already_on_oss(self):
+    def test_publish_skips_an_artifact_that_was_already_uploaded_unchanged(self):
+        # macOS may be published first and Windows later; re-publishing must not
+        # re-upload what is already there, byte for byte.
         self.staged()
-        self.oss.objects[f"1.2.3/{WINDOWS_ARTIFACT}"] = {}
-        with self.assertRaisesRegex(release.ReleaseError, "already holds version 1.2.3"):
-            self.publish()
-        self.assertEqual([method for method, _, _ in self.oss.requests], ["HEAD"] * 5)
+        zip_key = f"1.2.3/{WINDOWS_ARTIFACT}"
+        self.oss.store(zip_key, (self.version_dir / WINDOWS_ARTIFACT).read_bytes())
+        self.publish()
+        self.assertNotIn(("PUT", zip_key), self.oss.uploads())
+        self.assertIn(("PUT", f"1.2.3/{MACOS_ARTIFACT}"), self.oss.uploads())
+        self.assertIn(f"unchanged {self.oss.channel.base_url}/{zip_key}", self.stdout.getvalue())
+        self.assertIn("verified 7 public objects", self.stdout.getvalue())
 
-    def test_publish_force_replaces_an_existing_version(self):
+    def test_publish_in_parts_leaves_the_other_platforms_manifest_untouched(self):
+        # The second part, staged on its own: only this platform's manifest is rewritten.
+        self.stage_windows()
+        earlier = b'{"version": "1.2.3", "platforms": {"darwin-aarch64": {}}}'
+        self.oss.store("latest.json", earlier)
+        self.publish()
+        self.assertEqual(
+            self.oss.uploads(),
+            [("PUT", "portable-latest.json"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}.sig")],
+        )
+        self.assertEqual(self.oss.objects["latest.json"]["md5"], hashlib.md5(earlier).hexdigest())
+
+    def test_publish_never_replaces_a_published_artifact_that_differs(self):
         self.staged()
-        self.oss.objects[f"1.2.3/{WINDOWS_ARTIFACT}"] = {}
+        self.oss.store(f"1.2.3/{WINDOWS_ARTIFACT}", b"an earlier, different build")
+        with self.assertRaisesRegex(release.ReleaseError, "already holds a different 1.2.3/" + WINDOWS_ARTIFACT):
+            self.publish()
+        self.assertEqual(self.oss.uploads(), [])
+
+    def test_publish_force_replaces_a_differing_artifact(self):
+        self.staged()
+        self.oss.store(f"1.2.3/{WINDOWS_ARTIFACT}", b"an earlier, different build")
         self.publish(force=True)
-        self.assertEqual(self.oss.requests[0][:2], ("PUT", "latest.json"))
+        self.assertEqual(len(self.oss.uploads()), 7)
+
+    def test_an_oss_error_is_reported_without_a_traceback(self):
+        self.staged()
+
+        def denied(*args, **options):
+            raise oss2.exceptions.AccessDenied(
+                403,
+                {},
+                b"",
+                {"Code": "AccessDenied", "Message": "no right", "RequestId": "r"},
+            )
+
+        bucket = mock.Mock()
+        bucket.object_exists.side_effect = denied
+        with self.assertRaisesRegex(release.ReleaseError, r"OSS rejected the request .*AccessDenied.*no right"):
+            release.publish(self.stage, channel=self.oss.channel, bucket=bucket)
 
     def test_publish_fails_when_the_bucket_is_not_publicly_readable(self):
         self.staged()
@@ -603,6 +654,21 @@ class OpenBucketTests(ReleaseTestCase):
         with mock.patch.dict("os.environ", environment, clear=True):
             with self.assertRaisesRegex(release.ReleaseError, "OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET"):
                 release.open_bucket(channel)
+
+    @unittest.skipUnless(oss2, "oss2 is not installed")
+    def test_the_bucket_targets_the_channel_with_the_right_kind_of_credentials(self):
+        channel = release.Channel("cursor-byok", "https://oss-cn-guangzhou.aliyuncs.com", BASE_URL)
+        with mock.patch.dict("os.environ", {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "secret"}, clear=True):
+            bucket = release.open_bucket(channel)
+            self.assertIsInstance(bucket.auth, oss2.Auth)
+        with mock.patch.dict(
+            "os.environ",
+            {"OSS_ACCESS_KEY_ID": "id", "OSS_ACCESS_KEY_SECRET": "secret", "OSS_SESSION_TOKEN": "token"},
+            clear=True,
+        ):
+            self.assertIsInstance(release.open_bucket(channel).auth, oss2.StsAuth)
+        self.assertEqual(bucket.bucket_name, "cursor-byok")
+        self.assertEqual(bucket.endpoint, "https://oss-cn-guangzhou.aliyuncs.com")
 
 
 class CommandLineTests(ReleaseTestCase):

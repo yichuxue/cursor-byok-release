@@ -71,6 +71,8 @@ pip3 install oss2 cryptography
 
    这两步都会先根据暂存的产物重新生成 `latest.json` 和 `portable-latest.json`，并用应用里的公钥验证每个包的签名；签名对不上就直接停下。上传完成后，工具会以匿名方式把每个文件读一遍，确认公开可访问。
 
+**macOS 和 Windows 可以分两次发布。** 比如先在这台 Mac 上发 macOS 部分，等 Windows 的文件到了再发剩下的。每次都是同一条 `make release-publish`：同一个版本下，已经在 OSS 上且内容没变的文件会被跳过，只上传新文件。Windows 的 exe 和安装包必须拿回持有私钥的 Mac 上签名（上一节的第 3 步），因为私钥不应该拷到别的机器。
+
 三个 `make` 命令背后都是 `support/release/release.py`，它每做一步会打印一行以 `==>` 开头的进度。
 
 `make release-macos` 和 `make release-windows` 从环境变量 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读取私钥口令，不会弹出来询问。密钥没有口令就什么都不用设；有口令的话，运行前先执行 `export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...`。
@@ -94,7 +96,7 @@ oss://cursor-byok/
 
 ## 注意
 
-- **同一版本不能发布两次。** 工具发现 OSS 上已有这个版本会拒绝，避免缓存里的旧文件和新文件不一致。
+- **已经发出去的文件不能换掉。** 客户端会长期缓存一个版本的文件，所以工具只在 OSS 上没有这个文件、或者内容和线上一模一样时才上传；内容不一样会拒绝。确实要换就升版本号，`--force` 只留给还没被任何人下载过的特殊情况。
 - **更新地址和公钥是构建时写进应用的。** 改动之后必须重新构建，并让已安装的客户端重装一次，之后的自动更新才走新地址。
 - **macOS 包没有经过 Apple 公证**，首次打开需要在系统设置里放行；这一点和上游一样。
-- Intel Mac 需要加 `MACOS_TARGET=x86_64-apple-darwin MACOS_PLATFORM=darwin-x86_64`，这条路径还没有实际跑过。
+- Intel Mac 需要加 `MACOS_TARGET=x86_64-apple-darwin`，这条路径还没有实际跑过。

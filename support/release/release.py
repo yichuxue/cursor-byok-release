@@ -408,12 +408,23 @@ def open_bucket(channel: Channel):
             "set OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET to a RAM user "
             "that may write to this bucket"
         )
-    auth = oss2.Auth(key_id, secret, os.environ.get("OSS_SESSION_TOKEN"))
+    token = os.environ.get("OSS_SESSION_TOKEN")
+    # StsAuth is the only one of the two that carries a session token.
+    auth = oss2.StsAuth(key_id, secret, token) if token else oss2.Auth(key_id, secret)
     return oss2.Bucket(auth, channel.endpoint, channel.bucket)
 
 
 def content_type(path: Path) -> str:
     return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def file_md5(path: Path) -> str:
+    """MD5 of a file, which is what OSS reports as the ETag of an uploaded object."""
+    digest = hashlib.md5()
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
 
 
 def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) -> None:
@@ -447,32 +458,53 @@ def publish(
     bucket=None,
     open_url=urllib.request.urlopen,
 ) -> None:
+    """Upload a staged release. It may be uploaded in parts: an artifact already on
+    OSS with the same content is skipped, so macOS and Windows can be published
+    separately. An artifact that differs is never replaced, because clients cache
+    a version's artifacts forever; ``force`` overrides that."""
     channel = channel or load_channel()
     version = app_version()
     write_manifests(stage, channel.base_url, updater_public_key(), version)
     uploads = plan_uploads(stage, version, channel.base_url)
     bucket = bucket or open_bucket(channel)
-    if not force:
-        existing = [
-            upload.key
-            for upload in uploads
-            if upload.key not in MANIFESTS and bucket.object_exists(upload.key)
-        ]
-        if existing:
+    try:
+        unchanged, conflicts = [], []
+        for upload in uploads:
+            if upload.key in MANIFESTS or not bucket.object_exists(upload.key):
+                continue
+            if bucket.head_object(upload.key).etag.strip('"') == file_md5(upload.path):
+                unchanged.append(upload.key)
+            else:
+                conflicts.append(upload.key)
+        if conflicts and not force:
             raise ReleaseError(
-                f"{channel.bucket} already holds version {version} ({len(existing)} objects); "
-                "bump the version, or pass --force to replace it"
+                f"{channel.bucket} already holds a different {', '.join(conflicts)} for "
+                f"version {version}; a published version is never replaced. "
+                "Bump the version, or pass --force to replace it"
             )
-    for upload in uploads:
-        bucket.put_object_from_file(
-            upload.key,
-            str(upload.path),
-            headers={
-                "Cache-Control": upload.cache_control,
-                "Content-Type": content_type(upload.path),
-            },
-        )
-        print(f"uploaded {channel.base_url}/{upload.key}")
+        for upload in uploads:
+            url = f"{channel.base_url}/{upload.key}"
+            if upload.key in unchanged:
+                print(f"unchanged {url}")
+                continue
+            bucket.put_object_from_file(
+                upload.key,
+                str(upload.path),
+                headers={
+                    "Cache-Control": upload.cache_control,
+                    "Content-Type": content_type(upload.path),
+                },
+            )
+            print(f"uploaded {url}")
+    except Exception as error:
+        # oss2 raises its own exception hierarchy; surface it without a traceback.
+        if error.__class__.__module__.startswith("oss2"):
+            raise ReleaseError(
+                f"OSS rejected the request "
+                f"({getattr(error, 'status', '?')} {getattr(error, 'code', '') or type(error).__name__}): "
+                f"{getattr(error, 'message', '') or error}"
+            ) from error
+        raise
     verify_public(channel, uploads, open_url)
 
 
@@ -506,7 +538,11 @@ def main(argv=None) -> int:
 
     upload = commands.add_parser("publish", help="upload a staged release and verify it")
     upload.add_argument("--dir", type=Path, default=STAGE)
-    upload.add_argument("--force", action="store_true", help="replace objects already stored under this version")
+    upload.add_argument(
+        "--force",
+        action="store_true",
+        help="replace published artifacts whose content differs from the staged files",
+    )
 
     args = parser.parse_args(argv)
     try:
