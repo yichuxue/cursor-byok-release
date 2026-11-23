@@ -1,0 +1,100 @@
+# 发布到自己的更新渠道
+
+更新包放在阿里云 OSS 上，应用内置的更新地址指向它。每次发布的流程是：构建并签名 → 暂存 → 生成清单 → 上传并验证。
+
+```
+Mac（持有私钥）                                     Windows（不接触私钥）
+├── make release-macos   构建并签名 macOS 更新包      └── 构建 exe 和安装包，拷回 Mac
+├── make release-windows 打包 Windows 更新包并签名
+└── make release-publish 生成清单、上传、匿名读回验证
+```
+
+## 一次性准备
+
+### 签名密钥
+
+在 Mac 上执行，会要求输入并确认一个口令：
+
+```bash
+mkdir -p ~/.config/cursor-byok && chmod 700 ~/.config/cursor-byok
+npm --prefix apps/desktop exec tauri -- signer generate -w ~/.config/cursor-byok/updater-private.key
+```
+
+- 私钥文件全文和口令存一份到密码管理器。丢了它们，就再也无法给已安装的客户端发更新。
+- 公钥写在 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。运行 `python3 support/release/release.py keycheck`，不一致时它会直接打印应该填的值。
+- 不想要口令的话，在命令里加 `--ci`，生成不带口令的密钥，之后构建时不需要再输入任何东西。
+- 私钥不要放进仓库目录、聊天记录或阿里云。这个目录里有 AI 代理在读写文件。
+
+### OSS
+
+1. 新建 bucket `cursor-byok`（华南1 广州）。新 bucket 默认开启"阻止公共访问"，它优先于读写权限：先在 bucket 的"权限控制"里把它关掉，再把读写权限设为**公共读**。只改读写权限的话，匿名访问仍然返回 403。bucket 里只有公开的安装包。
+2. 建一个 RAM 用户，只授予这个 bucket 的读写权限，为它创建 AccessKey。
+3. bucket 名和地域决定了应用里的更新地址：`tauri.conf.json` 的 `plugins.updater.endpoints` 和 `apps/desktop/src-tauri/src/update/mod.rs` 里的 `PORTABLE_UPDATE_ENDPOINT`。换 bucket 或地域时两处一起改。
+
+### 上传用的凭据和依赖
+
+AccessKey 通过环境变量提供，不写进任何文件：
+
+```bash
+export OSS_ACCESS_KEY_ID=...
+export OSS_ACCESS_KEY_SECRET=...
+pip3 install oss2 cryptography
+```
+
+`oss2` 用于上传，`cryptography` 用于在生成清单前验证签名。
+
+## 每次发布
+
+1. **改版本号并写发布说明。** `apps/desktop/package.json`、`package-lock.json`（两处）、`src-tauri/Cargo.toml`、`tauri.conf.json`、`Cargo.lock` 里的桌面版本保持一致，并新建 `.github/release-notes/<版本>.md`，首行是 `# Cursor BYOK v<版本>`。这份文件的内容会作为更新说明写进清单。版本号只能递增。
+2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `tauri.conf.json` 里的公钥是同一对，再构建、签名，结果暂存到 `target/publish/<版本>/`。
+3. **Windows。** 在 Windows 上构建，这一步不需要私钥：
+
+   ```bat
+   cd apps/desktop
+   npm ci
+   npm run tauri:build -- --bundles nsis --config ../../support/release/windows-build.json
+   ```
+
+   把 `target\release\cursor-byok-desktop.exe` 和 `target\release\bundle\nsis\*-setup.exe` 拷回 Mac，然后执行：
+
+   ```bash
+   make release-windows WINDOWS_EXE=/path/cursor-byok-desktop.exe WINDOWS_SETUP=/path/to/setup.exe
+   ```
+
+   它会把 exe 和两个许可文件打成 zip，并在 Mac 上签名。
+4. **发布。** 先看会上传什么，再正式上传：
+
+   ```bash
+   python3 support/release/release.py plan --dir target/publish
+   make release-publish
+   ```
+
+   这两步都会先根据暂存的产物重新生成 `latest.json` 和 `portable-latest.json`，并用应用里的公钥验证每个包的签名；签名对不上就直接停下。上传完成后，工具会以匿名方式把每个文件读一遍，确认公开可访问。
+
+三个 `make` 命令背后都是 `support/release/release.py`，它每做一步会打印一行以 `==>` 开头的进度。
+
+`make release-macos` 和 `make release-windows` 从环境变量 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读取私钥口令，不会弹出来询问。密钥没有口令就什么都不用设；有口令的话，运行前先执行 `export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...`。
+
+DMG 的生成要用到桌面会话（Finder 负责摆放图标），在终端里正常运行即可；在没有桌面的环境下可以加 `MACOS_INSTALLER=` 跳过 DMG，只生成更新包。
+
+## OSS 上的结构
+
+```
+oss://cursor-byok/
+├── latest.json                               # macOS 更新清单；地址固定，每次不缓存
+├── portable-latest.json                      # Windows 更新清单；地址固定，每次不缓存
+└── <版本>/                                    # 发布后不再变化，长期缓存
+    ├── cursor-byok-<版本>-macos-aarch64.app.tar.gz
+    ├── cursor-byok-<版本>-macos-aarch64.app.tar.gz.sig
+    ├── cursor-byok-<版本>-macos-arm64.dmg
+    ├── cursor-byok-<版本>-windows-amd64.zip
+    ├── cursor-byok-<版本>-windows-amd64.zip.sig
+    └── cursor-byok-<版本>-windows-x64-setup.exe
+```
+
+## 注意
+
+- **同一版本不能发布两次。** 工具发现 OSS 上已有这个版本会拒绝，避免缓存里的旧文件和新文件不一致。
+- **更新地址和公钥是构建时写进应用的。** 改动之后必须重新构建，并让已安装的客户端重装一次，之后的自动更新才走新地址。
+- **macOS 包没有经过 Apple 公证**，首次打开需要在系统设置里放行；这一点和上游一样。
+- Intel Mac 需要加 `MACOS_TARGET=x86_64-apple-darwin MACOS_PLATFORM=darwin-x86_64`，这条路径还没有实际跑过。

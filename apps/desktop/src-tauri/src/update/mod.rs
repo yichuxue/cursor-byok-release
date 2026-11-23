@@ -21,7 +21,7 @@ mod replacement;
 
 #[cfg(target_os = "windows")]
 const PORTABLE_UPDATE_ENDPOINT: &str =
-    "https://github.com/hainuoli/cursor-byok/releases/latest/download/portable-latest.json";
+    "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/portable-latest.json";
 #[cfg(any(target_os = "windows", test))]
 const WINDOWS_PAYLOAD_NAME: &str = "cursor-byok-desktop.exe";
 

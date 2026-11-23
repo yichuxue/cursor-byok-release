@@ -26,15 +26,21 @@ for (const [name, actual] of Object.entries({
   assert.equal(actual, version, `${name} version must match ${version}`);
 }
 
-const repository = desktop.repository.url
-  .replace(/^git\+https:\/\/github\.com\//, "")
-  .replace(/\.git$/, "");
-assert.match(repository, /^[\w.-]+\/[\w.-]+$/, "invalid project repository");
-const releases = `https://github.com/${repository}/releases/latest/download`;
-assert.deepEqual(tauri.plugins.updater.endpoints, [`${releases}/latest.json`]);
+// Updates are served from the OSS release channel described in RELEASING.md.
+const endpoints = tauri.plugins.updater.endpoints;
+assert.equal(endpoints.length, 1, "exactly one updater endpoint is required");
+const endpoint = new URL(endpoints[0]);
+assert.equal(endpoint.protocol, "https:", "updater endpoint must use HTTPS");
+assert.equal(endpoint.pathname, "/latest.json", "updater endpoint must point at /latest.json");
+assert.equal(
+  endpoint.username + endpoint.password + endpoint.search + endpoint.hash,
+  "",
+  "updater endpoint must be a plain URL",
+);
+const channel = `${endpoint.protocol}//${endpoint.host}`;
 assert.ok(
-  read("apps/desktop/src-tauri/src/update/mod.rs").includes(`"${releases}/portable-latest.json"`),
-  "Windows updater must use the project repository",
+  read("apps/desktop/src-tauri/src/update/mod.rs").includes(`"${channel}/portable-latest.json"`),
+  "Windows updater must use the same release channel",
 );
 const publicKey = Buffer.from(tauri.plugins.updater.pubkey, "base64").toString("utf8");
 assert.match(publicKey, /^untrusted comment: .+\n[\w+/=]+\s*$/, "invalid updater public key");
@@ -52,4 +58,4 @@ if (args.length) {
   assert.equal(args[0], "--tag");
   assert.equal(args[1], `v${version}`, "release tag must match the desktop version");
 }
-console.log(`Release configuration verified: ${repository} v${version} (${fileURLToPath(root)})`);
+console.log(`Release configuration verified: ${channel} v${version} (${fileURLToPath(root)})`);

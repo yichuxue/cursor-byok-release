@@ -1,19 +1,19 @@
 ---
 name: release
-description: Prepare, authorize, publish, troubleshoot, and verify Cursor BYOK desktop GitHub Releases. Use for version bumps, release tags, GitHub Actions release runs, updater manifests, signing, or release-readiness checks.
+description: Prepare, authorize, publish, and verify Cursor BYOK desktop releases on the self-hosted Aliyun OSS update channel. Use for version bumps, updater signing, release manifests, or release-readiness checks.
 ---
 
 # Desktop release
 
-Release through `.github/workflows/release.yml` in `hainuoli/cursor-byok`. The independent release series starts at `1.0.0`.
+Releases are signed on the maintainer's Mac and published to Aliyun OSS; `.github/workflows/release.yml` is the upstream's GitHub flow and is not used here. `RELEASING.md` is the step-by-step procedure and `support/release/release.py` is the tool that the `make release-*` targets call (`keycheck`, `build-macos`, `build-windows`, `plan`, `publish`).
 
 ## Publication authority
 
-- The maintainer, GitHub user `hainuoli`, authorizes releases. Verify the authenticated account before publication.
-- Require an explicit instruction to publish before pushing a `v*` tag, rerunning a release workflow, or publishing or editing a GitHub Release. Preparing a commit or configuring the repository does not authorize publication.
-- Ordinary pushes to `main` run CI only. Release tags must point to commits contained in `origin/main`.
-- Never print or commit `.tauri/cursor-byok.key`. Upload it only to this repository's `TAURI_SIGNING_PRIVATE_KEY` Actions secret when the maintainer authorizes signing-secret configuration. Preserve a secure backup of the key: changing it breaks updates for installed clients.
-- Never delete, replace, or move an existing tag or published Release without separate explicit authorization. Diagnose a failed release before requesting another live attempt.
+- The repository owner authorizes releases. Require an explicit instruction before `make release-publish` or any other write to the bucket. Preparing a commit, staging artifacts, or running `make release-macos` does not authorize publication.
+- Never republish an existing version. `release.py publish` refuses to replace a version already on OSS; pass `--force` only on an explicit instruction.
+- Never print, copy, or commit the updater private key (`~/.config/cursor-byok/updater-private.key`) or its password, and do not read the key file. Build and signing steps take the key from `UPDATER_KEY` and its password, if any, from `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`; nothing prompts for it. When a password is needed and is not in the environment, hand the command to the maintainer to run.
+- OSS credentials come from `OSS_ACCESS_KEY_ID` and `OSS_ACCESS_KEY_SECRET`. Never place them in a file in this repository.
+- Updater signing is distinct from Apple code signing and Windows code signing. The build is ad-hoc signed and not notarized; do not claim platform trust that was not configured and verified.
 
 ## Release inputs
 
@@ -27,30 +27,25 @@ cursor-byok/
 │   ├── package-lock.json                 # Frontend lock and root package versions
 │   └── src-tauri/
 │       ├── Cargo.toml                    # Desktop Rust package version
-│       └── tauri.conf.json               # App version, updater endpoint and public key
-├── protocols/cursor/
-│   ├── agent_v1.proto                    # Agent protocol build input
-│   └── aiserver_v1.proto                 # Validated transport wire contracts
-└── .github/workflows/release.yml         # Tagged multi-platform build and publication
+│       ├── tauri.conf.json               # App version, updater endpoint and public key
+│       └── src/update/mod.rs             # Windows portable manifest endpoint
+└── .github/release-notes/<version>.md    # First line "# Cursor BYOK v<version>"; becomes the update notes
 ```
 
-Use stable SemVer tags, `vMAJOR.MINOR.PATCH`. Never republish an existing version. The updater resolves GitHub's `/releases/latest/download/` path, so releases must be normal Latest releases with `prerelease: false`.
+Use stable SemVer, `MAJOR.MINOR.PATCH`, and never republish a version. The updater channel is `plugins.updater.endpoints` in `tauri.conf.json`: an OSS default-domain HTTPS URL ending in `/latest.json`. `src/update/mod.rs` must name the same channel for `portable-latest.json`. Both are baked into the app at build time, so changing them requires a rebuild and one manual reinstall.
 
 ## Prepare and validate
 
-1. Inspect local changes and `origin/main`. Preserve unrelated work and confirm the intended tag and Release do not exist.
-2. Update the version in the five files above, including both frontend lockfile version fields.
-3. Confirm `tauri.conf.json` uses this repository's updater endpoint and the public key matching the private key in `TAURI_SIGNING_PRIVATE_KEY`. The password secret must be absent when the key has no password.
-4. Run `make check`, then `npm --prefix apps/desktop run tauri:build -- --debug --no-bundle`. `check-release.mjs` verifies versions, endpoints, licenses, and protocol inputs; the workflow runs CI again before building release artifacts.
-5. Validate the workflow and inspect the staged files. Keep `.tauri/` out of Git. Desktop resources and Docker images must include `LICENSE` and `THIRD-PARTY-LICENSES.md`.
+1. Inspect local changes and preserve unrelated work.
+2. Update the version in the files above and write the release notes.
+3. Run `python3 support/release/release.py keycheck` and confirm the local key matches the shipped public key.
+4. Run `make check`. `check-release.mjs` verifies versions, the updater channel, licenses, and protocol inputs.
 
 ## Publish and verify
 
-After publication is explicitly authorized:
+After publication is explicitly authorized, follow `RELEASING.md`:
 
-1. Push the reviewed commit to `main` and wait for CI to pass.
-2. Create and push only its matching version tag. Follow the triggered release run; stop and diagnose on failure.
-3. Confirm the published release is Latest and contains signed Tauri updater artifacts and `latest.json` for all four targets: `darwin-aarch64`, `darwin-x86_64`, `linux-x86_64`, and `windows-x86_64`.
-4. Confirm the Windows portable ZIP contains `cursor-byok-desktop.exe`, `LICENSE`, and `THIRD-PARTY-LICENSES.md`, with its signature and `portable-latest.json`. The current Windows client uses this signed portable update path.
-5. Verify updater URLs refer to public assets in this release. No legacy `update.json` or archives are generated for retired clients.
-6. Report the run and Release URLs. Updater signing is distinct from Apple code signing/notarization and Windows code signing; do not claim platform trust that was not configured and verified.
+1. `make release-macos` builds and signs the macOS updater bundle on the maintainer's Mac.
+2. `make release-windows WINDOWS_EXE=... [WINDOWS_SETUP=...]` packages an executable built on Windows and signs it on the Mac, so the key never leaves the Mac.
+3. `python3 support/release/release.py plan --dir target/publish` regenerates the manifests from the staged artifacts, verifying every signature against the shipped public key, and shows exactly what will be uploaded. Review it with the maintainer.
+4. `make release-publish` does the same and then uploads, then fetches every object anonymously. Report the two manifest URLs and the verified object count. If the anonymous check fails with HTTP 403, the bucket is not public-read or still has block public access on.

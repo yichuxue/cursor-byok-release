@@ -1,0 +1,533 @@
+#!/usr/bin/env python3
+"""Builds and publishes desktop releases for the OSS update channel.
+
+The channel (bucket, endpoint, base URL) is read from
+apps/desktop/src-tauri/tauri.conf.json, so the app and the publisher always agree
+on it. Credentials come from OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET; nothing
+secret is kept in this repository. Publishing needs the oss2 package and every
+manifest is checked with the cryptography package. RELEASING.md describes the
+full procedure.
+
+Commands: keycheck, build-macos, build-windows, plan, publish.
+"""
+from __future__ import annotations
+
+import argparse
+import base64
+import hashlib
+import json
+import mimetypes
+import os
+import re
+import shutil
+import subprocess
+import sys
+import urllib.error
+import urllib.request
+import warnings
+import zipfile
+from dataclasses import dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import urlsplit
+
+ROOT = Path(__file__).resolve().parents[2]
+DESKTOP = ROOT / "apps/desktop"
+TAURI_CONFIG = DESKTOP / "src-tauri/tauri.conf.json"
+DESKTOP_PACKAGE = DESKTOP / "package.json"
+RELEASE_NOTES = ROOT / ".github/release-notes"
+STAGE = ROOT / "target/publish"
+DEFAULT_KEY = Path("~/.config/cursor-byok/updater-private.key").expanduser()
+MACOS_TARGET = "aarch64-apple-darwin"
+MACOS_INSTALLER = "dmg"
+# Manifest file -> the Tauri platform keys it lists (matched by prefix).
+MANIFESTS = {"latest.json": ("darwin-",), "portable-latest.json": ("windows-x86_64",)}
+# Tauri platform key -> suffix of the staged artifact built for it.
+ARTIFACT_SUFFIXES = {
+    "darwin-aarch64": "-macos-aarch64.app.tar.gz",
+    "darwin-x86_64": "-macos-x86_64.app.tar.gz",
+    "windows-x86_64": "-windows-amd64.zip",
+}
+# The Windows app replaces its own executable with the one in this archive.
+WINDOWS_PAYLOAD = ("cursor-byok-desktop.exe", "LICENSE", "THIRD-PARTY-LICENSES.md")
+# Manifests sit at fixed keys and change with every release. Versioned artifacts
+# are never replaced, so caches may keep them forever.
+REVALIDATE = "no-cache"
+IMMUTABLE = "public, max-age=31536000, immutable"
+VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
+
+
+class ReleaseError(Exception):
+    """A release cannot proceed; the message tells the maintainer what to do."""
+
+
+@dataclass(frozen=True)
+class Channel:
+    bucket: str
+    endpoint: str
+    base_url: str
+
+
+@dataclass(frozen=True)
+class Upload:
+    key: str
+    path: Path
+    cache_control: str
+
+
+def read_json(path: Path):
+    return json.loads(path.read_text(encoding="utf-8"))
+
+
+def app_version(path: Path | None = None) -> str:
+    version = read_json(path or DESKTOP_PACKAGE)["version"]
+    if not VERSION_PATTERN.match(version):
+        raise ReleaseError(f"desktop version must be stable SemVer, found {version!r}")
+    return version
+
+
+def load_channel(config_path: Path | None = None) -> Channel:
+    endpoints = read_json(config_path or TAURI_CONFIG)["plugins"]["updater"]["endpoints"]
+    if len(endpoints) != 1:
+        raise ReleaseError(f"expected exactly one updater endpoint, found {endpoints!r}")
+    url = urlsplit(endpoints[0])
+    plain_latest_json = (
+        url.scheme == "https"
+        and url.path == "/latest.json"
+        and not (url.query or url.fragment or url.username or url.password)
+    )
+    if not plain_latest_json:
+        raise ReleaseError(f"unexpected updater endpoint: {endpoints[0]}")
+    if not url.hostname.endswith(".aliyuncs.com"):
+        raise ReleaseError(f"updater endpoint is not an OSS default domain: {url.hostname}")
+    bucket, _, endpoint = url.hostname.partition(".")
+    return Channel(
+        bucket=bucket, endpoint=f"https://{endpoint}", base_url=f"https://{url.hostname}"
+    )
+
+
+def updater_public_key(config_path: Path | None = None) -> str:
+    """The base64 minisign public key baked into the app."""
+    return read_json(config_path or TAURI_CONFIG)["plugins"]["updater"]["pubkey"].strip()
+
+
+def keycheck(key_path: Path, config_path: Path | None = None) -> None:
+    """Fail unless the public half of ``key_path`` is the one shipped in the app."""
+    config_path = config_path or TAURI_CONFIG
+    public_path = key_path.with_name(key_path.name + ".pub")
+    for path in (key_path, public_path):
+        if not path.is_file():
+            raise ReleaseError(
+                f"missing {path}; create one with "
+                f"npm --prefix apps/desktop exec tauri -- signer generate -w {key_path}"
+            )
+    actual = public_path.read_text(encoding="utf-8").strip()
+    expected = updater_public_key(config_path)
+    if actual != expected:
+        raise ReleaseError(
+            f"the updater public key in {config_path} does not belong to {key_path}; "
+            f"set plugins.updater.pubkey to:\n{actual}"
+        )
+    print(f"{key_path} matches the updater public key in tauri.conf.json")
+
+
+def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> None:
+    """Check a Tauri updater signature the way the app does (minisign, pre-hashed):
+    Ed25519 over the BLAKE2b-512 digest of the file, plus Ed25519 over the signature
+    and trusted comment together. Raises ReleaseError unless the app would accept it."""
+    try:
+        from cryptography.exceptions import InvalidSignature
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+    except ImportError as error:
+        raise ReleaseError(
+            "cryptography is required to verify signatures: pip3 install cryptography"
+        ) from error
+
+    def lines(text: str) -> list[str]:
+        return base64.b64decode(text.strip()).decode("utf-8").strip().splitlines()
+
+    try:
+        key_bytes = base64.b64decode(lines(public_key)[1])
+        signature_lines = lines(signature_path.read_text(encoding="utf-8"))
+        signed = base64.b64decode(signature_lines[1])
+        trusted = base64.b64decode(signature_lines[3])
+        comment = signature_lines[2].encode("utf-8")[len("trusted comment: ") :]
+    except (ValueError, IndexError, UnicodeDecodeError) as error:
+        raise ReleaseError(f"{signature_path} is not a Tauri updater signature") from error
+    if len(key_bytes) != 42 or len(signed) != 74 or len(trusted) != 64:
+        raise ReleaseError(f"{signature_path} is not a Tauri updater signature")
+    if signed[2:10] != key_bytes[2:10]:
+        raise ReleaseError(
+            f"{signature_path} was made with a different key than plugins.updater.pubkey"
+        )
+    digest = hashlib.blake2b(digest_size=64)
+    with artifact.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    signature = signed[10:74]
+    key = Ed25519PublicKey.from_public_bytes(key_bytes[10:42])
+    try:
+        key.verify(signature, digest.digest())
+        key.verify(trusted, signature + comment)
+    except InvalidSignature:
+        raise ReleaseError(f"{signature_path} does not match {artifact}")
+
+
+def run(title: str, command: list[str], cwd: Path = ROOT, env: dict | None = None) -> None:
+    """Run a build command, turning a failure into a one-line release error."""
+    print(f"==> {title}", flush=True)
+    try:
+        subprocess.run(command, cwd=cwd, env={**os.environ, **(env or {})}, check=True)
+    except FileNotFoundError as error:
+        raise ReleaseError(f"{command[0]} is not installed") from error
+    except subprocess.CalledProcessError as error:
+        raise ReleaseError(f"{title.lower()} failed with exit status {error.returncode}")
+
+
+def copy_one(pattern: Path, destination: Path) -> None:
+    """Copy the single file matching ``pattern`` to its staged, versioned name."""
+    matches = sorted(pattern.parent.glob(pattern.name))
+    if len(matches) != 1:
+        raise ReleaseError(f"expected exactly one file matching {pattern}, found {len(matches)}")
+    shutil.copyfile(matches[0], destination)
+    print(f"staged {destination.name}")
+
+
+def macos_platform(target: str) -> str:
+    """aarch64-apple-darwin -> darwin-aarch64"""
+    return f"darwin-{target.partition('-')[0]}"
+
+
+def build_macos(
+    key: Path = DEFAULT_KEY,
+    target: str = MACOS_TARGET,
+    installer: str | None = MACOS_INSTALLER,
+    stage: Path = STAGE,
+) -> None:
+    """Build and sign the macOS updater bundle, optionally the DMG, and stage them."""
+    if installer not in (None, MACOS_INSTALLER):
+        raise ReleaseError(f"unsupported macOS installer {installer!r}")
+    keycheck(key)
+    version = app_version()
+    env = {"TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve())}
+    steps = [("Building and signing the macOS updater bundle", "app")]
+    if installer:
+        steps.append(("Building the macOS DMG, which needs a desktop session", installer))
+    for title, bundles in steps:
+        run(
+            f"{title} ({target})",
+            ["npm", "run", "tauri:build", "--", "--target", target, "--bundles", bundles],
+            DESKTOP,
+            env,
+        )
+    bundle = ROOT / "target" / target / "release" / "bundle"
+    out = stage / version
+    out.mkdir(parents=True, exist_ok=True)
+    artifact = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[macos_platform(target)]}"
+    copy_one(bundle / "macos" / "*.app.tar.gz", out / artifact)
+    copy_one(bundle / "macos" / "*.app.tar.gz.sig", out / f"{artifact}.sig")
+    if installer:
+        arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
+        if arch is None:
+            raise ReleaseError(f"unsupported macOS target {target!r}")
+        copy_one(
+            bundle / installer / "Cursor*.dmg",
+            out / f"cursor-byok-{version}-macos-{arch}.{installer}",
+        )
+
+
+def build_windows(
+    exe: Path,
+    setup: Path | None = None,
+    key: Path = DEFAULT_KEY,
+    stage: Path = STAGE,
+) -> None:
+    """Package an executable built on Windows and sign it here, so the private key
+    never leaves this machine. See RELEASING.md for the Windows build step."""
+    for option, path in (("--exe", exe), ("--setup", setup)):
+        if path is not None and not path.is_file():
+            raise ReleaseError(f"{option}: no such file: {path}")
+    keycheck(key)
+    version = app_version()
+    out = stage / version
+    out.mkdir(parents=True, exist_ok=True)
+    artifact = out / f"cursor-byok-{version}{ARTIFACT_SUFFIXES['windows-x86_64']}"
+    with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.write(exe, WINDOWS_PAYLOAD[0])
+        for name in WINDOWS_PAYLOAD[1:]:
+            archive.write(ROOT / name, name)
+    print(f"packaged {artifact.name}")
+    signature = artifact.with_name(artifact.name + ".sig")
+    signature.unlink(missing_ok=True)
+    run(
+        "Signing the Windows update",
+        [
+            "npm", "run", "tauri", "--", "signer", "sign",
+            "--app-version", version,
+            "--private-key-path", str(key.expanduser().resolve()),
+            str(artifact.resolve()),
+        ],
+        DESKTOP,
+    )
+    if not signature.is_file():
+        raise ReleaseError(f"signing did not produce {signature}")
+    if setup is not None:
+        shutil.copyfile(setup, out / f"cursor-byok-{version}-windows-x64-setup.exe")
+        print(f"staged cursor-byok-{version}-windows-x64-setup.exe")
+
+
+def build_manifest(
+    version: str,
+    directory: Path,
+    platforms,
+    base_url: str,
+    notes_path: Path,
+    public_key: str,
+) -> dict:
+    if version != app_version():
+        raise ReleaseError(f"version {version} does not match apps/desktop/package.json")
+    if not notes_path.is_file():
+        raise ReleaseError(f"missing release notes {notes_path}")
+    entries = {}
+    for platform in platforms:
+        name = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[platform]}"
+        artifact = directory / name
+        signature_path = artifact.with_name(name + ".sig")
+        if not artifact.is_file():
+            raise ReleaseError(f"missing artifact {artifact}")
+        if not signature_path.is_file():
+            raise ReleaseError(f"missing {signature_path}; the artifact was not signed")
+        verify_signature(artifact, signature_path, public_key)
+        entries[platform] = {
+            "signature": signature_path.read_text(encoding="utf-8"),
+            "url": f"{base_url}/{version}/{name}",
+        }
+    return {
+        "version": version,
+        "notes": notes_path.read_text(encoding="utf-8"),
+        "pub_date": datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
+            "+00:00", "Z"
+        ),
+        "platforms": entries,
+    }
+
+
+def staged_platforms(directory: Path, version: str) -> dict[str, Path]:
+    """Platform key -> staged artifact, for every artifact of this version present."""
+    return {
+        platform: directory / f"cursor-byok-{version}{suffix}"
+        for platform, suffix in ARTIFACT_SUFFIXES.items()
+        if (directory / f"cursor-byok-{version}{suffix}").is_file()
+    }
+
+
+def write_manifests(
+    stage: Path = STAGE,
+    base_url: str | None = None,
+    public_key: str | None = None,
+    version: str | None = None,
+) -> list[Path]:
+    """Regenerate the update manifests from whatever signed artifacts are staged.
+
+    ``latest.json`` lists the macOS bundles the app's updater reads;
+    ``portable-latest.json`` lists the Windows archive its updater reads. A manifest
+    is written only once its platform is staged, and every signature is checked
+    against the public key shipped in the app."""
+    version = version or app_version()
+    base_url = base_url if base_url is not None else load_channel().base_url
+    public_key = public_key or updater_public_key()
+    directory = stage / version
+    artifacts = staged_platforms(directory, version)
+    if not artifacts:
+        raise ReleaseError(
+            f"no signed artifacts in {directory}; run build-macos or build-windows first"
+        )
+    notes = RELEASE_NOTES / f"{version}.md"
+    written = []
+    for manifest, prefixes in MANIFESTS.items():
+        platforms = [platform for platform in artifacts if platform.startswith(prefixes)]
+        if not platforms:
+            continue
+        payload = build_manifest(
+            version, directory, platforms, base_url, notes, public_key
+        )
+        path = stage / manifest
+        path.write_text(
+            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
+        )
+        written.append(path)
+        print(
+            f"wrote {path.name} for {', '.join(sorted(platforms))}; "
+            "signatures verified against the app's public key"
+        )
+    return written
+
+
+def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
+    uploads = [
+        Upload(name, stage / name, REVALIDATE) for name in MANIFESTS if (stage / name).is_file()
+    ]
+    version_dir = stage / version
+    artifacts = sorted(path for path in version_dir.rglob("*") if path.is_file())
+    if not uploads or not artifacts:
+        raise ReleaseError(
+            f"{stage} must hold a manifest and a {version}/ directory of artifacts"
+        )
+    uploads += [
+        Upload(f"{version}/{path.relative_to(version_dir).as_posix()}", path, IMMUTABLE)
+        for path in artifacts
+    ]
+    staged = {upload.key for upload in uploads}
+    for upload in uploads:
+        if upload.key in MANIFESTS:
+            manifest = read_json(upload.path)
+            if manifest.get("version") != version:
+                raise ReleaseError(
+                    f"{upload.path} describes version {manifest.get('version')!r}, not {version}"
+                )
+            for platform, entry in manifest["platforms"].items():
+                if entry["url"] not in {f"{base_url}/{key}" for key in staged}:
+                    raise ReleaseError(
+                        f"{upload.path} lists {platform} at {entry['url']}, "
+                        "which is not staged for upload"
+                    )
+    return uploads
+
+
+def open_bucket(channel: Channel):
+    try:
+        with warnings.catch_warnings():
+            warnings.filterwarnings("ignore", message="urllib3 v2 only supports")
+            import oss2
+    except ImportError as error:
+        raise ReleaseError("oss2 is required to publish: pip3 install oss2") from error
+    key_id = os.environ.get("OSS_ACCESS_KEY_ID")
+    secret = os.environ.get("OSS_ACCESS_KEY_SECRET")
+    if not key_id or not secret:
+        raise ReleaseError(
+            "set OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET to a RAM user "
+            "that may write to this bucket"
+        )
+    auth = oss2.Auth(key_id, secret, os.environ.get("OSS_SESSION_TOKEN"))
+    return oss2.Bucket(auth, channel.endpoint, channel.bucket)
+
+
+def content_type(path: Path) -> str:
+    return mimetypes.guess_type(path.name)[0] or "application/octet-stream"
+
+
+def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) -> None:
+    """Fetch every object the way the app does: anonymously, over HTTPS."""
+    for upload in uploads:
+        url = f"{channel.base_url}/{upload.key}"
+        manifest = upload.key in MANIFESTS
+        request = urllib.request.Request(url, method="GET" if manifest else "HEAD")
+        try:
+            with open_url(request, timeout=30) as response:
+                body = response.read()
+        except urllib.error.HTTPError as error:
+            # A fresh bucket has "block public access" on, which overrides a public-read ACL.
+            hint = (
+                "; check that the bucket is public-read and that block public access is off"
+                if error.code in (403, 404)
+                else ""
+            )
+            raise ReleaseError(f"{url} is not publicly readable (HTTP {error.code}){hint}")
+        except OSError as error:
+            raise ReleaseError(f"{url} is not reachable: {error}")
+        if manifest and json.loads(body)["version"] != read_json(upload.path)["version"]:
+            raise ReleaseError(f"{url} does not serve the manifest that was just uploaded")
+    print(f"verified {len(uploads)} public objects under {channel.base_url}")
+
+
+def publish(
+    stage: Path = STAGE,
+    force: bool = False,
+    channel: Channel | None = None,
+    bucket=None,
+    open_url=urllib.request.urlopen,
+) -> None:
+    channel = channel or load_channel()
+    version = app_version()
+    write_manifests(stage, channel.base_url, updater_public_key(), version)
+    uploads = plan_uploads(stage, version, channel.base_url)
+    bucket = bucket or open_bucket(channel)
+    if not force:
+        existing = [
+            upload.key
+            for upload in uploads
+            if upload.key not in MANIFESTS and bucket.object_exists(upload.key)
+        ]
+        if existing:
+            raise ReleaseError(
+                f"{channel.bucket} already holds version {version} ({len(existing)} objects); "
+                "bump the version, or pass --force to replace it"
+            )
+    for upload in uploads:
+        bucket.put_object_from_file(
+            upload.key,
+            str(upload.path),
+            headers={
+                "Cache-Control": upload.cache_control,
+                "Content-Type": content_type(upload.path),
+            },
+        )
+        print(f"uploaded {channel.base_url}/{upload.key}")
+    verify_public(channel, uploads, open_url)
+
+
+def main(argv=None) -> int:
+    parser = argparse.ArgumentParser(
+        description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter
+    )
+    commands = parser.add_subparsers(dest="command", required=True)
+
+    check = commands.add_parser("keycheck", help="fail unless a signing key matches tauri.conf.json")
+    check.add_argument("--key", type=Path, default=DEFAULT_KEY)
+
+    macos = commands.add_parser("build-macos", help="build, sign and stage the macOS update")
+    macos.add_argument("--key", type=Path, default=DEFAULT_KEY)
+    macos.add_argument("--target", default=MACOS_TARGET, help="Rust target triple")
+    macos.add_argument(
+        "--no-installer",
+        action="store_true",
+        help="skip the DMG, which needs a desktop session (Finder positions its icons)",
+    )
+
+    windows = commands.add_parser(
+        "build-windows", help="package a Windows executable, sign and stage it"
+    )
+    windows.add_argument("--exe", type=Path, required=True, help="cursor-byok-desktop.exe built on Windows")
+    windows.add_argument("--setup", type=Path, help="the NSIS setup.exe built on Windows")
+    windows.add_argument("--key", type=Path, default=DEFAULT_KEY)
+
+    plan = commands.add_parser("plan", help="show what publish would upload, without touching OSS")
+    plan.add_argument("--dir", type=Path, default=STAGE)
+
+    upload = commands.add_parser("publish", help="upload a staged release and verify it")
+    upload.add_argument("--dir", type=Path, default=STAGE)
+    upload.add_argument("--force", action="store_true", help="replace objects already stored under this version")
+
+    args = parser.parse_args(argv)
+    try:
+        if args.command == "keycheck":
+            keycheck(args.key.expanduser())
+        elif args.command == "build-macos":
+            build_macos(args.key.expanduser(), args.target, None if args.no_installer else MACOS_INSTALLER)
+        elif args.command == "build-windows":
+            build_windows(args.exe.expanduser(), args.setup and args.setup.expanduser(), args.key.expanduser())
+        elif args.command == "plan":
+            channel = load_channel()
+            write_manifests(args.dir, channel.base_url, updater_public_key())
+            for upload in plan_uploads(args.dir, app_version(), channel.base_url):
+                print(f"{upload.cache_control:<42} {upload.key}")
+        elif args.command == "publish":
+            publish(args.dir, force=args.force)
+    except ReleaseError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 1
+    return 0
+
+
+if __name__ == "__main__":
+    sys.exit(main())
