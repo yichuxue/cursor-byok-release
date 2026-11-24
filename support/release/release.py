@@ -547,9 +547,23 @@ def write_manifests(
 
 
 def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
-    uploads = [
-        Upload(name, stage / name, REVALIDATE) for name in MANIFESTS if (stage / name).is_file()
-    ]
+    """What publish uploads for ``version``: its staged artifacts and the manifests of
+    the platforms staged for it. A manifest that an earlier version left in the staging
+    directory belongs to a platform not staged for this one yet (macOS and Windows may
+    be published separately), so it is left as it is on OSS."""
+    platforms = staged_platforms(stage / version, version)
+    uploads = []
+    for manifest, prefixes in MANIFESTS.items():
+        path = stage / manifest
+        if not path.is_file():
+            continue
+        described = read_json(path)["version"]
+        if described != version:
+            if any(platform.startswith(prefixes) for platform in platforms):
+                raise ReleaseError(f"{path} describes version {described!r}, not {version}")
+            print(f"leaving {manifest} as it is, it describes version {described!r}")
+            continue
+        uploads.append(Upload(manifest, path, REVALIDATE))
     version_dir = stage / version
     artifacts = sorted(path for path in version_dir.rglob("*") if path.is_file())
     if not uploads or not artifacts:
@@ -564,10 +578,6 @@ def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
     for upload in uploads:
         if upload.key in MANIFESTS:
             manifest = read_json(upload.path)
-            if manifest.get("version") != version:
-                raise ReleaseError(
-                    f"{upload.path} describes version {manifest.get('version')!r}, not {version}"
-                )
             for platform, entry in manifest["platforms"].items():
                 if entry["url"] not in {f"{base_url}/{key}" for key in staged}:
                     raise ReleaseError(

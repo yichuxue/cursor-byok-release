@@ -801,6 +801,27 @@ class PlanTests(ReleaseTestCase):
         with self.assertRaisesRegex(release.ReleaseError, "describes version '9.9.9'"):
             release.plan_uploads(self.stage, "1.2.3", BASE_URL)
 
+    def test_plan_leaves_the_manifest_of_a_platform_still_on_an_earlier_version_alone(self):
+        # 1.2.3 ships macOS first. The staging directory still holds the Windows
+        # manifest of 1.2.2, which is not part of this release.
+        self.stage_macos()
+        release.write_manifests(self.stage, BASE_URL)
+        write(self.stage / "portable-latest.json", '{"version": "1.2.2", "platforms": {}}')
+        uploads = release.plan_uploads(self.stage, "1.2.3", BASE_URL)
+        self.assertEqual(
+            [upload.key for upload in uploads],
+            [
+                "latest.json",
+                f"1.2.3/{MACOS_ARTIFACT}",
+                f"1.2.3/{MACOS_ARTIFACT}.sig",
+                "1.2.3/cursor-byok-1.2.3-macos-arm64.dmg",
+            ],
+        )
+        self.assertIn(
+            "leaving portable-latest.json as it is, it describes version '1.2.2'",
+            self.stdout.getvalue(),
+        )
+
     def test_plan_requires_a_staged_release(self):
         with self.assertRaisesRegex(release.ReleaseError, "must hold a manifest"):
             release.plan_uploads(self.root / "empty", "1.2.3", BASE_URL)
@@ -881,6 +902,27 @@ class PublishTests(ReleaseTestCase):
             [("PUT", "portable-latest.json"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}.sig")],
         )
         self.assertEqual(self.oss.objects["latest.json"]["md5"], hashlib.md5(earlier).hexdigest().upper())
+
+    def test_publishing_a_later_version_in_parts_leaves_the_earlier_windows_manifest_on_oss(self):
+        # 1.2.3 ships macOS first. The staging directory still holds the Windows
+        # manifest of 1.2.2, and the copy on OSS must stay there for Windows users.
+        self.stage_macos()
+        write(self.stage / "portable-latest.json", '{"version": "1.2.2", "platforms": {}}')
+        earlier = b'{"version": "1.2.2", "platforms": {"windows-x86_64": {}}}'
+        self.oss.store("portable-latest.json", earlier)
+        self.publish()
+        self.assertEqual(
+            self.oss.uploads(),
+            [
+                ("PUT", "latest.json"),
+                ("PUT", f"1.2.3/{MACOS_ARTIFACT}"),
+                ("PUT", f"1.2.3/{MACOS_ARTIFACT}.sig"),
+                ("PUT", "1.2.3/cursor-byok-1.2.3-macos-arm64.dmg"),
+            ],
+        )
+        self.assertEqual(
+            self.oss.objects["portable-latest.json"]["md5"], hashlib.md5(earlier).hexdigest().upper()
+        )
 
     def test_publish_never_replaces_a_published_artifact_that_differs(self):
         self.staged()
