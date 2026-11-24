@@ -1,0 +1,258 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cursor BYOK：在 Cursor 中使用你自己的模型 API</title>
+  <meta name="description" content="cursor-byok 是一个开源的本地 Cursor 模型网关。接入你自己的 OpenAI 或 Anthropic 兼容 API，工具调用、Skills、MCP 和多轮对话照常可用。">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1110" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://agent.yichuxue.com/cursor-byok/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:url" content="https://agent.yichuxue.com/cursor-byok/">
+  <meta property="og:title" content="Cursor BYOK：在 Cursor 中使用你自己的模型 API">
+  <meta property="og:description" content="开源的本地 Cursor 模型网关。接入你自己的模型 API，Agent 能力照常可用。">
+  <meta property="og:image" content="https://agent.yichuxue.com/cursor-byok/assets/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/icon-256.png" type="image/png" sizes="256x256">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="preload" href="assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+  <!-- 图标来自 assets/icons.svg：Tabler icons（MIT）、Simple Icons（CC0）和桌面端自带的智谱 logo。
+       icon-64.png 和 icon-256.png 是应用图标 apps/desktop/src-tauri/icons/linux-512x512.png 缩放出来的。 -->
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="site-header">
+    <nav class="nav container" aria-label="页面导航">
+      <a class="brand" href="#top">
+        <img src="assets/icon-64.png" width="28" height="28" alt="">
+        Cursor BYOK
+      </a>
+      <ul class="nav__links">
+        <li><a href="#how-it-works">工作原理</a></li>
+        <li><a href="#features">功能</a></li>
+        <li><a href="docs/">使用教程</a></li>
+        <li><a href="#faq">常见问题</a></li>
+      </ul>
+      <a class="btn btn--primary btn--sm nav__cta" href="#download">
+        <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+        下载
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero container" id="top">
+      <h1>在 Cursor 中使用<span class="accent">你自己的模型 API</span>。</h1>
+      <p class="lead">开源的本地 Cursor 模型网关。接入你自己的 OpenAI 或 Anthropic 兼容 API，工具调用、Skills、MCP 和多轮对话照常可用。</p>
+      <div class="hero__actions">
+        <a class="btn btn--primary" href="#download">
+          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+          下载
+        </a>
+        <a class="btn btn--ghost" href="#how-it-works">工作原理</a>
+      </div>
+      <figure class="frame hero__shot">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" sizes="(max-width: 1199px) 90vw, 1120px"
+            srcset="assets/overview-dark-1120.webp 1120w, assets/overview-dark.webp 2240w">
+          <img src="assets/overview-light.webp" srcset="assets/overview-light-1120.webp 1120w, assets/overview-light.webp 2240w"
+            sizes="(max-width: 1199px) 90vw, 1120px" width="2240" height="1120" fetchpriority="high" decoding="async"
+            alt="Cursor BYOK 的数据概览页：上方是近一个月的调用量柱状图，中间是缓存命中率、LLM 调用、Token 消耗和价值估算四项指标，下方是每天的活跃热力图。">
+        </picture>
+      </figure>
+    </section>
+
+    <section class="section section--band" id="how-it-works">
+      <div class="container">
+        <h2>请求怎么走</h2>
+        <p class="section__lead">cursor-byok 在本机处理协议适配、模型请求转发和工具调用协调。</p>
+
+        <ol class="flow__steps">
+          <li class="flow__step reveal">
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-client"></use></svg></span>
+            <h3>Cursor 客户端</h3>
+            <p>发出 Agent 请求和工具结果</p>
+          </li>
+          <li class="flow__step flow__step--home reveal" style="--i: 1">
+            <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-relay"></use></svg></span>
+            <h3>cursor-byok 本地服务</h3>
+            <p>协议适配、请求转发、调用记录</p>
+          </li>
+          <li class="flow__step reveal" style="--i: 2">
+            <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-api"></use></svg></span>
+            <h3>你配置的模型 API</h3>
+            <p>接收 OpenAI / Anthropic 兼容请求</p>
+          </li>
+        </ol>
+
+        <div class="providers reveal">
+          <p>OpenAI 和 Anthropic 兼容的接口都能接，常用的有现成预设。</p>
+          <ul class="providers__logos" aria-label="可以接入的服务商">
+            <li><svg role="img" aria-label="OpenAI"><use href="assets/icons.svg#logo-openai"></use></svg></li>
+            <li><svg role="img" aria-label="Anthropic"><use href="assets/icons.svg#logo-anthropic"></use></svg></li>
+            <li><svg role="img" aria-label="Google Gemini"><use href="assets/icons.svg#logo-googlegemini"></use></svg></li>
+            <li><svg role="img" aria-label="DeepSeek"><use href="assets/icons.svg#logo-deepseek"></use></svg></li>
+            <li><svg role="img" aria-label="Qwen"><use href="assets/icons.svg#logo-qwen"></use></svg></li>
+            <li><svg role="img" aria-label="Kimi"><use href="assets/icons.svg#logo-kimi"></use></svg></li>
+            <li><svg role="img" aria-label="智谱 GLM"><use href="assets/icons.svg#logo-zhipu"></use></svg></li>
+            <li><svg role="img" aria-label="MiniMax"><use href="assets/icons.svg#logo-minimax"></use></svg></li>
+            <li><svg role="img" aria-label="Mistral"><use href="assets/icons.svg#logo-mistralai"></use></svg></li>
+            <li><svg role="img" aria-label="Ollama"><use href="assets/icons.svg#logo-ollama"></use></svg></li>
+            <li><svg role="img" aria-label="xAI"><use href="assets/icons.svg#logo-x"></use></svg></li>
+            <li><svg role="img" aria-label="OpenRouter"><use href="assets/icons.svg#logo-openrouter"></use></svg></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <h2>能做什么</h2>
+
+        <div class="bento">
+          <article class="bento__cell bento__cell--wide reveal">
+            <picture class="bento__media">
+              <source media="(prefers-color-scheme: dark)" srcset="assets/models-dark.webp">
+              <img src="assets/models-light.webp" width="1396" height="654" loading="lazy" decoding="async"
+                alt="Cursor 的模型配置页：每张卡片是一个模型，显示服务商、模型 ID 和连接测试结果，底部可以设为默认、测试、编辑、复制或删除。">
+            </picture>
+            <div class="bento__text">
+              <h3>接入你自己的模型</h3>
+              <p>填 API 地址、密钥和模型 ID，或者直接用预设。保存前可以测试连接，看响应延迟和生成速度。</p>
+            </div>
+          </article>
+
+          <article class="bento__cell bento__cell--tinted reveal" style="--i: 1">
+            <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-lock"></use></svg>
+            <h3>Key 只保存在本机</h3>
+            <p>API Key 和应用设置保存在本地。模型请求由本地服务直接发往你配置的服务商。</p>
+          </article>
+
+          <article class="bento__cell bento__cell--plain reveal">
+            <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-tool"></use></svg>
+            <h3>Agent 能力照常可用</h3>
+            <p>工具调用、Skills、MCP 和多轮对话由本地服务协调。换了模型，工作方式不用变。</p>
+          </article>
+
+          <article class="bento__cell bento__cell--wide reveal" style="--i: 1">
+            <picture class="bento__media">
+              <source media="(prefers-color-scheme: dark)" srcset="assets/history-dark.webp">
+              <img src="assets/history-light.webp" width="1560" height="497" loading="lazy" decoding="async"
+                alt="调用详细页的列表：每一行是一次调用，列出状态、显示名称、时间、模型名称和思考强度。">
+            </picture>
+            <div class="bento__text">
+              <h3>每次调用都有记录</h3>
+              <p>调用详细里能查每次请求的模型、Token、耗时和错误。概览按时间汇总用量、缓存命中和费用估算。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--band default-model">
+      <div class="container default-model__grid">
+        <div class="reveal">
+          <h2>选一个模型，设为默认</h2>
+          <p>在模型卡片上点「设为默认」，Cursor 的默认模型请求就按你选的模型返回。模型的标识不随配置变化，改名、换密钥或改地址之后，调用记录和 Cursor 里已保存的模型选择都还在。</p>
+        </div>
+        <figure class="frame default-model__shot reveal" style="--i: 1">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="assets/default-cards-dark.webp">
+            <img src="assets/default-cards-light.webp" width="1117" height="266" loading="lazy" decoding="async"
+              alt="两张模型卡片：左边的 Claude Sonnet 4 标着「默认」，右边的 Claude Opus 4 的按钮是「设为默认」。">
+          </picture>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <h2>下载安装</h2>
+        <p class="section__lead">当前版本 1.2.0。</p>
+
+        <div class="platforms reveal">
+          <article class="platform" data-platform="macos">
+            <div class="platform__head">
+              <svg class="platform__logo" aria-hidden="true"><use href="assets/icons.svg#logo-apple"></use></svg>
+              <h3>macOS</h3>
+              <span class="platform__chip">当前系统</span>
+            </div>
+            <a class="btn btn--primary platform__btn" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/1.2.0/cursor-byok-1.2.0-macos-arm64.dmg">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+              下载 macOS 版
+            </a>
+            <dl class="platform__facts">
+              <dt>系统要求</dt><dd>Apple Silicon（M 系列芯片），macOS 11 及以上</dd>
+              <dt>安装包</dt><dd>DMG，约 28 MB</dd>
+            </dl>
+            <p class="platform__note">已用开发者证书签名并通过 Apple 公证，下载后可以直接打开。</p>
+          </article>
+
+          <article class="platform" data-platform="windows">
+            <div class="platform__head">
+              <svg class="platform__logo" aria-hidden="true"><use href="assets/icons.svg#logo-windows"></use></svg>
+              <h3>Windows</h3>
+              <span class="platform__chip">当前系统</span>
+            </div>
+            <a class="btn btn--primary platform__btn" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/1.2.0/cursor-byok-1.2.0-windows-x64-setup.exe">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+              下载 Windows 版
+            </a>
+            <dl class="platform__facts">
+              <dt>系统要求</dt><dd>Windows 10 及以上，64 位</dd>
+              <dt>安装包</dt><dd>安装程序，约 21 MB</dd>
+            </dl>
+            <p class="platform__note">安装包没有代码签名，首次运行时 SmartScreen 会拦一下：点「更多信息」，再点「仍要运行」。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--band faq" id="faq">
+      <div class="container">
+        <h2>常见问题</h2>
+        <div class="faq__list">
+          <details>
+            <summary>API Key 会被上传吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>不会。API Key 和应用设置保存在本机的数据库里。模型请求由本地服务直接发往你配置的服务商。</p>
+          </details>
+          <details>
+            <summary>支持哪些服务商和模型？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>OpenAI 和 Anthropic 兼容的接口都能接，填 API 地址、密钥和模型 ID 就行。智谱 GLM、Kimi、DeepSeek、火山引擎方舟、MiniMax 有现成预设。</p>
+          </details>
+          <details>
+            <summary>怎么更新？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>应用启动时会自动检查更新，有新版本时会在界面顶部提示，到「系统设置」里安装。也可以在同一个页面手动点「检查更新」。</p>
+          </details>
+          <details>
+            <summary>支持 Intel Mac 或 Linux 吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>目前只发布 Apple Silicon 的 macOS 版本和 64 位的 Windows 版本，Intel Mac 和 Linux 暂不提供安装包。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer__row">
+      <p class="footer__brand">
+        <img src="assets/icon-64.png" width="24" height="24" alt="">
+        Cursor BYOK
+      </p>
+      <a class="footer__link" href="docs/">使用教程</a>
+    </div>
+  </footer>
+
+  <script src="main.js" defer></script>
+</body>
+</html>

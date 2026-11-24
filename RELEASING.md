@@ -85,6 +85,7 @@ pip3 install oss2 cryptography
    ```
 
    这两步都会先根据暂存的产物重新生成 `latest.json` 和 `portable-latest.json`，并用应用里的公钥验证每个包的签名；签名对不上就直接停下。上传完成后，工具会以匿名方式把每个文件读一遍，确认公开可访问。
+5. **介绍页和教程。** 两个平台都发布后，按下面"介绍页和教程"一节改下载链接、重新截图、部署。
 
 **macOS 和 Windows 可以分两次发布。** 比如先在这台 Mac 上发 macOS 部分，等 Windows 的文件到了再发剩下的。每次都是同一条 `make release-publish`：同一个版本下，已经在 OSS 上且内容没变的文件会被跳过，只上传新文件。Windows 的 exe 和安装包必须拿回持有私钥的 Mac 上签名（上一节的第 3 步），因为私钥不应该拷到别的机器。
 
@@ -101,6 +102,53 @@ Tauri 只有在被明确要求时才给 macOS 应用签名，所以工具总是�
 - 支持 Apple Silicon（M 系列芯片）和 macOS 11 及以上。Intel Mac 不能运行这个包。
 - **用开发者证书签名并公证过的包，第一次就能直接打开。**
 - 只做了 ad-hoc 签名的包没有经过 Apple 公证，**第一次打开会被系统拦下**，提示无法验证开发者。这时打开"系统设置 → 隐私与安全性"，在"安全性"一栏点"仍要打开"，之后就能正常打开。用终端也可以：`xattr -dr com.apple.quarantine "/Applications/Cursor BYOK.app"`。
+
+## 介绍页和教程
+
+`site/` 是软件介绍页，手写的静态文件，没有构建步骤。`apps/docs/` 是使用教程，基于 Next.js，构建成静态文件。两者都部署在 `jianyun-idc` 上，教程在介绍页的 `docs/` 路径下面：
+
+```
+https://agent.yichuxue.com/cursor-byok/            # 介绍页，主入口
+https://agent.yichuxue.com/cursor-byok/docs/       # 使用教程，按浏览器语言进入中文或英文
+http://103.117.136.182:8089/                       # 备用入口，下面两个路径相同
+```
+
+应用侧栏的"使用教程"打开的就是教程地址，它写在 `apps/desktop/src/shell/AppLayout.tsx` 里，换域名时两处一起改。
+
+```
+site/                                       # 行数含空行
+├── index.html                              # 258 行：内容与结构，下载链接和"当前版本"写在这里
+├── styles.css                              # 895 行：样式，浅色和深色跟随系统
+├── main.js                                 # 39 行：内容滚进视口时浮现、导航底边、标出当前系统
+├── assets/                                 # 17 个文件，616 KB：截图（WebP，浅色和深色各一套）、图标、字体
+└── tools/                                  # 只在本机用，不部署
+    └── icons.mjs                           # 60 行：从 @iconify/json 生成 assets/icons.svg
+apps/docs/                                  # 行数含空行，改法见其中的 README.md
+├── content/docs/                           # 1057 行：教程正文，6 篇，中文 .mdx 和英文 .en.mdx 各一版
+├── app/[lang]/docs/                        # 61 行：页面与布局
+├── lib/                                    # 98 行：内容源、站点地址、导航
+├── public/                                 # 11 个文件，428 KB：logo、分享图、教程截图
+└── next.config.mjs                         # 37 行：静态导出和部署地址
+support/screenshots.mjs                     # 279 行：用桌面端的演示构建截界面图，介绍页和教程的截图都由它生成
+```
+
+每次发布后：
+
+1. 改 `site/index.html` 里两个下载链接的版本路径，以及"当前版本"。
+2. 教程里的安装说明（系统要求、签名情况、更新方式）如果变了，中英文两版一起改。
+3. 界面有变化就重新截图：`node support/screenshots.mjs`。它需要本机装有 Google Chrome。
+4. 部署：
+
+   ```bash
+   npm --prefix apps/docs run build
+   rsync -rlp --exclude .DS_Store --exclude tools/ site/ jianyun-idc:/root/app/cursor-byok/
+   rsync -rlp --delete apps/docs/out/ jianyun-idc:/root/app/cursor-byok/docs/
+   ssh jianyun-idc 'rsync -a --delete /root/app/cursor-byok/ /var/www/cursor-byok/'
+   ```
+
+`/root/app/cursor-byok` 是服务器上的原件，教程在它的 `docs/` 子目录里。nginx 的 worker 读不到 `/root` 下的文件，所以实际服务的是同步到 `/var/www/cursor-byok` 的副本，改完原件要同步一次。对应的 nginx 配置有两处：`/etc/nginx/sites-available/cursor-byok` 是 8089 端口的独立站点，`orca-agent` 里的 `location ^~ /cursor-byok/` 是 `agent.yichuxue.com` 下的路径。改 nginx 配置时先备份，`nginx -t` 通过后再 reload。
+
+截图用的是桌面端演示构建里的模拟数据。
 
 ## OSS 上的结构
 

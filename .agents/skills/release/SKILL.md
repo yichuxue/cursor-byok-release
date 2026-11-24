@@ -49,3 +49,7 @@ After publication is explicitly authorized, follow `RELEASING.md`:
 2. `make release-windows WINDOWS_EXE=... [WINDOWS_SETUP=...]` packages an executable built on Windows and signs it on the Mac, so the key never leaves the Mac.
 3. `python3 support/release/release.py plan --dir target/publish` regenerates the manifests from the staged artifacts, verifying every signature against the shipped public key, and shows exactly what will be uploaded. Review it with the maintainer.
 4. `make release-publish` does the same and then uploads, then fetches every object anonymously. Report the two manifest URLs and the verified object count. If the anonymous check fails with HTTP 403, the bucket is not public-read or still has block public access on.
+
+## Intro page and tutorial
+
+`site/` is the static intro page; its download links and "current version" are hardcoded in `site/index.html`. `apps/docs/` is the tutorial at `/cursor-byok/docs/`, a static Next.js export that the app's "使用教程" menu entry opens; review its installation page, in both languages, when system requirements, signing, or the update flow change. After both platforms are published, offer to update them, rerun `node support/screenshots.mjs` if the UI changed, and deploy as described in the "介绍页和教程" section of `RELEASING.md`. Deploying writes to the maintainer's server, so it needs the maintainer's go-ahead each time.
