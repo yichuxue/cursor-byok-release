@@ -1,0 +1,87 @@
+---
+title: Installation
+description: Download Cursor BYOK, complete local initialization, and verify it is running.
+icon: Download
+---
+
+## Download the app
+
+Go to the [download page](https://agent.yichuxue.com/cursor-byok/#download) and download the installer for your system:
+
+- **macOS**: Apple Silicon (M-series chips) on macOS 11 or later. The installer is signed with a Developer ID and notarized by Apple, so it opens directly.
+- **Windows**: 64-bit Windows 10 or later. The installer is not code-signed, so SmartScreen warns on first run: choose **More info**, then **Run anyway**.
+
+There are no installers for Intel Macs or Linux.
+
+## First launch
+
+<Steps>
+
+<Step>
+
+### Open model configuration
+
+After launching the app, open **Cursor** under **Models** in the sidebar. If the local CA has not been initialized, the page shows an initialization entry.
+
+</Step>
+
+<Step>
+
+### Initialize the local CA
+
+Click **Initialize CA**. The local CA is used to inspect HTTPS requests from Cursor on your device; its files never leave your machine.
+
+When the system asks for authorization, follow the instructions shown in the app to complete the trust step in your terminal, then return to the app and click **I've initialized it — refresh**.
+
+</Step>
+
+<Step>
+
+### Add your first model
+
+Click **Add model** in the top-right corner, choose the OpenAI or Anthropic type or pick a preset, fill in the upstream service parameters, and save. See [Model Configuration](./model-configuration.mdx) for details on each field.
+
+</Step>
+
+<Step>
+
+### Run the connectivity test
+
+Click **Test** on the model card. Once the test passes, the model appears in Cursor's model list.
+
+</Step>
+
+<Step>
+
+### Completely restart Cursor after an upgrade or first setup
+
+After upgrading Cursor or configuring a model for the first time, **quit Cursor completely and restart it once**. Closing only the window is not enough; make sure the Cursor process has stopped before opening it again.
+
+</Step>
+
+<Step>
+
+### Start a new conversation
+
+After Cursor restarts, start a new conversation and select your configured model from the model list. Do not continue a conversation opened before setup, and do not select **Auto**.
+
+</Step>
+
+</Steps>
+
+## Verify the installation
+
+After configuration, confirm that:
+
+- The model configuration page no longer shows the CA initialization prompt.
+- At least one model passes the connectivity test.
+- Cursor BYOK stays running.
+- Cursor has been quit completely and restarted once.
+- You started a new conversation instead of continuing one opened before setup.
+- The configured display name shows up in Cursor's model list.
+
+If any of these steps fail, head to [Frequently Asked Questions](./faq.mdx).
+
+## Updates
+
+The app checks for updates when it starts and shows a notice at the top when a new version is available; install it from **System settings**. You can also click **Check for updates** on the same page. You do not need to delete existing model configurations before updating.

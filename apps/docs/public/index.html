@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <meta name="robots" content="noindex">
+    <title>Cursor BYOK 使用教程</title>
+    <script>
+      // 文档站的每种语言都带前缀。静态导出没有服务端跳转，这里按浏览器语言选一种。
+      var languages = (navigator.languages && navigator.languages.length ? navigator.languages : [navigator.language]);
+      var english = languages.some(function (language) { return /^en\b/i.test(language); });
+      location.replace((english ? 'en' : 'zh') + '/docs/');
+    </script>
+  </head>
+  <body>
+    <p><a href="zh/docs/">使用教程</a></p>
+    <p><a href="en/docs/">Documentation</a></p>
+  </body>
+</html>

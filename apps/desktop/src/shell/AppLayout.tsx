@@ -25,7 +25,7 @@ type MenuItem =
 
 const keptAlivePages = ["/", "/calls", "/settings", "/harness/cursor", "/plugins"];
 const tutorialReadStorageKey = "cursor-byok:tutorial-read";
-const tutorialUrl = "https://docs.leokun.cn";
+const tutorialUrl = "https://agent.yichuxue.com/cursor-byok/docs/";
 
 export function AppLayout() {
   const { busy, cursorHarness } = useAppStore();

@@ -13,6 +13,11 @@ git log --oneline d06c85d..upstream/main   # upstream commits since the baseline
 git merge upstream/main                    # or cherry-pick individual commits
 ```
 
+## Differences kept on purpose
+
+- The "使用教程" menu entry in `apps/desktop/src/shell/AppLayout.tsx` opens this repository's own tutorial at https://agent.yichuxue.com/cursor-byok/docs/ instead of https://docs.leokun.cn. As of 2026-11-24 the original site serves an empty page and fails the TLS handshake over HTTPS, and the original project is archived. The URL is the only line that differs from the upstream in that file; keep it when merging.
+- `apps/docs` does not exist in the upstream. It was restored on 2026-11-24 from the original project's history (`leookun/cursor-byok`, the parent of commit `1734216`, reachable through the `apexgp` remote), where it was removed on 2026-09-04. It was then cut down to a static export: the Cloudflare deployment, the search API, the `llms.txt` routes, the OG image route, the landing page and the blog are gone. Its content was rewritten for this repository (download links, default model, TAB modes, current page names), and its screenshots are generated from this repository's demo build. There is nothing to merge from the upstream for it.
+
 # ApexGP cursor-byok
 
 - Repository: https://github.com/ApexGP/cursor-byok
