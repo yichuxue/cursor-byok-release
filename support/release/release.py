@@ -14,14 +14,17 @@ from __future__ import annotations
 
 import argparse
 import base64
+import contextlib
 import hashlib
 import json
 import mimetypes
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 import urllib.error
 import urllib.request
 import warnings
@@ -37,6 +40,10 @@ TAURI_CONFIG = DESKTOP / "src-tauri/tauri.conf.json"
 DESKTOP_PACKAGE = DESKTOP / "package.json"
 RELEASE_NOTES = ROOT / ".github/release-notes"
 STAGE = ROOT / "target/publish"
+# Developer ID material for macOS, kept out of Git: build.keychain-db with its
+# password and, to notarize, notary.env. Absent, bundles are signed ad hoc.
+SIGNING_DIR = ROOT / "signing"
+NOTARIZATION = {"APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"}
 DEFAULT_KEY = Path("~/.config/cursor-byok/updater-private.key").expanduser()
 MACOS_TARGET = "aarch64-apple-darwin"
 MACOS_INSTALLER = "dmg"
@@ -198,59 +205,193 @@ def macos_platform(target: str) -> str:
     return f"darwin-{target.partition('-')[0]}"
 
 
+def security(*arguments: str) -> str:
+    """Run the macOS `security` tool quietly. It prints nothing secret on success."""
+    result = subprocess.run(["security", *arguments], capture_output=True, text=True)
+    if result.returncode != 0:
+        lines = (result.stderr or result.stdout).strip().splitlines()
+        raise ReleaseError(
+            f"security {arguments[0]} failed: {lines[-1] if lines else 'no output'}"
+        )
+    return result.stdout
+
+
+def notarization_env(path: Path) -> dict[str, str]:
+    """Tauri's notarization variables from a notary.env file. Tauri calls the app
+    specific password APPLE_PASSWORD; the file, like electron-builder, calls it
+    APPLE_APP_SPECIFIC_PASSWORD."""
+    values = {}
+    for line in path.read_text(encoding="utf-8").splitlines():
+        line = line.strip()
+        if line and not line.startswith("#") and "=" in line:
+            name, _, value = line.partition("=")
+            values[name.strip()] = value.strip().strip("\"'")
+    names = {
+        "APPLE_ID": "APPLE_ID",
+        "APPLE_APP_SPECIFIC_PASSWORD": "APPLE_PASSWORD",
+        "APPLE_PASSWORD": "APPLE_PASSWORD",
+        "APPLE_TEAM_ID": "APPLE_TEAM_ID",
+    }
+    env = {renamed: values[name] for name, renamed in names.items() if values.get(name)}
+    # Name what is missing the way the file spells it.
+    missing = sorted(
+        "APPLE_APP_SPECIFIC_PASSWORD" if name == "APPLE_PASSWORD" else name
+        for name in NOTARIZATION - env.keys()
+    )
+    if missing:
+        raise ReleaseError(f"{path.name} must define {', '.join(missing)} to notarize")
+    return env
+
+
+@contextlib.contextmanager
+def apple_signing(directory: Path | None = None):
+    """Yield the signing variables for Tauri's macOS build and restore the keychain
+    search list afterwards.
+
+    signing/build.keychain-db with its password unlocks a keychain holding the
+    Developer ID Application identity; Tauri is pointed at it and, when
+    signing/notary.env exists, notarizes and staples. Without the keychain the
+    bundle is signed ad hoc. APPLE_SIGNING_IDENTITY already in the environment is
+    used as it is, with whatever notarization variables the environment holds."""
+    directory = directory or SIGNING_DIR
+    if os.environ.get("APPLE_SIGNING_IDENTITY"):
+        yield {
+            name: os.environ[name]
+            for name in ("APPLE_SIGNING_IDENTITY", *sorted(NOTARIZATION))
+            if os.environ.get(name)
+        }
+        return
+    keychain = directory / "build.keychain-db"
+    password_file = directory / "keychain.password"
+    if not (keychain.is_file() and password_file.is_file()):
+        yield {"APPLE_SIGNING_IDENTITY": "-"}
+        return
+    search_list = shlex.split(security("list-keychains", "-d", "user"))
+    password = password_file.read_text(encoding="utf-8").strip()
+    try:
+        security("unlock-keychain", "-p", password, str(keychain))
+    except ReleaseError as error:
+        raise ReleaseError(
+            f"cannot unlock {keychain} with the password in {password_file}"
+        ) from error
+    security("list-keychains", "-d", "user", "-s", str(keychain), *search_list)
+    try:
+        identities = security("find-identity", "-v", "-p", "codesigning", str(keychain))
+        match = re.search(r'"(Developer ID Application: [^"]+)"', identities)
+        if not match:
+            raise ReleaseError(f"{keychain} holds no valid Developer ID Application identity")
+        env = {"APPLE_SIGNING_IDENTITY": match.group(1)}
+        if (directory / "notary.env").is_file():
+            env.update(notarization_env(directory / "notary.env"))
+        yield env
+    finally:
+        try:
+            security("list-keychains", "-d", "user", "-s", *search_list)
+            security("lock-keychain", str(keychain))
+        except ReleaseError as error:
+            print(f"warning: could not restore the keychain search list: {error}", file=sys.stderr)
+
+
+def checked(command: list[str]) -> tuple[int, str]:
+    result = subprocess.run(command, capture_output=True, text=True)
+    return result.returncode, (result.stderr or result.stdout).strip()
+
+
+def verify_macos_signature(archive: Path, dmg: Path | None, notarized: bool) -> None:
+    """Fail unless the staged app is correctly signed and, when it was built with
+    a Developer ID, notarized with its ticket stapled; likewise the DMG. This is
+    what Gatekeeper on another Mac judges the release by."""
+    with tempfile.TemporaryDirectory() as directory:
+        try:
+            subprocess.run(["tar", "-xzf", str(archive), "-C", directory], check=True)
+        except subprocess.CalledProcessError as error:
+            raise ReleaseError(f"cannot unpack {archive}") from error
+        apps = sorted(Path(directory).glob("*.app"))
+        if len(apps) != 1:
+            raise ReleaseError(f"{archive.name} must hold exactly one .app, found {len(apps)}")
+        app = apps[0]
+        code, output = checked(["codesign", "--verify", "--deep", "--strict", str(app)])
+        if code:
+            raise ReleaseError(f"the app in {archive.name} is not correctly signed: {output}")
+        checks = []
+        if notarized:
+            checks = [
+                ["spctl", "--assess", "--type", "execute", str(app)],
+                ["xcrun", "stapler", "validate", str(app)],
+            ]
+            if dmg is not None:
+                checks.append(["xcrun", "stapler", "validate", str(dmg)])
+        for command in checks:
+            code, output = checked(command)
+            if code:
+                raise ReleaseError(
+                    f"{' '.join(command[:3])} rejected {Path(command[-1]).name}: {output[:200]}"
+                )
+    print(
+        "signature verified"
+        + ("; notarized by Apple with the ticket stapled" if notarized else " (ad hoc, not notarized)")
+    )
+
+
 def build_macos(
     key: Path = DEFAULT_KEY,
     target: str = MACOS_TARGET,
     installer: str | None = MACOS_INSTALLER,
-    stage: Path = STAGE,
+    stage: Path | None = None,
 ) -> None:
-    """Build and sign the macOS updater bundle, optionally the DMG, and stage them."""
+    """Build, sign, and where material allows notarize the macOS updater bundle
+    and optionally the DMG, then stage and verify them."""
+    stage = stage or STAGE
     if installer not in (None, MACOS_INSTALLER):
         raise ReleaseError(f"unsupported macOS installer {installer!r}")
     keycheck(key)
     version = app_version()
-    # Tauri signs the bundle only when told to. "-" is an ad-hoc identity: the
-    # bundle is sealed and Gatekeeper can assess it, though it is still not
-    # notarized. An identity already set in the environment, such as a Developer
-    # ID, wins.
-    env = {
-        "TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve()),
-        "APPLE_SIGNING_IDENTITY": os.environ.get("APPLE_SIGNING_IDENTITY") or "-",
-    }
-    steps = [("Building and signing the macOS updater bundle", "app")]
-    if installer:
-        steps.append(("Building the macOS DMG, which needs a desktop session", installer))
-    for title, bundles in steps:
-        run(
-            f"{title} ({target})",
-            ["npm", "run", "tauri:build", "--", "--target", target, "--bundles", bundles],
-            DESKTOP,
-            env,
+    # Tauri signs the bundle only when told to: with a Developer ID when the
+    # signing material is available, otherwise "-" (ad hoc).
+    with apple_signing() as signing:
+        notarized = NOTARIZATION <= signing.keys()
+        print(
+            "==> Signing with the Developer ID and notarizing with Apple, "
+            "which can take several minutes"
+            if notarized
+            else f"==> Signing ad hoc with {signing['APPLE_SIGNING_IDENTITY']}"
         )
+        env = {**signing, "TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve())}
+        steps = [("Building and signing the macOS updater bundle", "app")]
+        if installer:
+            steps.append(("Building the macOS DMG, which needs a desktop session", installer))
+        for title, bundles in steps:
+            run(
+                f"{title} ({target})",
+                ["npm", "run", "tauri:build", "--", "--target", target, "--bundles", bundles],
+                DESKTOP,
+                env,
+            )
     bundle = ROOT / "target" / target / "release" / "bundle"
     out = stage / version
     out.mkdir(parents=True, exist_ok=True)
     artifact = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[macos_platform(target)]}"
     copy_one(bundle / "macos" / "*.app.tar.gz", out / artifact)
     copy_one(bundle / "macos" / "*.app.tar.gz.sig", out / f"{artifact}.sig")
+    dmg = None
     if installer:
         arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
         if arch is None:
             raise ReleaseError(f"unsupported macOS target {target!r}")
-        copy_one(
-            bundle / installer / "Cursor*.dmg",
-            out / f"cursor-byok-{version}-macos-{arch}.{installer}",
-        )
+        dmg = out / f"cursor-byok-{version}-macos-{arch}.{installer}"
+        copy_one(bundle / installer / "Cursor*.dmg", dmg)
+    verify_macos_signature(out / artifact, dmg, notarized)
 
 
 def build_windows(
     exe: Path,
     setup: Path | None = None,
     key: Path = DEFAULT_KEY,
-    stage: Path = STAGE,
+    stage: Path | None = None,
 ) -> None:
     """Package an executable built on Windows and sign it here, so the private key
     never leaves this machine. See RELEASING.md for the Windows build step."""
+    stage = stage or STAGE
     for option, path in (("--exe", exe), ("--setup", setup)):
         if path is not None and not path.is_file():
             raise ReleaseError(f"{option}: no such file: {path}")
@@ -329,7 +470,7 @@ def staged_platforms(directory: Path, version: str) -> dict[str, Path]:
 
 
 def write_manifests(
-    stage: Path = STAGE,
+    stage: Path | None = None,
     base_url: str | None = None,
     public_key: str | None = None,
     version: str | None = None,
@@ -340,6 +481,7 @@ def write_manifests(
     ``portable-latest.json`` lists the Windows archive its updater reads. A manifest
     is written only once its platform is staged, and every signature is checked
     against the public key shipped in the app."""
+    stage = stage or STAGE
     version = version or app_version()
     base_url = base_url if base_url is not None else load_channel().base_url
     public_key = public_key or updater_public_key()
@@ -459,7 +601,7 @@ def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) ->
 
 
 def publish(
-    stage: Path = STAGE,
+    stage: Path | None = None,
     force: bool = False,
     channel: Channel | None = None,
     bucket=None,
@@ -469,6 +611,7 @@ def publish(
     OSS with the same content is skipped, so macOS and Windows can be published
     separately. An artifact that differs is never replaced, because clients cache
     a version's artifacts forever; ``force`` overrides that."""
+    stage = stage or STAGE
     channel = channel or load_channel()
     version = app_version()
     write_manifests(stage, channel.base_url, updater_public_key(), version)

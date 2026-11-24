@@ -173,14 +173,44 @@ class ReleaseTestCase(unittest.TestCase):
                 ("RELEASE_NOTES", self.root / "notes"),
                 ("TAURI_CONFIG", self.config),
                 ("ROOT", self.root),
+                ("SIGNING_DIR", self.root / "signing"),
             )
         ]
         for patcher in patchers:
             patcher.start()
             self.addCleanup(patcher.stop)
+        # A developer's shell may carry Apple signing variables; no test may see them,
+        # and a failing assertion must never print one of their values.
+        apple = {name: "" for name in os.environ if name.startswith("APPLE_")}
+        if apple:
+            environment = mock.patch.dict("os.environ", apple)
+            environment.start()
+            self.addCleanup(environment.stop)
 
     def sign(self, data: bytes, comment: str = "timestamp:0\tfile:x") -> str:
         return signature_b64(self.signing_key, data, self.key_id, comment)
+
+    def stage_signing_material(self) -> Path:
+        """A stand-in for signing/: a keychain with its password and notarization settings."""
+        directory = self.root / "signing"
+        write(directory / "build.keychain-db", "not a real keychain")
+        write(directory / "keychain.password", "keychain secret\n")
+        write(
+            directory / "notary.env",
+            'APPLE_ID="developer@example.com"\nAPPLE_APP_SPECIFIC_PASSWORD=app-specific\nAPPLE_TEAM_ID=TEAM123\n',
+        )
+        return directory
+
+    def security(self, *arguments: str) -> str:
+        """Answers like the macOS `security` tool for a keychain holding one identity."""
+        if arguments[0] == "list-keychains" and "-s" not in arguments:
+            return '    "/Users/example/Library/Keychains/login.keychain-db"\n'
+        if arguments[0] == "find-identity":
+            return (
+                '  1) 0123456789ABCDEF0123456789ABCDEF01234567 '
+                '"Developer ID Application: Example (TEAM123)"\n     1 valid identities found\n'
+            )
+        return ""
 
     def stage_macos(self) -> None:
         """Signed macOS artifacts as build-macos leaves them."""
@@ -195,6 +225,164 @@ class ReleaseTestCase(unittest.TestCase):
         artifact = write(self.version_dir / name, name)
         write(self.version_dir / f"{name}.sig", self.sign(name.encode("utf-8")))
         return artifact
+
+
+class AppleSigningTests(ReleaseTestCase):
+    LOGIN = "/Users/example/Library/Keychains/login.keychain-db"
+
+    def calls(self) -> list[tuple[str, ...]]:
+        with mock.patch.object(release, "security", side_effect=self.security) as security:
+            yield security
+
+    def test_without_signing_material_the_bundle_is_signed_ad_hoc(self):
+        with mock.patch.object(release, "security") as security:
+            with release.apple_signing() as env:
+                self.assertEqual(env, {"APPLE_SIGNING_IDENTITY": "-"})
+        security.assert_not_called()
+
+    def test_an_identity_from_the_environment_is_used_as_is(self):
+        environment = {"APPLE_SIGNING_IDENTITY": "Developer ID Application: Someone (TEAM1)", "APPLE_TEAM_ID": "TEAM1"}
+        with mock.patch.dict("os.environ", environment, clear=True), mock.patch.object(release, "security") as security:
+            with release.apple_signing() as env:
+                self.assertEqual(
+                    env,
+                    {"APPLE_SIGNING_IDENTITY": "Developer ID Application: Someone (TEAM1)", "APPLE_TEAM_ID": "TEAM1"},
+                )
+        security.assert_not_called()
+
+    def test_the_keychain_is_unlocked_for_the_build_and_the_search_list_restored(self):
+        self.stage_signing_material()
+        keychain = str(self.root / "signing/build.keychain-db")
+        with mock.patch.object(release, "security", side_effect=self.security) as security:
+            with release.apple_signing() as env:
+                inside = [call.args for call in security.call_args_list]
+                self.assertEqual(
+                    env,
+                    {
+                        "APPLE_SIGNING_IDENTITY": "Developer ID Application: Example (TEAM123)",
+                        "APPLE_ID": "developer@example.com",
+                        "APPLE_PASSWORD": "app-specific",
+                        "APPLE_TEAM_ID": "TEAM123",
+                    },
+                )
+        self.assertEqual(
+            inside,
+            [
+                ("list-keychains", "-d", "user"),
+                ("unlock-keychain", "-p", "keychain secret", keychain),
+                ("list-keychains", "-d", "user", "-s", keychain, self.LOGIN),
+                ("find-identity", "-v", "-p", "codesigning", keychain),
+            ],
+        )
+        self.assertEqual(
+            [call.args for call in security.call_args_list][len(inside) :],
+            [("list-keychains", "-d", "user", "-s", self.LOGIN), ("lock-keychain", keychain)],
+        )
+
+    def test_without_notary_env_the_identity_is_used_but_nothing_is_notarized(self):
+        self.stage_signing_material()
+        (self.root / "signing/notary.env").unlink()
+        with mock.patch.object(release, "security", side_effect=self.security):
+            with release.apple_signing() as env:
+                self.assertEqual(env, {"APPLE_SIGNING_IDENTITY": "Developer ID Application: Example (TEAM123)"})
+
+    def test_the_search_list_is_restored_even_when_the_build_fails(self):
+        self.stage_signing_material()
+        keychain = str(self.root / "signing/build.keychain-db")
+        with mock.patch.object(release, "security", side_effect=self.security) as security:
+            with self.assertRaises(RuntimeError), release.apple_signing():
+                raise RuntimeError("the build failed")
+        self.assertEqual(
+            [call.args for call in security.call_args_list][-2:],
+            [("list-keychains", "-d", "user", "-s", self.LOGIN), ("lock-keychain", keychain)],
+        )
+
+    def test_a_wrong_keychain_password_is_reported_without_echoing_the_password(self):
+        self.stage_signing_material()
+        keychain = str(self.root / "signing/build.keychain-db")
+
+        def refusing(*arguments: str) -> str:
+            if arguments[0] == "unlock-keychain":
+                raise release.ReleaseError("security unlock-keychain failed: password is not correct")
+            return self.security(*arguments)
+
+        with mock.patch.object(release, "security", side_effect=refusing) as security:
+            with self.assertRaises(release.ReleaseError) as stopped:
+                with release.apple_signing():
+                    self.fail("the keychain must not be usable with a wrong password")
+        self.assertRegex(
+            str(stopped.exception),
+            r"cannot unlock .*build\.keychain-db with the password in .*keychain\.password",
+        )
+        self.assertNotIn("keychain secret", str(stopped.exception))
+        # The search list was never changed, so there is nothing to restore.
+        self.assertEqual([call.args[0] for call in security.call_args_list], ["list-keychains", "unlock-keychain"])
+
+    def test_a_keychain_without_a_developer_id_is_an_error(self):
+        self.stage_signing_material()
+        reply = mock.Mock(return_value='    1) ABC "Apple Development: Example (TEAM123)"\n')
+        with mock.patch.object(release, "security", reply):
+            with self.assertRaisesRegex(release.ReleaseError, "no valid Developer ID Application identity"):
+                with release.apple_signing():
+                    pass
+
+    def test_notarization_settings_must_be_complete(self):
+        path = write(self.root / "notary.env", "APPLE_ID=developer@example.com\nAPPLE_TEAM_ID=TEAM123\n")
+        with self.assertRaisesRegex(release.ReleaseError, "must define APPLE_APP_SPECIFIC_PASSWORD"):
+            release.notarization_env(path)
+        path = write(self.root / "notary.env", "# comment\n\nAPPLE_ID = 'developer@example.com' \nAPPLE_PASSWORD=pw\nAPPLE_TEAM_ID=TEAM123\n")
+        self.assertEqual(
+            release.notarization_env(path),
+            {"APPLE_ID": "developer@example.com", "APPLE_PASSWORD": "pw", "APPLE_TEAM_ID": "TEAM123"},
+        )
+
+
+class VerifyMacosSignatureTests(ReleaseTestCase):
+    def archive(self, names: list[str]) -> Path:
+        import tarfile
+
+        archive = self.root / "bundle.app.tar.gz"
+        with tarfile.open(archive, "w:gz") as tar:
+            for name in names:
+                member = tarfile.TarInfo(name)
+                payload = name.encode()
+                member.size = len(payload)
+                tar.addfile(member, io.BytesIO(payload))
+        return archive
+
+    def test_an_archive_without_exactly_one_app_is_an_error(self):
+        archive = self.archive(["Cursor BYOK.app/Contents/Info.plist", "Other.app/Contents/Info.plist"])
+        with self.assertRaisesRegex(release.ReleaseError, "exactly one .app"):
+            release.verify_macos_signature(archive, None, False)
+
+    def test_an_ad_hoc_bundle_is_only_checked_for_a_valid_signature(self):
+        archive = self.archive(["Cursor BYOK.app/Contents/Info.plist"])
+        with mock.patch.object(release, "checked", return_value=(0, "")) as checked:
+            release.verify_macos_signature(archive, None, False)
+        self.assertEqual([call.args[0][:1] for call in checked.call_args_list], [["codesign"]])
+        self.assertIn("signature verified (ad hoc, not notarized)", self.stdout.getvalue())
+
+    def test_a_developer_id_bundle_must_be_notarized_and_stapled(self):
+        archive = self.archive(["Cursor BYOK.app/Contents/Info.plist"])
+        with mock.patch.object(release, "checked", return_value=(0, "")) as checked:
+            release.verify_macos_signature(archive, self.root / "installer.dmg", True)
+        self.assertEqual(
+            [" ".join(call.args[0][:2]) for call in checked.call_args_list],
+            ["codesign --verify", "spctl --assess", "xcrun stapler", "xcrun stapler"],
+        )
+        self.assertEqual(checked.call_args_list[-1].args[0][-1], str(self.root / "installer.dmg"))
+        self.assertIn("notarized by Apple with the ticket stapled", self.stdout.getvalue())
+
+    def test_an_unsigned_or_unnotarized_bundle_stops_the_release(self):
+        archive = self.archive(["Cursor BYOK.app/Contents/Info.plist"])
+        with mock.patch.object(release, "checked", return_value=(0, "")):
+            release.verify_macos_signature(archive, None, True)
+        with mock.patch.object(release, "checked", side_effect=[(1, "code has no resources"), (0, "")]):
+            with self.assertRaisesRegex(release.ReleaseError, "not correctly signed: code has no resources"):
+                release.verify_macos_signature(archive, None, False)
+        with mock.patch.object(release, "checked", side_effect=[(0, ""), (0, ""), (1, "The binary is not stapled")]):
+            with self.assertRaisesRegex(release.ReleaseError, r"xcrun stapler validate rejected Cursor BYOK\.app: .*not stapled"):
+                release.verify_macos_signature(archive, None, True)
 
 
 class BuildMacosTests(ReleaseTestCase):
@@ -214,6 +402,11 @@ class BuildMacosTests(ReleaseTestCase):
                 write(bundle / "dmg/Cursor BYOK_1.2.3_aarch64.dmg", "dmg")
 
         patcher = mock.patch.object(release, "run", build)
+        patcher.start()
+        self.addCleanup(patcher.stop)
+        # The staged bundle is a fake text file; record the signature check instead of running it.
+        self.verified = mock.Mock()
+        patcher = mock.patch.object(release, "verify_macos_signature", self.verified)
         patcher.start()
         self.addCleanup(patcher.stop)
 
@@ -242,6 +435,22 @@ class BuildMacosTests(ReleaseTestCase):
         self.assertEqual(
             [path.name for path in release.write_manifests(self.stage, BASE_URL)], ["latest.json"]
         )
+        self.verified.assert_called_once_with(
+            self.version_dir / MACOS_ARTIFACT,
+            self.version_dir / "cursor-byok-1.2.3-macos-arm64.dmg",
+            False,
+        )
+
+    def test_signing_material_switches_the_build_to_the_developer_id_and_notarization(self):
+        self.stage_signing_material()
+        with mock.patch.object(release, "security", side_effect=self.security):
+            release.build_macos(self.key, installer=None, stage=self.stage)
+        self.assertEqual(
+            [env["APPLE_SIGNING_IDENTITY"] for _, _, env in self.commands],
+            ["Developer ID Application: Example (TEAM123)"],
+        )
+        self.assertEqual(self.commands[0][2]["APPLE_PASSWORD"], "app-specific")
+        self.verified.assert_called_once_with(self.version_dir / MACOS_ARTIFACT, None, True)
 
     def test_installer_can_be_skipped_for_a_machine_without_a_desktop_session(self):
         release.build_macos(self.key, installer=None, stage=self.stage)

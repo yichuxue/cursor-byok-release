@@ -25,6 +25,21 @@ npm --prefix apps/desktop exec tauri -- signer generate -w ~/.config/cursor-byok
 - 不想要口令的话，在命令里加 `--ci`，生成不带口令的密钥，之后构建时不需要再输入任何东西。
 - 私钥不要放进仓库目录、聊天记录或阿里云。这个目录里有 AI 代理在读写文件。
 
+### 用开发者证书签名并公证（可选）
+
+没有这一节的内容时，macOS 应用只做 ad-hoc 签名，在别的 Mac 上第一次打开需要手动放行。放上材料后，`make release-macos` 会用 Developer ID 签名、提交 Apple 公证并把票据装订进应用和 DMG，之后第一次打开就能直接打开。
+
+```
+signing/                        # 已被 .gitignore 忽略，绝不提交
+├── build.keychain-db           # 专用钥匙串，里面是 Developer ID Application 证书和私钥
+├── keychain.password           # 这个钥匙串的密码
+└── notary.env                  # 公证凭据：APPLE_ID、APPLE_APP_SPECIFIC_PASSWORD、APPLE_TEAM_ID
+```
+
+工具只在进行构建的那段时间里解锁这个钥匙串、把它临时加进钥匙串搜索列表，构建结束后恢复原状并重新锁上。身份从钥匙串里自动查找，不需要写死名字；`notary.env` 缺失时只签名、不公证。环境里已经设置了 `APPLE_SIGNING_IDENTITY` 时，以环境里的为准。
+
+这张证书签过的所有应用共用它的信誉：证书一旦失效或被吊销，这些应用在用户电脑上都会打不开。用公司的证书签新应用之前，先确认已经获得批准。
+
 ### OSS
 
 1. 新建 bucket `cursor-byok`（华南1 广州）。新 bucket 默认开启"阻止公共访问"，它优先于读写权限：先在 bucket 的"权限控制"里把它关掉，再把读写权限设为**公共读**。只改读写权限的话，匿名访问仍然返回 403。bucket 里只有公开的安装包。
@@ -46,7 +61,7 @@ pip3 install oss2 cryptography
 ## 每次发布
 
 1. **改版本号并写发布说明。** `apps/desktop/package.json`、`package-lock.json`（两处）、`src-tauri/Cargo.toml`、`tauri.conf.json`、`Cargo.lock` 里的桌面版本保持一致，并新建 `.github/release-notes/<版本>.md`，首行是 `# Cursor BYOK v<版本>`。这份文件的内容会作为更新说明写进清单。版本号只能递增。
-2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `tauri.conf.json` 里的公钥是同一对，再构建、签名，结果暂存到 `target/publish/<版本>/`。
+2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `tauri.conf.json` 里的公钥是同一对，再构建、签名（有开发者证书时还会公证，要等 Apple 审核，通常几分钟），最后检查产物的签名，结果暂存到 `target/publish/<版本>/`。
 3. **Windows。** 在 Windows 上构建，这一步不需要私钥：
 
    ```bat
@@ -79,13 +94,13 @@ pip3 install oss2 cryptography
 
 DMG 的生成要用到桌面会话（Finder 负责摆放图标），在终端里正常运行即可；在没有桌面的环境下可以加 `MACOS_INSTALLER=` 跳过 DMG，只生成更新包。
 
-构建时会用 `-` 这个身份给 macOS 应用做 ad-hoc 签名，让应用包被封印、能被系统校验。环境里已经设置了 `APPLE_SIGNING_IDENTITY`（比如开发者证书）时以环境里的为准。
+Tauri 只有在被明确要求时才给 macOS 应用签名，所以工具总是会指定一个身份：有 `signing/` 材料时用其中的 Developer ID，否则用 `-`（ad-hoc），保证应用包被完整封印、能被系统校验。
 
 ## 在别的 Mac 上安装
 
 - 支持 Apple Silicon（M 系列芯片）和 macOS 11 及以上。Intel Mac 不能运行这个包。
-- 应用没有经过 Apple 公证，所以**第一次打开会被系统拦下**，提示无法验证开发者。这时打开"系统设置 → 隐私与安全性"，在"安全性"一栏点"仍要打开"，之后就能正常打开。用终端也可以：`xattr -dr com.apple.quarantine "/Applications/Cursor BYOK.app"`。
-- 如果要让它第一次就能直接打开，需要 Apple 开发者账号（Developer ID 证书）并做公证，这需要你自己的账号，目前没有配置。
+- **用开发者证书签名并公证过的包，第一次就能直接打开。**
+- 只做了 ad-hoc 签名的包没有经过 Apple 公证，**第一次打开会被系统拦下**，提示无法验证开发者。这时打开"系统设置 → 隐私与安全性"，在"安全性"一栏点"仍要打开"，之后就能正常打开。用终端也可以：`xattr -dr com.apple.quarantine "/Applications/Cursor BYOK.app"`。
 
 ## OSS 上的结构
 
