@@ -227,7 +227,13 @@ class BuildMacosTests(ReleaseTestCase):
             ],
         )
         key_path = str(self.key.resolve())
-        self.assertTrue(all(env == {"TAURI_SIGNING_PRIVATE_KEY": key_path} for _, _, env in self.commands))
+        # Without an identity Tauri leaves the bundle unsigned; "-" seals it ad hoc.
+        self.assertTrue(
+            all(
+                env == {"TAURI_SIGNING_PRIVATE_KEY": key_path, "APPLE_SIGNING_IDENTITY": "-"}
+                for _, _, env in self.commands
+            )
+        )
         self.assertEqual(
             sorted(path.name for path in self.version_dir.iterdir()),
             [MACOS_ARTIFACT, f"{MACOS_ARTIFACT}.sig", "cursor-byok-1.2.3-macos-arm64.dmg"],
@@ -254,6 +260,14 @@ class BuildMacosTests(ReleaseTestCase):
         )
         written = release.write_manifests(self.stage, BASE_URL)
         self.assertEqual(list(json.loads(written[0].read_text())["platforms"]), ["darwin-x86_64"])
+
+    def test_a_developer_identity_from_the_environment_is_kept(self):
+        with mock.patch.dict("os.environ", {"APPLE_SIGNING_IDENTITY": "Developer ID Application: Example"}):
+            release.build_macos(self.key, installer=None, stage=self.stage)
+        self.assertIn(
+            {"TAURI_SIGNING_PRIVATE_KEY": str(self.key.resolve()), "APPLE_SIGNING_IDENTITY": "Developer ID Application: Example"},
+            [env for _, _, env in self.commands],
+        )
 
     def test_a_build_that_produced_no_bundle_is_an_error(self):
         with mock.patch.object(release, "run", lambda *args, **options: None):

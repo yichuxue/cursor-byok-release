@@ -209,7 +209,14 @@ def build_macos(
         raise ReleaseError(f"unsupported macOS installer {installer!r}")
     keycheck(key)
     version = app_version()
-    env = {"TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve())}
+    # Tauri signs the bundle only when told to. "-" is an ad-hoc identity: the
+    # bundle is sealed and Gatekeeper can assess it, though it is still not
+    # notarized. An identity already set in the environment, such as a Developer
+    # ID, wins.
+    env = {
+        "TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve()),
+        "APPLE_SIGNING_IDENTITY": os.environ.get("APPLE_SIGNING_IDENTITY") or "-",
+    }
     steps = [("Building and signing the macOS updater bundle", "app")]
     if installer:
         steps.append(("Building the macOS DMG, which needs a desktop session", installer))
