@@ -4,6 +4,7 @@ import { currentAppVersion } from "../shared/native/appLifecycle";
 import type { DesktopPlatform } from "../shared/native/platform";
 import { WindowControls } from "./WindowControls";
 import { MacTrafficLights } from "./MacTrafficLights";
+import { UpdateButton } from "./UpdateButton";
 import styles from "./AppHeader.module.scss";
 
 type AppHeaderProps = {
@@ -28,13 +29,14 @@ export function AppHeader({ platform, nativeDesktop }: AppHeaderProps) {
     <div className={styles.dragLayer} data-tauri-drag-region aria-hidden="true" />
     <div className={styles.uiLayer}>
       {showMacTrafficLights && <MacTrafficLights />}
-      {showNativeUi && <>
-        <div className={styles.identity} aria-label="Cursor BYOK">
-          <img src={appIcon} alt="" />
-          <span>{t("Cursor 助手 v{version}", { version })}</span>
-        </div>
-        <WindowControls />
-      </>}
+      {showNativeUi && <div className={styles.identity} aria-label="Cursor BYOK">
+        <img src={appIcon} alt="" />
+        <span>{t("Cursor 助手 v{version}", { version })}</span>
+      </div>}
+      <div className={styles.trailing}>
+        <UpdateButton />
+        {showNativeUi && <WindowControls />}
+      </div>
     </div>
   </header>;
 }

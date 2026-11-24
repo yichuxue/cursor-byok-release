@@ -47,3 +47,21 @@
     flex: 0 0 auto;
   }
 }
+
+// What sits at the right of the header: the update button and, where the window
+// draws its own controls, those. The controls stay flush with the corner.
+.trailing {
+  position: relative;
+  z-index: 2;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-left: auto;
+  pointer-events: none;
+}
+
+// macOS has no window controls here. The button's right edge lines up with the
+// right edge of the toolbar's card underneath it.
+:global([data-platform="macos"]) .trailing {
+  padding-right: calc(var(--app-right-gutter) - var(--app-toolbar-shift));
+}

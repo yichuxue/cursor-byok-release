@@ -100,15 +100,6 @@ export function AppLifecycleSettingsCard() {
     }
   };
 
-  const updateNow = async () => {
-    try {
-      await updateStore.install();
-    } catch (cause) {
-      const error = cause instanceof Error ? cause.message : String(cause);
-      message(t("安装更新失败：{error}", { error }));
-    }
-  };
-
   return <TitledCard title={t("应用设置")}>
     <div className={styles.row}>
       <div>
@@ -154,8 +145,8 @@ export function AppLifecycleSettingsCard() {
           : t("当前版本 {version}", { version })}</small>
       </div>
       {availableVersion
-        ? <Button size="small" variant="primary" disabled={installing} onClick={() => void updateNow()}>
-            {installing ? t("安装中…") : t("下载并安装")}
+        ? <Button size="small" variant="primary" disabled={installing} onClick={() => updateStore.openDialog()}>
+            {t("下载并安装")}
             <span className={styles.updateDot} aria-hidden="true" />
           </Button>
         : <Button size="small" disabled={!native || checking} onClick={() => void checkUpdate()}>

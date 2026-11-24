@@ -1,0 +1,48 @@
+@use "../styles/typography" as type;
+
+// A control on a header strip that is otherwise a window-drag handle. It is sized
+// for that strip: 5px stay free above and below it.
+.button {
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  min-height: 20px;
+  height: 20px;
+  padding-inline: 8px;
+  font-size: type.$font-size-2xs;
+}
+
+// Looks like the app's tooltips, wide enough to read release notes in.
+.notes {
+  position: fixed;
+  z-index: 15000;
+  width: min(440px, calc(100vw - 16px));
+  overflow-y: auto;
+  padding: 12px 14px;
+  color: var(--vscode-editorHoverWidget-foreground, var(--vscode-foreground));
+  background: var(--vscode-editorHoverWidget-background);
+  border: 1px solid var(--vscode-editorHoverWidget-border);
+  border-radius: var(--oa-overlay-radius);
+  box-shadow: var(--oa-tooltip-shadow);
+  -webkit-user-select: text;
+  user-select: text;
+
+  scrollbar-width: thin;
+  scrollbar-color: var(--vscode-scrollbarSlider-background, rgba(0, 0, 0, 0.25)) transparent;
+
+  &::-webkit-scrollbar {
+    width: 8px;
+  }
+
+  &::-webkit-scrollbar-track {
+    background: transparent;
+  }
+
+  &::-webkit-scrollbar-thumb {
+    background: var(--vscode-scrollbarSlider-background, rgba(0, 0, 0, 0.25));
+    border-radius: 999px;
+  }
+
+  &::-webkit-scrollbar-thumb:hover {
+    background: var(--vscode-scrollbarSlider-hoverBackground, rgba(0, 0, 0, 0.4));
+  }
+}

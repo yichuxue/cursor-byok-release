@@ -1,0 +1,34 @@
+@use "../styles/typography" as type;
+
+.versions {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-xs;
+
+  strong {
+    color: var(--vscode-foreground);
+    font-weight: 600;
+  }
+}
+
+.progress {
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+
+  strong {
+    font-size: type.$font-size-base;
+  }
+
+  span {
+    color: var(--vscode-descriptionForeground);
+    font-size: type.$font-size-xs;
+  }
+}
+
+.error {
+  color: var(--vscode-errorForeground);
+  font-size: type.$font-size-xs;
+}

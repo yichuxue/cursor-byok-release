@@ -187,7 +187,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 314,
+          "line": 304,
           "column": 21
         }
       ]
@@ -247,7 +247,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 221,
+          "line": 223,
           "column": 12
         }
       ]
@@ -496,6 +496,18 @@
         }
       ]
     },
+    "12487befb4ba483c": {
+      "source": "立即更新",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 41,
+          "column": 18
+        }
+      ]
+    },
     "124be3f86f197802": {
       "source": "Token 消耗",
       "kind": "text",
@@ -667,20 +679,8 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 123,
+          "line": 125,
           "column": 16
-        }
-      ]
-    },
-    "19658d9fa9aa8de4": {
-      "source": "安装中…",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 158,
-          "column": 27
         }
       ]
     },
@@ -728,7 +728,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 157,
+          "line": 159,
           "column": 23
         }
       ]
@@ -980,6 +980,11 @@
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
           "line": 96,
           "column": 29
+        },
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 37,
+          "column": 12
         }
       ]
     },
@@ -992,8 +997,13 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 298,
+          "line": 288,
           "column": 122
+        },
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 54,
+          "column": 19
         }
       ]
     },
@@ -1006,6 +1016,18 @@
           "file": "features/models/LegacyModelImport.tsx",
           "line": 80,
           "column": 33
+        }
+      ]
+    },
+    "2539cf900d5b8d37": {
+      "source": "正在安装更新",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 48,
+          "column": 48
         }
       ]
     },
@@ -1030,8 +1052,13 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 154,
+          "line": 145,
           "column": 13
+        },
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 60,
+          "column": 30
         }
       ]
     },
@@ -1115,7 +1142,7 @@
         },
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 278,
+          "line": 280,
           "column": 70
         },
         {
@@ -1165,7 +1192,7 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 118,
+          "line": 119,
           "column": 20
         }
       ]
@@ -1282,7 +1309,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 117,
+          "line": 118,
           "column": 14
         }
       ]
@@ -1340,6 +1367,18 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 434,
           "column": 56
+        }
+      ]
+    },
+    "3055a035f0eb7a8b": {
+      "source": "更新",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateButton.tsx",
+          "line": 110,
+          "column": 8
         }
       ]
     },
@@ -1476,7 +1515,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 246,
+          "line": 248,
           "column": 32
         }
       ]
@@ -1671,7 +1710,7 @@
         },
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 278,
+          "line": 280,
           "column": 80
         },
         {
@@ -1688,7 +1727,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 112,
+          "line": 114,
           "column": 68
         }
       ]
@@ -1777,6 +1816,18 @@
         }
       ]
     },
+    "42bcba9a9f19ab30": {
+      "source": "正在下载更新",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 48,
+          "column": 34
+        }
+      ]
+    },
     "43cb41d62de2d179": {
       "source": "代理需要认证",
       "kind": "text",
@@ -1836,7 +1887,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 128,
+          "line": 119,
           "column": 17
         }
       ]
@@ -1888,7 +1939,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 153,
+          "line": 144,
           "column": 13
         }
       ]
@@ -1983,7 +2034,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 277,
+          "line": 279,
           "column": 12
         }
       ]
@@ -2007,7 +2058,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 112,
+          "line": 114,
           "column": 46
         }
       ]
@@ -2031,7 +2082,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 86,
+          "line": 87,
           "column": 67
         }
       ]
@@ -2147,7 +2198,7 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 106,
+          "line": 107,
           "column": 51
         }
       ]
@@ -2407,7 +2458,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 270,
+          "line": 272,
           "column": 7
         }
       ]
@@ -2422,7 +2473,7 @@
         {
           "file": "shell/AppHeader.tsx",
           "line": 34,
-          "column": 18
+          "column": 16
         }
       ]
     },
@@ -2641,7 +2692,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 151,
+          "line": 142,
           "column": 18
         }
       ]
@@ -2739,12 +2790,12 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 139,
+          "line": 130,
           "column": 18
         },
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 145,
+          "line": 136,
           "column": 16
         }
       ]
@@ -2780,7 +2831,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 52,
+          "line": 53,
           "column": 47
         }
       ]
@@ -3004,7 +3055,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 313,
+          "line": 303,
           "column": 31
         }
       ]
@@ -3049,20 +3100,6 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 81,
           "column": 18
-        }
-      ]
-    },
-    "7d9f043f8f7ab45c": {
-      "source": "发现新版本 {version}，可在设置中安装",
-      "kind": "template",
-      "placeholders": [
-        "version"
-      ],
-      "refs": [
-        {
-          "file": "App.tsx",
-          "line": 62,
-          "column": 21
         }
       ]
     },
@@ -3121,7 +3158,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 162,
+          "line": 153,
           "column": 37
         }
       ]
@@ -3148,7 +3185,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 216,
+          "line": 218,
           "column": 36
         }
       ]
@@ -3172,7 +3209,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 105,
+          "line": 107,
           "column": 25
         }
       ]
@@ -3202,8 +3239,13 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 298,
+          "line": 288,
           "column": 20
+        },
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 53,
+          "column": 19
         }
       ]
     },
@@ -3226,12 +3268,12 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 115,
+          "line": 106,
           "column": 18
         },
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 121,
+          "line": 112,
           "column": 16
         }
       ]
@@ -3345,6 +3387,18 @@
         }
       ]
     },
+    "88b7513f337fad63": {
+      "source": "安装完成后会自动重新启动应用。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 55,
+          "column": 17
+        }
+      ]
+    },
     "8911e4f1407d58cb": {
       "source": "正在下载插件运行时",
       "kind": "text",
@@ -3352,7 +3406,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 310,
+          "line": 300,
           "column": 32
         }
       ]
@@ -3422,7 +3476,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 48,
+          "line": 49,
           "column": 29
         }
       ]
@@ -3525,7 +3579,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 46,
+          "line": 47,
           "column": 39
         }
       ]
@@ -3537,7 +3591,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 234,
+          "line": 236,
           "column": 18
         }
       ]
@@ -3580,7 +3634,7 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 106,
+          "line": 107,
           "column": 62
         }
       ]
@@ -3604,7 +3658,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 312,
+          "line": 302,
           "column": 31
         }
       ]
@@ -3705,6 +3759,18 @@
         }
       ]
     },
+    "99845832ed7f16f6": {
+      "source": "稍后再说",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 40,
+          "column": 17
+        }
+      ]
+    },
     "99ac861433209a53": {
       "source": "开启后，所有外部请求都必须提供此密钥。",
       "kind": "text",
@@ -3736,7 +3802,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 123,
+          "line": 124,
           "column": 11
         }
       ]
@@ -3787,12 +3853,12 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 98,
+          "line": 100,
           "column": 9
         },
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 272,
+          "line": 274,
           "column": 9
         }
       ]
@@ -3830,7 +3896,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 78,
+          "line": 80,
           "column": 11
         }
       ]
@@ -3842,7 +3908,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 124,
+          "line": 126,
           "column": 14
         }
       ]
@@ -3854,7 +3920,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 311,
+          "line": 301,
           "column": 30
         }
       ]
@@ -3868,7 +3934,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 159,
+          "line": 161,
           "column": 17
         },
         {
@@ -3971,7 +4037,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 112,
+          "line": 103,
           "column": 29
         }
       ]
@@ -3983,12 +4049,12 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 127,
+          "line": 118,
           "column": 18
         },
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 133,
+          "line": 124,
           "column": 16
         }
       ]
@@ -4121,7 +4187,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 119,
+          "line": 120,
           "column": 21
         }
       ]
@@ -4152,7 +4218,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 79,
+          "line": 81,
           "column": 11
         }
       ]
@@ -4228,9 +4294,9 @@
       ],
       "refs": [
         {
-          "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 108,
-          "column": 15
+          "file": "shell/UpdateDialog.tsx",
+          "line": 44,
+          "column": 53
         }
       ]
     },
@@ -4316,8 +4382,8 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 158,
-          "column": 39
+          "line": 149,
+          "column": 14
         }
       ]
     },
@@ -4356,7 +4422,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 140,
+          "line": 131,
           "column": 17
         }
       ]
@@ -4383,12 +4449,12 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 129,
+          "line": 130,
           "column": 64
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 129,
+          "line": 130,
           "column": 125
         }
       ]
@@ -4460,12 +4526,12 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 103,
+          "line": 105,
           "column": 7
         },
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 301,
+          "line": 291,
           "column": 70
         }
       ]
@@ -4506,7 +4572,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 101,
+          "line": 103,
           "column": 11
         }
       ]
@@ -4767,7 +4833,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 112,
+          "line": 114,
           "column": 83
         }
       ]
@@ -4822,7 +4888,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 278,
+          "line": 280,
           "column": 45
         }
       ]
@@ -4865,7 +4931,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 100,
+          "line": 102,
           "column": 11
         }
       ]
@@ -5012,7 +5078,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 106,
+          "line": 108,
           "column": 9
         }
       ]
@@ -5123,7 +5189,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 188,
+          "line": 190,
           "column": 20
         }
       ]
@@ -5135,7 +5201,7 @@
       "refs": [
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 116,
+          "line": 107,
           "column": 17
         }
       ]
@@ -5265,7 +5331,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 302,
+          "line": 292,
           "column": 44
         }
       ]
@@ -5303,7 +5369,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 72,
+          "line": 73,
           "column": 54
         }
       ]
@@ -5409,7 +5475,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 216,
+          "line": 218,
           "column": 25
         }
       ]
@@ -5467,7 +5533,7 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 50,
+          "line": 51,
           "column": 29
         }
       ]
@@ -5632,7 +5698,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 47,
+          "line": 48,
           "column": 44
         }
       ]
@@ -5856,7 +5922,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 240,
+          "line": 242,
           "column": 20
         }
       ]
@@ -6077,7 +6143,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 178,
+          "line": 180,
           "column": 32
         }
       ]
@@ -6089,12 +6155,12 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 65,
+          "line": 67,
           "column": 14
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 51,
+          "line": 52,
           "column": 46
         }
       ]
@@ -6206,7 +6272,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 82,
+          "line": 84,
           "column": 20
         },
         {
@@ -6223,8 +6289,13 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 287,
-          "column": 23
+          "line": 286,
+          "column": 47
+        },
+        {
+          "file": "shell/UpdateDialog.tsx",
+          "line": 49,
+          "column": 65
         }
       ]
     },
@@ -6235,12 +6306,12 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 112,
+          "line": 114,
           "column": 19
         },
         {
           "file": "features/settings/AppLifecycleSettingsCard.tsx",
-          "line": 162,
+          "line": 153,
           "column": 25
         }
       ]
@@ -6264,12 +6335,12 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 96,
+          "line": 98,
           "column": 7
         },
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 309,
+          "line": 299,
           "column": 29
         }
       ]
@@ -6332,7 +6403,7 @@
       "refs": [
         {
           "file": "features/plugins/PluginManagementPage.tsx",
-          "line": 178,
+          "line": 180,
           "column": 45
         }
       ]
@@ -6380,7 +6451,7 @@
       "refs": [
         {
           "file": "shell/AppLayout.tsx",
-          "line": 53,
+          "line": 54,
           "column": 48
         }
       ]

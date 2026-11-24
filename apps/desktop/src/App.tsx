@@ -14,7 +14,9 @@ import { SettingsPage } from "./features/settings/SettingsPage";
 import { useAppStore } from "./shared/store/appStore";
 import { updateStore } from "./shared/store/updateStore";
 
-const AUTO_UPDATE_CHECK_INTERVAL_MS = 6 * 60 * 60 * 1_000;
+// The app stays running for days in the background, so a release must reach it
+// without a restart. Each check is one request for the update manifest.
+const AUTO_UPDATE_CHECK_INTERVAL_MS = 10 * 60 * 1_000;
 
 export function App() {
   return (
@@ -50,17 +52,14 @@ function AppMessages() {
     previousError.current = error;
   }, [error, showMessage]);
 
+  // Checks on their own; finding an update only makes the header's button appear.
   useEffect(() => {
     let disposed = false;
     const checkAutomatically = () => {
       const now = Date.now();
       if (now - lastAutomaticUpdateCheckAt.current < AUTO_UPDATE_CHECK_INTERVAL_MS) return;
       lastAutomaticUpdateCheckAt.current = now;
-      const previousVersion = updateStore.getSnapshot().availableVersion;
-      void updateStore.check().then((version) => {
-        if (disposed || !version || version === previousVersion) return;
-        showMessage(t("发现新版本 {version}，可在设置中安装", { version }), { duration: 6_000 });
-      }).catch(() => {
+      void updateStore.check().catch(() => {
         if (!disposed) lastAutomaticUpdateCheckAt.current = 0;
         // Automatic checks are best-effort; manual checks in Settings report errors.
       });
@@ -81,7 +80,7 @@ function AppMessages() {
       document.removeEventListener("visibilitychange", checkWhenVisible);
       window.clearInterval(timer);
     };
-  }, [showMessage]);
+  }, []);
 
   return <MessageProvider />;
 }

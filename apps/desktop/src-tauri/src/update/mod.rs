@@ -10,8 +10,11 @@ use std::{
     process::Command,
 };
 
-use serde::Serialize;
-use tauri::AppHandle;
+#[cfg(any(target_os = "windows", test))]
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use serde::{Deserialize, Serialize};
+use tauri::{ipc::Channel, AppHandle};
 
 #[cfg(target_os = "windows")]
 use tauri_plugin_updater::UpdaterExt;
@@ -29,6 +32,16 @@ const WINDOWS_PAYLOAD_NAME: &str = "cursor-byok-desktop.exe";
 #[serde(rename_all = "camelCase")]
 pub(crate) struct PortableUpdateInfo {
     version: String,
+    /// The release notes of the announced version, in Markdown.
+    body: Option<String>,
+}
+
+/// How much of an update has been downloaded, sent to the webview while it is fetched.
+#[derive(Clone, Debug, PartialEq, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct UpdateProgress {
+    downloaded: u64,
+    total: Option<u64>,
 }
 
 pub fn run_replacement_if_requested() -> Option<ExitCode> {
@@ -66,6 +79,7 @@ pub(crate) async fn check_portable_update(
         let update = portable_update(&app).await?;
         Ok(update.map(|update| PortableUpdateInfo {
             version: update.version,
+            body: update.body,
         }))
     }
     #[cfg(not(target_os = "windows"))]
@@ -79,6 +93,7 @@ pub(crate) async fn check_portable_update(
 pub(crate) async fn install_portable_update(
     app: AppHandle,
     expected_version: String,
+    on_progress: Channel<UpdateProgress>,
 ) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     {
@@ -98,7 +113,7 @@ pub(crate) async fn install_portable_update(
             .map_err(|error| format!("the application directory is not writable: {error}"))?;
 
         let bytes = update
-            .download(|_, _| {}, || {})
+            .download(progress_reporter(on_progress), || {})
             .await
             .map_err(|error| format!("failed to download or verify the update: {error}"))?;
         let payload = extract_windows_payload(&bytes)
@@ -125,8 +140,20 @@ pub(crate) async fn install_portable_update(
     }
     #[cfg(not(target_os = "windows"))]
     {
-        let _ = (app, expected_version);
+        let _ = (app, expected_version, on_progress);
         Err("portable updates are only supported on Windows".into())
+    }
+}
+
+/// Counts the bytes fetched so far, so the webview can show a progress bar. The
+/// total is whatever Content-Length the server announced, each time it is asked.
+#[cfg(any(target_os = "windows", test))]
+fn progress_reporter(on_progress: Channel<UpdateProgress>) -> impl FnMut(usize, Option<u64>) {
+    let downloaded = AtomicU64::new(0);
+    move |chunk_length, total| {
+        let downloaded =
+            downloaded.fetch_add(chunk_length as u64, Ordering::Relaxed) + chunk_length as u64;
+        let _ = on_progress.send(UpdateProgress { downloaded, total });
     }
 }
 
@@ -290,5 +317,41 @@ mod tests {
     fn rejects_archives_without_license_notices() {
         let bytes = update_zip(WINDOWS_PAYLOAD_NAME, b"MZpayload", false);
         assert!(extract_windows_payload(&bytes).is_err());
+    }
+
+    #[test]
+    fn reports_the_running_total_of_downloaded_bytes() {
+        use std::sync::{Arc, Mutex};
+        use tauri::ipc::Channel;
+
+        let sent = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&sent);
+        let channel = Channel::new(move |body| {
+            sink.lock()
+                .unwrap()
+                .push(body.deserialize::<UpdateProgress>()?);
+            Ok(())
+        });
+        let mut on_chunk = progress_reporter(channel);
+        on_chunk(100, Some(250));
+        on_chunk(50, Some(250));
+        on_chunk(200, None);
+        assert_eq!(
+            *sent.lock().unwrap(),
+            [
+                UpdateProgress {
+                    downloaded: 100,
+                    total: Some(250)
+                },
+                UpdateProgress {
+                    downloaded: 150,
+                    total: Some(250)
+                },
+                UpdateProgress {
+                    downloaded: 350,
+                    total: None
+                },
+            ]
+        );
     }
 }

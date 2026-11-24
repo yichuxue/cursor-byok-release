@@ -3,8 +3,6 @@
 .root {
   --app-region-gap: 16px;
   --app-toolbar-height: 36px;
-  --app-page-max-width: 1280px;
-  --app-page-padding: 18px;
   --app-content-left: calc(var(--app-edge) + var(--app-menu-width) );
   --app-content-top: calc(var(--window-safe-top) + var(--app-toolbar-height) + 10px );
   background: var(--vscode-editor-background);
@@ -132,7 +130,8 @@
   position: absolute;
   z-index: 12500;
   top: var(--window-safe-top);
-  right: max(var(--app-page-padding), calc((100% - var(--app-page-max-width)) / 2));
+  // The card below is shifted by --app-toolbar-shift, which leaves it inside this gutter.
+  right: var(--app-right-gutter);
   height: calc(var(--app-content-top) - var(--window-safe-top));
   display: flex;
   align-items: center;
@@ -158,7 +157,7 @@
   padding: 6px 6px;
   gap: 3px;
   box-shadow: 0 0px 6px 4px var(--vscode-editor-background);
-  transform: translateX(6px);
+  transform: translateX(var(--app-toolbar-shift));
 }
 
 .pageActions {
