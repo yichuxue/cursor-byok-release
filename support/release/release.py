@@ -297,6 +297,38 @@ def checked(command: list[str]) -> tuple[int, str]:
     return result.returncode, (result.stderr or result.stdout).strip()
 
 
+def notarize(path: Path, signing: dict) -> None:
+    """Submit a file to Apple's notarization service and staple its ticket.
+
+    Tauri does this for the app bundle but only signs the DMG, so the DMG is
+    done here. A file that already carries a ticket is left alone."""
+    if checked(["xcrun", "stapler", "validate", str(path)])[0] == 0:
+        return
+    print(f"==> Notarizing {path.name} with Apple, which can take several minutes", flush=True)
+    code, output = checked(
+        [
+            "xcrun", "notarytool", "submit", str(path), "--wait", "--output-format", "json",
+            "--apple-id", signing["APPLE_ID"],
+            "--password", signing["APPLE_PASSWORD"],
+            "--team-id", signing["APPLE_TEAM_ID"],
+        ]
+    )
+    try:
+        verdict = json.loads(output)
+    except ValueError:
+        verdict = {}
+    status = verdict.get("status") or (output.strip().splitlines() or "no output")[-1][:200]
+    if code or status != "Accepted":
+        # The output names an id, a status and a message; it never echoes the credentials.
+        raise ReleaseError(
+            f"Apple did not notarize {path.name} (status: {status})"
+            + (f": {verdict['message']}" if verdict.get("message") else "")
+        )
+    code, output = checked(["xcrun", "stapler", "staple", str(path)])
+    if code:
+        raise ReleaseError(f"could not staple the notarization ticket to {path.name}: {output[:200]}")
+
+
 def verify_macos_signature(archive: Path, dmg: Path | None, notarized: bool) -> None:
     """Fail unless the staged app is correctly signed and, when it was built with
     a Developer ID, notarized with its ticket stapled; likewise the DMG. This is
@@ -380,6 +412,8 @@ def build_macos(
             raise ReleaseError(f"unsupported macOS target {target!r}")
         dmg = out / f"cursor-byok-{version}-macos-{arch}.{installer}"
         copy_one(bundle / installer / "Cursor*.dmg", dmg)
+        if notarized:
+            notarize(dmg, signing)
     verify_macos_signature(out / artifact, dmg, notarized)
 
 

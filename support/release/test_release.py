@@ -337,6 +337,50 @@ class AppleSigningTests(ReleaseTestCase):
         )
 
 
+class NotarizeTests(ReleaseTestCase):
+    CREDENTIALS = {"APPLE_ID": "developer@example.com", "APPLE_PASSWORD": "app-specific", "APPLE_TEAM_ID": "TEAM123"}
+
+    def test_a_file_that_already_has_a_ticket_is_not_submitted_again(self):
+        dmg = write(self.root / "installer.dmg", "dmg")
+        with mock.patch.object(release, "checked", return_value=(0, "")) as checked:
+            release.notarize(dmg, self.CREDENTIALS)
+        self.assertEqual([call.args[0][:3] for call in checked.call_args_list], [["xcrun", "stapler", "validate"]])
+
+    def test_the_file_is_submitted_with_the_credentials_and_then_stapled(self):
+        dmg = write(self.root / "installer.dmg", "dmg")
+        replies = [
+            (1, "does not have a ticket stapled to it"),
+            (0, '{"id": "abc-123", "status": "Accepted", "message": "Processing complete"}'),
+            (0, "The staple and validate action worked!"),
+        ]
+        with mock.patch.object(release, "checked", side_effect=replies) as checked:
+            release.notarize(dmg, self.CREDENTIALS)
+        submit = checked.call_args_list[1].args[0]
+        self.assertEqual(submit[:6], ["xcrun", "notarytool", "submit", str(dmg), "--wait", "--output-format"])
+        for flag, value in (("--apple-id", "developer@example.com"), ("--password", "app-specific"), ("--team-id", "TEAM123")):
+            self.assertEqual(submit[submit.index(flag) + 1], value)
+        self.assertEqual(checked.call_args_list[2].args[0][:4], ["xcrun", "stapler", "staple", str(dmg)])
+        self.assertIn("Notarizing installer.dmg with Apple", self.stdout.getvalue())
+        self.assertNotIn("app-specific", self.stdout.getvalue())
+
+    def test_a_rejected_submission_stops_the_release_with_apple_s_reason(self):
+        dmg = write(self.root / "installer.dmg", "dmg")
+        replies = [
+            (1, "does not have a ticket stapled to it"),
+            (0, '{"status": "Invalid", "message": "The binary is not signed with a valid Developer ID certificate."}'),
+        ]
+        with mock.patch.object(release, "checked", side_effect=replies):
+            with self.assertRaisesRegex(release.ReleaseError, r"status: Invalid.*valid Developer ID certificate"):
+                release.notarize(dmg, self.CREDENTIALS)
+
+    def test_a_stapling_failure_is_reported(self):
+        dmg = write(self.root / "installer.dmg", "dmg")
+        replies = [(1, "no ticket"), (0, '{"status": "Accepted", "message": "Processing complete"}'), (1, "stapler failed")]
+        with mock.patch.object(release, "checked", side_effect=replies):
+            with self.assertRaisesRegex(release.ReleaseError, "could not staple"):
+                release.notarize(dmg, self.CREDENTIALS)
+
+
 class VerifyMacosSignatureTests(ReleaseTestCase):
     def archive(self, names: list[str]) -> Path:
         import tarfile
