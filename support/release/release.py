@@ -656,7 +656,9 @@ def publish(
         for upload in uploads:
             if upload.key in MANIFESTS or not bucket.object_exists(upload.key):
                 continue
-            if bucket.head_object(upload.key).etag.strip('"') == file_md5(upload.path):
+            # OSS reports the ETag in upper case; the MD5 of the file is lower case.
+            remote = bucket.head_object(upload.key).etag.strip('"').lower()
+            if remote == file_md5(upload.path):
                 unchanged.append(upload.key)
             else:
                 conflicts.append(upload.key)

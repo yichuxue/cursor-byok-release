@@ -95,10 +95,11 @@ class FakeOss:
                 body = self.rfile.read(length)
                 outer.requests.append((self.command, key, self.headers.get("Cache-Control")))
                 if self.command == "PUT":
-                    # Like OSS, a plain upload is identified by the MD5 of its content.
+                    # Like OSS, a plain upload is identified by the MD5 of its content,
+                    # and OSS spells that ETag in upper case.
                     outer.objects[key] = {
                         "Cache-Control": self.headers.get("Cache-Control"),
-                        "md5": hashlib.md5(body).hexdigest(),
+                        "md5": hashlib.md5(body).hexdigest().upper(),
                     }
                     status = 200
                 elif self.command == "GET":
@@ -125,7 +126,10 @@ class FakeOss:
 
     def store(self, key: str, content: bytes) -> None:
         """Pretend an object was already published, as an earlier part would leave it."""
-        self.objects[key] = {"Cache-Control": release.IMMUTABLE, "md5": hashlib.md5(content).hexdigest()}
+        self.objects[key] = {
+            "Cache-Control": release.IMMUTABLE,
+            "md5": hashlib.md5(content).hexdigest().upper(),
+        }
 
     def uploads(self) -> list[tuple[str, str]]:
         return [(method, key) for method, key, _ in self.requests if method == "PUT"]
@@ -876,7 +880,7 @@ class PublishTests(ReleaseTestCase):
             self.oss.uploads(),
             [("PUT", "portable-latest.json"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}"), ("PUT", f"1.2.3/{WINDOWS_ARTIFACT}.sig")],
         )
-        self.assertEqual(self.oss.objects["latest.json"]["md5"], hashlib.md5(earlier).hexdigest())
+        self.assertEqual(self.oss.objects["latest.json"]["md5"], hashlib.md5(earlier).hexdigest().upper())
 
     def test_publish_never_replaces_a_published_artifact_that_differs(self):
         self.staged()
