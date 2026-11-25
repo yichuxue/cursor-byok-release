@@ -12,6 +12,7 @@ import { fileURLToPath } from "node:url";
 
 const root = fileURLToPath(new URL("../", import.meta.url));
 const desktop = join(root, "apps/desktop");
+const appVersion = JSON.parse(await readFile(join(desktop, "package.json"), "utf8")).version;
 const chrome = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
 const width = 1120;
 const debugPort = 9333 + Math.floor(Math.random() * 400);
@@ -166,7 +167,7 @@ async function openPage(browser, url, locale, theme) {
     await document.fonts.ready;
     // 演示构建在浏览器中运行，底栏版本默认为 vdev，截图时显示当前发布版本号。
     for (const el of document.querySelectorAll("footer span")) {
-      if (el.textContent.trim() === "vdev") el.textContent = "v1.3.0";
+      if (el.textContent.trim() === "vdev") el.textContent = ${JSON.stringify(`v${appVersion}`)};
     }
     return true;
   })()`);
@@ -203,8 +204,11 @@ async function scrollToCard(browser, label) {
     while (container && !(container.scrollHeight > container.clientHeight && /auto|scroll/.test(getComputedStyle(container).overflowY))) {
       container = container.parentElement;
     }
-    if (!container) throw new Error("找不到滚动容器：" + ${JSON.stringify(label)});
-    container.scrollTop += title.getBoundingClientRect().top - container.getBoundingClientRect().top - 96;
+    if (container) {
+      container.scrollTop += title.getBoundingClientRect().top - container.getBoundingClientRect().top - 96;
+    } else {
+      title.scrollIntoView({ block: "center" });
+    }
     return true;
   })()`);
   await sleep(900);
