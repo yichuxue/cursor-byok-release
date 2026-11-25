@@ -24,6 +24,7 @@ export type AppSnapshot = {
   cursorBusy: boolean;
   pluginRuntime: PluginRuntimeStatus | null;
   plugins: PluginDescriptor[];
+  refreshVersion: number;
 };
 
 const savedTheme = (): ThemeId => {
@@ -60,6 +61,7 @@ let snapshot: AppSnapshot = {
   cursorBusy: false,
   pluginRuntime: null,
   plugins: [],
+  refreshVersion: 0,
 };
 
 const listeners = new Set<() => void>();
@@ -85,26 +87,49 @@ export const appStore = {
   },
   getSnapshot: () => snapshot,
 
-  async refresh() {
+  async refresh(options?: { includeCalls?: boolean }) {
     update({ busy: true, error: null });
-    try {
-      const [models, defaultModel, calls, overview, settings, ports, pricing, cursorHarness, pluginRuntime, plugins] = await Promise.all([
-        api.models(),
-        api.defaultModel(),
-        api.calls(),
-        api.overview(),
-        api.observability(),
-        api.ports(),
-        api.pricingSettings(),
-        api.cursorHarness(),
-        api.pluginRuntime(),
-        api.plugins(),
-      ]);
-      update({ models, defaultModelId: defaultModel.model_id, calls, overview, detailed: settings.detailed, ports, pricing, cursorHarness, pluginRuntime, plugins });
-    } catch (cause) {
+    const handleError = (cause: unknown) => {
       update({ error: cause instanceof Error ? cause.message : String(cause) });
+    };
+
+    // Fast lane: lightweight local store reads that populate the status bar and pricing immediately.
+    const coreTask = Promise.all([
+      api.models(),
+      api.defaultModel(),
+      api.observability(),
+      api.ports(),
+      api.pricingSettings(),
+    ]).then(([models, defaultModel, settings, ports, pricing]) => {
+      update({
+        models,
+        defaultModelId: defaultModel.model_id,
+        detailed: settings.detailed,
+        ports,
+        pricing,
+      });
+    }).catch(handleError);
+
+    // Independent slower lanes: OS keychain / CA verification and plugin runtime discovery never block first paint.
+    const harnessTask = api.cursorHarness()
+      .then((cursorHarness) => update({ cursorHarness }))
+      .catch(handleError);
+
+    const pluginTask = Promise.all([
+      api.pluginRuntime(),
+      api.plugins(),
+    ]).then(([pluginRuntime, plugins]) => {
+      update({ pluginRuntime, plugins });
+    }).catch(handleError);
+
+    const callsTask = options?.includeCalls
+      ? api.calls().then((calls) => update({ calls })).catch(handleError)
+      : Promise.resolve();
+
+    try {
+      await Promise.all([coreTask, harnessTask, pluginTask, callsTask]);
     } finally {
-      update({ busy: false });
+      update({ busy: false, refreshVersion: snapshot.refreshVersion + 1 });
     }
   },
 

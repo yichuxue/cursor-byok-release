@@ -114,7 +114,7 @@ export function DailyTokenUsageChart({
       backgroundColor: palette.tooltipBg,
       borderColor: palette.tooltipBorder,
       borderWidth: 1,
-      textStyle: { color: palette.tooltipText, fontFamily: "PingFang-Medium" },
+      textStyle: { color: palette.tooltipText, fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei UI", sans-serif' },
       extraCssText: "border-radius: 10px; box-shadow: var(--oa-tooltip-shadow); font-size: var(--daily-token-tooltip-font-size); line-height: 1.6; padding: 10px 12px;",
       axisPointer: {
         type: "line",

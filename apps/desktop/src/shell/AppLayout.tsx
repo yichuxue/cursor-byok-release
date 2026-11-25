@@ -33,7 +33,7 @@ export function AppLayout() {
                   className={controls.iconButton}
                   aria-label={t("刷新")}
                   disabled={busy}
-                  onClick={() => void appStore.refresh()}
+                  onClick={() => void appStore.refresh({ includeCalls: location.pathname === "/calls" })}
                 >
                   <Icon className={busy ? controls.spin : ""} icon={refreshIcon} size="1.1em" />
                 </button>

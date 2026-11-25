@@ -2,14 +2,6 @@
 @use "./themes";
 
 @font-face {
-  font-family: "PingFang-Medium";
-  src: url("../shared/assets/fonts/PingFang-Medium.ttf") format("truetype");
-  font-weight: 500;
-  font-style: normal;
-  font-display: swap;
-}
-
-@font-face {
   font-family: "HFKos";
   src: url("../shared/assets/fonts/HFKos-R.ttf") format("truetype");
   font-weight: 400;
@@ -22,8 +14,8 @@
   --window-footer-height: 34px;
   --oa-ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --oa-code-font: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
-  --oa-metrics-font: "PingFang-Medium", var(--oa-ui-font);
-  --oa-number-font: "HFKos", "PingFang-Medium", var(--oa-ui-font);
+  --oa-metrics-font: var(--oa-ui-font);
+  --oa-number-font: "HFKos", var(--oa-ui-font);
   font-family: var(--oa-ui-font);
   font-size: type.$font-size-base;
   color: var(--vscode-foreground);

@@ -1,11 +1,17 @@
-import { BarChart, GaugeChart, LineChart } from "echarts/charts";
-import { GridComponent, LegendComponent, MarkLineComponent, TooltipComponent } from "echarts/components";
-import { getInstanceByDom, init, use, type EChartsCoreOption } from "echarts/core";
-import { CanvasRenderer } from "echarts/renderers";
+import type { EChartsCoreOption, EChartsType } from "echarts/core";
 import { useEffect, useRef, type MouseEventHandler } from "react";
 import styles from "./EChart.module.scss";
 
-use([BarChart, GaugeChart, LineChart, GridComponent, LegendComponent, MarkLineComponent, TooltipComponent, CanvasRenderer]);
+type EChartsRuntime = typeof import("./echartsRuntime");
+
+let echartsPromise: Promise<EChartsRuntime> | null = null;
+
+function loadECharts(): Promise<EChartsRuntime> {
+  if (!echartsPromise) {
+    echartsPromise = import("./echartsRuntime");
+  }
+  return echartsPromise;
+}
 
 type EChartProps = {
   option: EChartsCoreOption;
@@ -16,22 +22,33 @@ type EChartProps = {
 
 export function EChart({ option, className = styles.root, onMouseEnter, onMouseLeave }: EChartProps) {
   const element = useRef<HTMLDivElement>(null);
+  const chartRef = useRef<EChartsType | null>(null);
+  const optionRef = useRef(option);
+  optionRef.current = option;
 
   useEffect(() => {
     const node = element.current;
     if (!node) return;
-    const chart = init(node, undefined, { renderer: "canvas" });
-    const observer = new ResizeObserver(() => chart.resize());
-    observer.observe(node);
+    let disposed = false;
+    let observer: ResizeObserver | null = null;
+    void loadECharts().then(({ init }) => {
+      if (disposed || !element.current) return;
+      const chart = init(element.current, undefined, { renderer: "canvas" });
+      chartRef.current = chart;
+      chart.setOption(optionRef.current, { notMerge: true });
+      observer = new ResizeObserver(() => chart.resize());
+      observer.observe(element.current);
+    });
     return () => {
-      observer.disconnect();
-      chart.dispose();
+      disposed = true;
+      observer?.disconnect();
+      chartRef.current?.dispose();
+      chartRef.current = null;
     };
   }, []);
 
   useEffect(() => {
-    const node = element.current;
-    if (node) getInstanceByDom(node)?.setOption(option, { notMerge: true });
+    chartRef.current?.setOption(option, { notMerge: true });
   }, [option]);
 
   return <div ref={element} className={className} onMouseEnter={onMouseEnter} onMouseLeave={onMouseLeave} />;
