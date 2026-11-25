@@ -13,8 +13,9 @@ import { fileURLToPath } from "node:url";
 const root = fileURLToPath(new URL("../", import.meta.url));
 const desktop = join(root, "apps/desktop");
 const chrome = process.env.CHROME ?? "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome";
-const width = 1280;
+const width = 1120;
 const debugPort = 9333 + Math.floor(Math.random() * 400);
+const siteOnly = process.argv.includes("--site-only");
 
 const MIME = {
   ".css": "text/css",
@@ -22,14 +23,15 @@ const MIME = {
   ".js": "text/javascript",
   ".json": "application/json",
   ".png": "image/png",
+  ".svg": "image/svg+xml",
   ".ttf": "font/ttf",
   ".woff2": "font/woff2",
 };
 
 // 界面上要点到的控件，按演示构建的 locale 分。
 const labels = {
-  "zh-CN": { refresh: "刷新", addModel: "添加模型", cursor: "Cursor", history: "调用详细", settings: "系统设置", tabSettings: "TAB 设置" },
-  "en-US": { refresh: "Refresh", addModel: "Add model", cursor: "Cursor", history: "Call history", settings: "System settings", tabSettings: "TAB settings" },
+  "zh-CN": { addModel: "添加模型", cursor: "Cursor 模型", history: "调用明细", settings: "系统设置", cursorTab: "Cursor 与增强", tabSettings: "TAB 设置" },
+  "en-US": { addModel: "Add model", cursor: "Cursor Models", history: "Call Details", settings: "System settings", cursorTab: "Cursor & Automation", tabSettings: "TAB settings" },
 };
 
 // 演示数据的接口缺这几个端点：前三个缺失时数据加载会整体失败。价格与服务端的默认值一致。
@@ -116,7 +118,7 @@ async function connect() {
   });
   await send("Page.enable");
   return {
-    viewport: (height) => send("Emulation.setDeviceMetricsOverride", { width, height, deviceScaleFactor: 2, mobile: false }),
+    viewport: (height, viewportWidth = width) => send("Emulation.setDeviceMetricsOverride", { width: viewportWidth, height, deviceScaleFactor: 2, mobile: false }),
     open: async (url) => {
       const loaded = new Promise((resolve) => {
         const listener = ({ data }) => {
@@ -161,23 +163,35 @@ async function openPage(browser, url, locale, theme) {
       if (path in missing) return new Response(JSON.stringify(missing[path]), { status: 200, headers: { "content-type": "application/json" } });
       return demoFetch(input, init);
     };
-    // 演示页左上角画了一组 macOS 的窗口圆点，截图里不需要。
-    [...document.querySelectorAll('div[aria-hidden="true"]')].find((el) => el.children.length === 3)?.remove();
-    document.querySelector('button[aria-label=${JSON.stringify(labels[locale].refresh)}]').click();
     await document.fonts.ready;
+    // 演示构建在浏览器中运行，底栏版本默认为 vdev，截图时显示当前发布版本号。
+    for (const el of document.querySelectorAll("footer span")) {
+      if (el.textContent.trim() === "vdev") el.textContent = "v1.3.0";
+    }
     return true;
   })()`);
-  await sleep(1800);
+  await sleep(1600);
 }
 
-async function clickLabel(browser, label) {
+async function clickButtonText(browser, label) {
   await browser.evaluate(`(() => {
-    const control = document.querySelector('button[aria-label=${JSON.stringify(label)}]');
+    const control = [...document.querySelectorAll("button")].find(
+      (el) => el.getAttribute("aria-label") === ${JSON.stringify(label)} || el.textContent.trim() === ${JSON.stringify(label)}
+    );
     if (!control) throw new Error("找不到控件：" + ${JSON.stringify(label)});
     control.click();
     return true;
   })()`);
-  await sleep(1500);
+  await sleep(1200);
+}
+
+async function openFirstCallDetail(browser) {
+  await browser.evaluate(`(() => {
+    const row = document.querySelector("tbody tr, [role='row'][tabindex], table tr:nth-child(2)");
+    if (row) row.click();
+    return Boolean(row);
+  })()`);
+  await sleep(1200);
 }
 
 // 把标题为 label 的那张设置卡片滚到页头下方。
@@ -198,42 +212,45 @@ async function scrollToCard(browser, label) {
 
 async function openSection(browser, label) {
   await browser.evaluate(`(() => {
-    const link = [...document.querySelectorAll("a")].find((node) => node.querySelector("span")?.textContent.trim() === ${JSON.stringify(label)});
+    const link = [...document.querySelectorAll("header nav a")].find((node) => node.querySelector("span")?.textContent.trim() === ${JSON.stringify(label)});
     if (!link) throw new Error("找不到导航项：" + ${JSON.stringify(label)});
     link.click();
     return true;
   })()`);
-  await sleep(1500);
+  await sleep(1400);
 }
 
-// 介绍页用的图：中文，深浅两套。
+// 介绍页用的图：中文，深浅两套（1.3.0 顶部分段导航 + 底部状态栏布局）。
 async function captureSite(browser, url) {
   const text = labels["zh-CN"];
 
   for (const [theme, name] of [["default-dark", "dark"], ["default-light", "light"]]) {
-    // 数据概览：整窗，高度收到内容底部。
-    await browser.viewport(640);
+    // 数据概览：1120 × 680 整窗单屏（顶栏胶囊导航 + 4 KPI + 趋势图 + 365 天热力图 + 底栏）。
+    await browser.viewport(680);
     await openPage(browser, url, "zh-CN", theme);
-    await browser.capture(`site/assets/overview-${name}.webp`, { x: 0, y: 0, width, height: 640 }, 0.875);
+    await browser.capture(`site/assets/overview-${name}.webp`, { x: 0, y: 0, width, height: 680 }, 1);
     // 1 倍屏用的小一档，页面在 srcset 里按设备像素比挑。
-    await browser.capture(`site/assets/overview-${name}-1120.webp`, { x: 0, y: 0, width, height: 640 }, 0.4375);
+    await browser.capture(`site/assets/overview-${name}-1120.webp`, { x: 0, y: 0, width, height: 680 }, 0.5);
     if (name === "dark") {
       // 链接预览图（1200 × 630）。
-      await browser.viewport(672);
-      await sleep(400);
-      await browser.capture("site/assets/og.jpg", { x: 0, y: 0, width, height: 672 }, 0.46875, { format: "jpeg", quality: 88 });
+      await browser.viewport(588);
+      await sleep(300);
+      await browser.capture("site/assets/og.jpg", { x: 0, y: 0, width, height: 588 }, 1200 / (width * 2), { format: "jpeg", quality: 88 });
+      await browser.viewport(700);
+      await sleep(300);
     }
 
-    // 模型配置：去掉侧栏，取左边两列、前两行卡片；「默认 / 设为默认」取前两张卡片。
-    await browser.viewport(832);
-    await sleep(400);
+    // Cursor 模型配置：裁出接管控制条与前两行模型卡片；「设为默认」单取控制条与首排三卡。
+    await browser.viewport(700);
     await openSection(browser, text.cursor);
-    await browser.capture(`site/assets/models-${name}.webp`, { x: 226, y: 92, width: 698, height: 327 }, 1);
-    await browser.capture(`site/assets/default-cards-${name}.webp`, { x: 226, y: 92, width: 698, height: 166 }, 0.8);
+    await browser.capture(`site/assets/models-${name}.webp`, { x: 20, y: 112, width: 1080, height: 456 }, 0.75);
+    await browser.capture(`site/assets/default-cards-${name}.webp`, { x: 20, y: 112, width: 1080, height: 268 }, 0.6);
 
-    // 调用详细：去掉侧栏，取页头和前八行。
+    // 调用明细：加宽到 1280，选中首条调用展示左右分栏检查器。
+    await browser.viewport(720, 1280);
     await openSection(browser, text.history);
-    await browser.capture(`site/assets/history-${name}.webp`, { x: 226, y: 34, width: 1040, height: 331 }, 0.75);
+    await openFirstCallDetail(browser);
+    await browser.capture(`site/assets/history-${name}.webp`, { x: 0, y: 44, width: 1280, height: 590 }, 0.65);
   }
 }
 
@@ -245,19 +262,20 @@ async function captureDocs(browser, url) {
     const text = labels[locale];
     await browser.viewport(700);
 
-    // 模型配置页：整窗，带侧栏，方便认出位置；「默认 / 设为默认」取前两张卡片。
+    // 模型配置页：整窗，以及前排默认卡片。
     await openPage(browser, url, locale, "default-dark");
     await openSection(browser, text.cursor);
     await browser.capture(`${directory}/cursor-config-${name}.webp`, { x: 0, y: 0, width, height: 700 }, 0.625);
-    await browser.capture(`${directory}/default-model-${name}.webp`, { x: 226, y: 92, width: 698, height: 166 }, 1);
+    await browser.capture(`${directory}/default-model-${name}.webp`, { x: 20, y: 112, width: 1080, height: 280 }, 0.625);
 
     // 添加模型弹窗。
-    await clickLabel(browser, text.addModel);
+    await clickButtonText(browser, text.addModel);
     await browser.capture(`${directory}/model-edit-${name}.webp`, { x: 0, y: 0, width, height: 700 }, 0.625);
 
-    // 系统设置页：滚到 TAB 设置那张卡片，整窗截图。
+    // 系统设置页：切到「Cursor 与增强」标签并滚到 TAB 设置卡片。
     await openPage(browser, url, locale, "default-dark");
     await openSection(browser, text.settings);
+    await clickButtonText(browser, text.cursorTab);
     await scrollToCard(browser, text.tabSettings);
     await browser.capture(`${directory}/tab-settings-${name}.webp`, { x: 0, y: 0, width, height: 700 }, 0.625);
   }
@@ -271,7 +289,7 @@ try {
   const url = `http://127.0.0.1:${server.address().port}/product-demo/demo/index.html`;
   browser = await connect();
   await captureSite(browser, url);
-  await captureDocs(browser, url);
+  if (!siteOnly) await captureDocs(browser, url);
 } finally {
   if (browser) await browser.close();
   server.close();
