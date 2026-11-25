@@ -346,7 +346,6 @@ pub(crate) async fn prepare(
         &request_context,
         &conversation_id,
         &model,
-        subagents_disabled,
         &subagent_model_overrides,
         subagent_models.clone(),
         byok_models,
@@ -603,7 +602,6 @@ fn exec_context(
     request_context: &pb::RequestContext,
     conversation_id: &ConversationId,
     model: &ModelSpec,
-    subagents_disabled: bool,
     overrides: &[(
         crate::model::SubagentKind,
         crate::model::SubagentModelOverride,
@@ -616,6 +614,7 @@ fn exec_context(
         crate::model::SubagentModelOverride::Inherit => SubagentModel::Model(model.clone()),
         crate::model::SubagentModelOverride::Disabled => SubagentModel::Disabled,
     });
+    let subagents_disabled = matches!(subagent_model, Some(SubagentModel::Disabled));
     ExecContext {
         conversation_id: conversation_id.to_string(),
         root_conversation_id: request

@@ -133,7 +133,11 @@ impl CursorHarness {
     }
 
     pub async fn proxy_port(&self) -> Option<u16> {
-        self.inner.active_proxy.read().as_ref().map(|(_, port)| *port)
+        self.inner
+            .active_proxy
+            .read()
+            .as_ref()
+            .map(|(_, port)| *port)
     }
 
     pub async fn cleanup_stale_settings(&self) -> Result<()> {

@@ -6,8 +6,7 @@ use tokio::sync::{mpsc, Mutex, Notify};
 
 use crate::{
     cursor::{
-        prompting::PromptCompiler,
-        tools::subagent_models::SubagentModelRegistry,
+        prompting::PromptCompiler, tools::subagent_models::SubagentModelRegistry,
         transport::TransportHandle,
     },
     model::{ConversationId, RunId},
