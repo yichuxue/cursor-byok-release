@@ -159,6 +159,34 @@ fn desktop_api_router(app: AppHandle) -> Router {
         .layer(Extension(app))
 }
 
+#[cfg(windows)]
+fn apply_windows_rounded_corners(window: &WebviewWindow) {
+    use std::ffi::c_void;
+    use windows_sys::Win32::Graphics::Dwm::{
+        DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
+        DWM_WINDOW_CORNER_PREFERENCE,
+    };
+
+    let Ok(hwnd) = window.hwnd() else {
+        return;
+    };
+    let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
+    let hr = unsafe {
+        DwmSetWindowAttribute(
+            hwnd.0 as windows_sys::Win32::Foundation::HWND,
+            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
+            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
+            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
+        )
+    };
+    if hr < 0 {
+        tracing::debug!(
+            hresult = format_args!("0x{:08x}", hr as u32),
+            "skipping Windows 11 rounded corners"
+        );
+    }
+}
+
 fn create_main_window(
     app: &AppHandle,
     address: std::net::SocketAddr,
@@ -183,7 +211,10 @@ fn create_main_window(
         .traffic_light_position(tauri::LogicalPosition::new(16.0, 24.0))
         .hidden_title(true);
 
-    builder.build()
+    let window = builder.build()?;
+    #[cfg(windows)]
+    apply_windows_rounded_corners(&window);
+    Ok(window)
 }
 
 /// 按需打开主窗口:webview 仅在需要界面时创建,关闭窗口即销毁释放内存。
