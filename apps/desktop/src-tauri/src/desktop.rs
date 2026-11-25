@@ -179,7 +179,7 @@ fn create_main_window(
         .visible(false);
 
     #[cfg(not(windows))]
-    let builder = builder.background_color(Color(15, 17, 16, 255));
+    let builder = builder.background_color(Color(9, 9, 11, 255));
 
     #[cfg(windows)]
     let builder = builder.transparent(true);

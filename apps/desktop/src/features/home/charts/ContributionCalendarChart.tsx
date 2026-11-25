@@ -37,19 +37,19 @@ type AxisLabel = {
 };
 
 const DARK_LEVEL_COLORS = [
-  "rgba(236, 238, 238, 0.08)",
-  "#123c2a",
-  "#1a6b48",
-  "#28a86f",
-  "#3fdc92",
+  "rgba(244, 244, 245, 0.08)",
+  "#0e3a29",
+  "#0f6b47",
+  "#10b981",
+  "#34d399",
 ];
 
 const LIGHT_LEVEL_COLORS = [
-  "#eaedeb",
-  "#c6ebd7",
-  "#68d09f",
-  "#1f9c67",
-  "#067a4a",
+  "#ececef",
+  "#bbf7d0",
+  "#6ee7b7",
+  "#10b981",
+  "#059669",
 ];
 
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
