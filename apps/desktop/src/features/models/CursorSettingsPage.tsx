@@ -8,6 +8,7 @@ import {
   channelKeyForModel,
   CursorModelCards,
   type CursorModelChannel,
+  type CursorModelViewTab,
 } from "./CursorModelCards";
 import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
@@ -20,9 +21,10 @@ import { FormField, SecretTextInput, TextInput } from "../../shared/ui/FormContr
 import controls from "../../shared/ui/Controls.module.scss";
 import { Icon } from "../../shared/ui/Icon";
 import { Modal } from "../../shared/ui/Modal";
+import { Select } from "../../shared/ui/Select";
 import { Switch } from "../../shared/ui/Switch";
 import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
-import { addIcon, searchIcon } from "../../shared/ui/icons";
+import { addIcon, editIcon, searchIcon } from "../../shared/ui/icons";
 import { useMessage } from "../../shared/ui/message";
 import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
@@ -43,7 +45,8 @@ export function CursorSettingsPage() {
   const [modelTestResults, setModelTestResults] = useState<Map<string, CursorModelTestState>>(() => new Map());
   const [savingAndTesting, setSavingAndTesting] = useState(false);
   const [batchTesting, setBatchTesting] = useState(false);
-  const [selectedChannelKey, setSelectedChannelKey] = useState<string>("all");
+  const [activeTab, setActiveTab] = useState<CursorModelViewTab>("models");
+  const [channelFilter, setChannelFilter] = useState<string>("all");
   const [searchQuery, setSearchQuery] = useState("");
   const [settingsChannel, setSettingsChannel] = useState<CursorModelChannel | null>(null);
   const [channelNameDraft, setChannelNameDraft] = useState("");
@@ -66,13 +69,30 @@ export function CursorSettingsPage() {
       ?? pluginModels.find((m) => m.id === defaultModelId)?.displayName
       ?? null
     : null;
+  const activeFilterChannel = useMemo(
+    () => channels.find((channel) => channel.key === channelFilter) ?? null,
+    [channelFilter, channels],
+  );
+  const channelFilterOptions = useMemo(() => [
+    { value: "all", label: t("全部渠道（{count}）", { count: testTargets.length }) },
+    ...channels.map((channel) => ({
+      value: channel.key,
+      label: channel.hasCustomName
+        ? `${channel.label} (${channel.models.length})`
+        : `${channel.label}${channel.apiKeySummary ? ` · ${channel.apiKeySummary}` : ""} (${channel.models.length})`,
+    })),
+    ...pluginChannels.map((channel) => ({
+      value: channel.key,
+      label: `${channel.label} (${channel.models.length})`,
+    })),
+  ], [channels, pluginChannels, testTargets.length]);
 
   useEffect(() => {
-    if (selectedChannelKey === "all") return;
-    const exists = channels.some((item) => item.key === selectedChannelKey)
-      || pluginChannels.some((item) => item.key === selectedChannelKey);
-    if (!exists) setSelectedChannelKey("all");
-  }, [channels, pluginChannels, selectedChannelKey]);
+    if (channelFilter === "all") return;
+    const exists = channels.some((item) => item.key === channelFilter)
+      || pluginChannels.some((item) => item.key === channelFilter);
+    if (!exists) setChannelFilter("all");
+  }, [channelFilter, channels, pluginChannels]);
 
   useEffect(() => {
     if (caCommand) void api.copyCursorText(caCommand);
@@ -153,8 +173,8 @@ export function CursorSettingsPage() {
     const input = draftInput(draft);
     if (editing) return appStore.updateCursorModel(editing.model_hash, input);
     const created = (await appStore.createModels([input]))?.[0] ?? null;
-    if (created && selectedChannelKey !== "all") {
-      setSelectedChannelKey(channelKeyForModel(created));
+    if (created && channelFilter !== "all") {
+      setChannelFilter(channelKeyForModel(created));
     }
     return created;
   };
@@ -295,14 +315,14 @@ export function CursorSettingsPage() {
         await api.updateModel(model.model_hash, input);
       }
       await appStore.refresh();
-      if (selectedChannelKey === settingsChannel.key) {
+      if (channelFilter === settingsChannel.key) {
         const sample = settingsChannel.models[0];
         const nextBaseUrl = (base_url || sample?.base_url || "").trim().replace(/\/+$/, "").toLowerCase();
         const nextApiKey = (api_key || sample?.api_key || "").trim();
         const nextKey = group_name
           ? `group:${group_name.toLowerCase()}`
           : `cred:${nextBaseUrl}\0${nextApiKey}`;
-        setSelectedChannelKey(nextKey);
+        setChannelFilter(nextKey);
       }
       setSettingsChannel(null);
     } catch (cause) {
@@ -352,43 +372,122 @@ export function CursorSettingsPage() {
           <span>{takeoverMetaParts}</span>
         </div>
       </div>
-      <div className={styles.takeoverSummary}>
-        <span>{t("{channels} 个渠道 · {models} 个模型", {
-          channels: channels.length + pluginChannels.length,
-          models: testTargets.length,
-        })}</span>
-      </div>
+      {testTargets.length > 0 && (
+        <div className={styles.viewSegments} role="tablist" aria-label={t("模型与渠道视图")}>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "models"}
+            aria-pressed={activeTab === "models"}
+            onClick={() => setActiveTab("models")}
+          >
+            <span>{t("模型列表")}</span>
+            <span className={styles.segmentCount}>{testTargets.length}</span>
+          </button>
+          <button
+            type="button"
+            role="tab"
+            aria-selected={activeTab === "channels"}
+            aria-pressed={activeTab === "channels"}
+            onClick={() => setActiveTab("channels")}
+          >
+            <span>{t("渠道管理")}</span>
+            <span className={styles.segmentCount}>{channels.length + pluginChannels.length}</span>
+          </button>
+        </div>
+      )}
     </Card>
   );
 
-  const workbench = (
-    <CursorModelCards
-      models={models}
-      pluginModels={pluginModels}
-      channels={channels}
-      pluginChannels={pluginChannels}
-      selectedKey={selectedChannelKey}
-      searchQuery={searchQuery}
-      disabled={cursorBusy}
-      caReady={caReady}
-      defaultModelId={defaultModelId}
-      testingModelHashes={testingModelHashes}
-      testResults={modelTestResults}
-      onSelectChannel={setSelectedChannelKey}
-      onClearSearch={() => setSearchQuery("")}
-      onAddInChannel={openNewInChannel}
-      onChannelSettings={openChannelSettings}
-      onTestChannel={(targets) => void testBatchModels(targets, false)}
-      onCancelChannelTests={(hashes) => void cancelModelTests(hashes)}
-      onTest={(model) => void testModel(model)}
-      onEdit={openEdit}
-      onDuplicate={(model) => void duplicateModel(model)}
-      onDelete={setDeleting}
-      onTestPluginModel={(model) => void testModel({ model_hash: model.id, display_name: model.displayName })}
-      onPluginSettings={() => navigate("/plugins")}
-      onSetDefault={(modelId) => void appStore.setDefaultModel(modelId)}
-      onReorder={reorderModels}
-    />
+  const activeFilterTargets = activeFilterChannel
+    ? activeFilterChannel.models.map((model) => ({ model_hash: model.model_hash, display_name: model.display_name }))
+    : [];
+  const activeFilterTesting = activeFilterTargets.some((target) => testingModelHashes.has(target.model_hash));
+
+  const filterBar = testTargets.length > 0 && activeTab === "models" && (channels.length + pluginChannels.length > 1 || activeFilterChannel !== null) ? (
+    <div className={styles.toolbarRow}>
+      <div className={styles.toolbarLeft}>
+        <div className={styles.channelSelectWrap}>
+          <Select
+            value={channelFilter}
+            ariaLabel={t("按渠道筛选")}
+            options={channelFilterOptions}
+            onChange={setChannelFilter}
+          />
+        </div>
+        {!searchQuery.trim() && models.length > 1 && channelFilter === "all" && (
+          <span className={styles.toolbarHint}>{t("拖动左侧手柄可调整 Cursor 中的显示顺序")}</span>
+        )}
+      </div>
+      {activeFilterChannel && (
+        <div className={styles.toolbarActions}>
+          <button
+            type="button"
+            className={`${controls.secondary} ${controls.small}`}
+            disabled={cursorBusy}
+            onClick={() => activeFilterTesting
+              ? void cancelModelTests(activeFilterTargets.map((item) => item.model_hash))
+              : void testBatchModels(activeFilterTargets, false)}
+          >
+            {activeFilterTesting ? t("取消测试") : t("测试渠道")}
+          </button>
+          <button
+            type="button"
+            className={`${controls.secondary} ${controls.small}`}
+            disabled={cursorBusy}
+            onClick={() => openChannelSettings(activeFilterChannel)}
+          >
+            <Icon icon={editIcon} size="0.95em" />
+            <span>{t("渠道设置")}</span>
+          </button>
+          <TooltipTrigger label={caReady ? t("复用当前渠道的地址与密钥添加新模型") : t("请先初始化 CA")}>
+            <button
+              type="button"
+              className={`${controls.primary} ${controls.small}`}
+              disabled={!caReady || cursorBusy}
+              onClick={() => openNewInChannel(activeFilterChannel)}
+            >
+              <Icon icon={addIcon} size="1em" />
+              <span>{t("此渠道加模型")}</span>
+            </button>
+          </TooltipTrigger>
+        </div>
+      )}
+    </div>
+  ) : null;
+
+  const mainPanel = (
+    <>
+      {filterBar}
+      <CursorModelCards
+        models={models}
+        pluginModels={pluginModels}
+        channels={channels}
+        pluginChannels={pluginChannels}
+        activeTab={activeTab}
+        channelFilter={channelFilter}
+        searchQuery={searchQuery}
+        disabled={cursorBusy}
+        caReady={caReady}
+        defaultModelId={defaultModelId}
+        testingModelHashes={testingModelHashes}
+        testResults={modelTestResults}
+        onChannelFilterChange={setChannelFilter}
+        onClearSearch={() => setSearchQuery("")}
+        onAddInChannel={openNewInChannel}
+        onChannelSettings={openChannelSettings}
+        onTestChannel={(targets) => void testBatchModels(targets, false)}
+        onCancelChannelTests={(hashes) => void cancelModelTests(hashes)}
+        onTest={(model) => void testModel(model)}
+        onEdit={openEdit}
+        onDuplicate={(model) => void duplicateModel(model)}
+        onDelete={setDeleting}
+        onTestPluginModel={(model) => void testModel({ model_hash: model.id, display_name: model.displayName })}
+        onPluginSettings={() => navigate("/plugins")}
+        onSetDefault={(modelId) => void appStore.setDefaultModel(modelId)}
+        onReorder={reorderModels}
+      />
+    </>
   );
 
   const content = (
@@ -399,7 +498,7 @@ export function CursorSettingsPage() {
           <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
             <CursorModelProvider>
               <CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>
-                {workbench}
+                {mainPanel}
               </CursorModelGate>
             </CursorModelProvider>
           }</LegacyModelImport>

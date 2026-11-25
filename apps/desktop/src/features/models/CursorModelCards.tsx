@@ -1,5 +1,5 @@
 import type { IconifyIcon } from "@iconify/react/offline";
-import { useEffect, useMemo, useRef } from "react";
+import { useEffect, useRef, useState } from "react";
 import Sortable from "sortablejs";
 import type { Model, PluginModelDescriptor } from "../../shared/api";
 import { Card } from "../../shared/ui/Card";
@@ -8,18 +8,21 @@ import { Icon } from "../../shared/ui/Icon";
 import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
 import {
   addIcon,
+  chevronDownIcon,
+  chevronRightIcon,
   claudeIcon,
   dragIcon,
   editIcon,
   flatColorOrganizationIcon,
   openAiIcon,
-  providerIcon,
   settingsIcon,
 } from "../../shared/ui/icons";
 import { TruncatedButton } from "../../shared/ui/TruncatedButton";
 import { ScrollableContent } from "../../shared/virtual/ScrollableContent";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
 import styles from "./CursorSettings.module.scss";
+
+export type CursorModelViewTab = "models" | "channels";
 
 export type CursorModelChannel = {
   key: string;
@@ -68,6 +71,11 @@ export function channelKeyForModel(model: Model) {
   if (custom) return `group:${custom.toLowerCase()}`;
   const normalizedUrl = model.base_url.trim().replace(/\/+$/, "").toLowerCase();
   return `cred:${normalizedUrl}\0${model.api_key.trim()}`;
+}
+
+export function channelBadgeLabel(model: Model) {
+  return model.group_name?.trim()
+    || [providerDomain(model.base_url), maskApiKey(model.api_key)].filter(Boolean).join(" · ");
 }
 
 export function buildModelChannels(models: Model[], defaultModelId: string | null): CursorModelChannel[] {
@@ -163,19 +171,25 @@ export function buildPluginChannels(models: PluginModelDescriptor[], defaultMode
   return groups;
 }
 
-type CursorModelWorkbenchProps = {
+function matchesQuery(fields: Array<string | null | undefined>, normalized: string) {
+  if (!normalized) return true;
+  return fields.some((field) => field?.toLowerCase().includes(normalized));
+}
+
+type CursorModelsPanelProps = {
   models: Model[];
   pluginModels: PluginModelDescriptor[];
   channels: CursorModelChannel[];
   pluginChannels: PluginModelChannel[];
-  selectedKey: string;
+  activeTab: CursorModelViewTab;
+  channelFilter: string;
   searchQuery: string;
   disabled: boolean;
   caReady: boolean;
   defaultModelId: string | null;
   testingModelHashes: Set<string>;
   testResults: Map<string, CursorModelTestState>;
-  onSelectChannel: (key: string) => void;
+  onChannelFilterChange: (key: string) => void;
   onClearSearch: () => void;
   onAddInChannel: (channel: CursorModelChannel) => void;
   onChannelSettings: (channel: CursorModelChannel) => void;
@@ -191,29 +205,26 @@ type CursorModelWorkbenchProps = {
   onReorder: (modelHashes: string[]) => void;
 };
 
-function matchesQuery(fields: Array<string | null | undefined>, normalized: string) {
-  if (!normalized) return true;
-  return fields.some((field) => field?.toLowerCase().includes(normalized));
+export function CursorModelCards(props: CursorModelsPanelProps) {
+  if (props.activeTab === "channels") {
+    return <ChannelListView {...props} />;
+  }
+  return <ModelListView {...props} />;
 }
 
-export function CursorModelCards({
+function ModelListView({
   models,
   pluginModels,
   channels,
   pluginChannels,
-  selectedKey,
+  channelFilter,
   searchQuery,
   disabled,
-  caReady,
   defaultModelId,
   testingModelHashes,
   testResults,
-  onSelectChannel,
+  onChannelFilterChange,
   onClearSearch,
-  onAddInChannel,
-  onChannelSettings,
-  onTestChannel,
-  onCancelChannelTests,
   onTest,
   onEdit,
   onDuplicate,
@@ -222,62 +233,33 @@ export function CursorModelCards({
   onPluginSettings,
   onSetDefault,
   onReorder,
-}: CursorModelWorkbenchProps) {
+}: CursorModelsPanelProps) {
   const normalizedQuery = searchQuery.trim().toLowerCase();
-  const activeChannel = useMemo(
-    () => channels.find((channel) => channel.key === selectedKey) ?? null,
-    [channels, selectedKey],
-  );
-  const activePluginChannel = useMemo(
-    () => pluginChannels.find((channel) => channel.key === selectedKey) ?? null,
-    [pluginChannels, selectedKey],
-  );
-  const isAllView = !activeChannel && !activePluginChannel;
+  const activeChannel = channels.find((channel) => channel.key === channelFilter) ?? null;
+  const activePluginChannel = pluginChannels.find((channel) => channel.key === channelFilter) ?? null;
+  const isAll = !activeChannel && !activePluginChannel;
 
-  const visibleModels = useMemo(() => {
-    const source = activeChannel ? activeChannel.models : isAllView ? models : [];
-    if (!normalizedQuery) return source;
-    return source.filter((model) => matchesQuery([
+  const visibleModels = (activeChannel ? activeChannel.models : isAll ? models : []).filter((model) =>
+    matchesQuery([
       model.display_name,
       model.model_id,
       model.group_name,
       providerDomain(model.base_url),
       model.type,
-    ], normalizedQuery));
-  }, [activeChannel, isAllView, models, normalizedQuery]);
+    ], normalizedQuery),
+  );
 
-  const visiblePluginModels = useMemo(() => {
-    const source = activePluginChannel ? activePluginChannel.models : isAllView ? pluginModels : [];
-    if (!normalizedQuery) return source;
-    return source.filter((model) => matchesQuery([
+  const visiblePluginModels = (activePluginChannel ? activePluginChannel.models : isAll ? pluginModels : []).filter((model) =>
+    matchesQuery([
       model.displayName,
       model.modelId,
       model.pluginName,
-    ], normalizedQuery));
-  }, [activePluginChannel, isAllView, normalizedQuery, pluginModels]);
+    ], normalizedQuery),
+  );
 
-  const totalModelCount = models.length + pluginModels.length;
-  const globalMatchesCount = useMemo(() => {
-    if (!normalizedQuery) return totalModelCount;
-    const builtinHits = models.filter((model) => matchesQuery([
-      model.display_name,
-      model.model_id,
-      model.group_name,
-      providerDomain(model.base_url),
-      model.type,
-    ], normalizedQuery)).length;
-    const pluginHits = pluginModels.filter((model) => matchesQuery([
-      model.displayName,
-      model.modelId,
-      model.pluginName,
-    ], normalizedQuery)).length;
-    return builtinHits + pluginHits;
-  }, [models, normalizedQuery, pluginModels, totalModelCount]);
-
-  // 未处于搜索态时支持在「全部模型」或单个自定义渠道内拖拽排序
   const sortableEnabled = !normalizedQuery && !activePluginChannel && visibleModels.length > 1;
   const handleLocalReorder = (reorderedVisibleHashes: string[]) => {
-    if (isAllView) {
+    if (isAll) {
       onReorder(reorderedVisibleHashes);
       return;
     }
@@ -291,259 +273,317 @@ export function CursorModelCards({
     onReorder(merged);
   };
 
-  const activeTargets = activeChannel
-    ? activeChannel.models.map((model) => ({ model_hash: model.model_hash, display_name: model.display_name }))
-    : activePluginChannel
-      ? activePluginChannel.models.map((model) => ({ model_hash: model.id, display_name: model.displayName }))
-      : [];
-  const activeChannelTesting = activeTargets.some((target) => testingModelHashes.has(target.model_hash));
-
   return (
-    <div className={styles.workbench}>
-      <Card as="aside" className={styles.sidebarCard} aria-label={t("渠道列表")}>
-        <ScrollableContent className={styles.sidebarScroller} contentClassName={styles.sidebarContent}>
-          <button
-            type="button"
-            className={[styles.channelItem, isAllView ? styles.channelItemActive : ""].filter(Boolean).join(" ")}
-            aria-current={isAllView ? "true" : undefined}
-            onClick={() => onSelectChannel("all")}
-          >
-            <span className={styles.channelIconWrap}>
-              <Icon icon={providerIcon} size="1.05em" />
-            </span>
-            <span className={styles.channelText}>
-              <span className={styles.channelName}>{t("全部模型")}</span>
-              <span className={styles.channelSub}>{t("{count} 个渠道", { count: channels.length + pluginChannels.length })}</span>
-            </span>
-            <span className={styles.channelCount}>{totalModelCount}</span>
-          </button>
-
-          {channels.length > 0 && (
-            <div className={styles.channelSection}>
-              <div className={styles.channelSectionTitle}>{t("模型渠道")}</div>
-              {channels.map((channel) => {
-                const active = selectedKey === channel.key;
-                return (
-                  <button
-                    key={channel.key}
-                    type="button"
-                    className={[styles.channelItem, active ? styles.channelItemActive : ""].filter(Boolean).join(" ")}
-                    aria-current={active ? "true" : undefined}
-                    onClick={() => onSelectChannel(channel.key)}
-                  >
-                    <span className={styles.channelIconWrap}>
-                      <Icon icon={channel.icon} size="1.05em" />
-                    </span>
-                    <span className={styles.channelText}>
-                      <span className={styles.channelNameRow}>
-                        <span className={styles.channelName}>{channel.label}</span>
-                        {channel.hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
-                      </span>
-                      <span className={styles.channelSub}>
-                        {channel.hasCustomName
-                          ? [channel.domain, channel.apiKeySummary].filter(Boolean).join(" · ")
-                          : channel.apiKeySummary || channel.domain}
-                      </span>
-                    </span>
-                    <span className={styles.channelCount}>{channel.models.length}</span>
+    <Card as="section" className={styles.listCard} aria-label={t("模型列表")}>
+      <div className={styles.listBody}>
+        <ScrollableContent className={styles.listScroller} contentClassName={styles.listContent}>
+          {visibleModels.length === 0 && visiblePluginModels.length === 0 ? (
+            <div className={styles.emptyPanel}>
+              <span>{normalizedQuery ? t("没有找到匹配的模型") : t("当前筛选下暂无模型")}</span>
+              <div className={styles.emptyActions}>
+                {!isAll && (
+                  <button type="button" className={`${controls.secondary} ${controls.small}`} onClick={() => onChannelFilterChange("all")}>
+                    {t("查看全部渠道")}
                   </button>
-                );
-              })}
-            </div>
-          )}
-
-          {pluginChannels.length > 0 && (
-            <div className={styles.channelSection}>
-              <div className={styles.channelSectionTitle}>{t("插件渠道")}</div>
-              {pluginChannels.map((channel) => {
-                const active = selectedKey === channel.key;
-                return (
-                  <button
-                    key={channel.key}
-                    type="button"
-                    className={[styles.channelItem, active ? styles.channelItemActive : ""].filter(Boolean).join(" ")}
-                    aria-current={active ? "true" : undefined}
-                    onClick={() => onSelectChannel(channel.key)}
-                  >
-                    <span className={styles.channelIconWrap}>
-                      {channel.icon ? <Icon src={channel.icon} size="1.05em" /> : <Icon icon={flatColorOrganizationIcon} size="1.05em" />}
-                    </span>
-                    <span className={styles.channelText}>
-                      <span className={styles.channelNameRow}>
-                        <span className={styles.channelName}>{channel.label}</span>
-                        {channel.hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
-                      </span>
-                      <span className={styles.channelSub}>{t("插件提供")}</span>
-                    </span>
-                    <span className={styles.channelCount}>{channel.models.length}</span>
+                )}
+                {normalizedQuery && (
+                  <button type="button" className={`${controls.secondary} ${controls.small}`} onClick={onClearSearch}>
+                    {t("清空搜索")}
                   </button>
-                );
-              })}
+                )}
+              </div>
             </div>
+          ) : (
+            <>
+              {visibleModels.length > 0 && (
+                <SortableModelList
+                  models={visibleModels}
+                  sortable={sortableEnabled}
+                  showChannelChip={isAll}
+                  disabled={disabled}
+                  defaultModelId={defaultModelId}
+                  testingModelHashes={testingModelHashes}
+                  testResults={testResults}
+                  onSelectChannelFilter={(key) => onChannelFilterChange(key)}
+                  onTest={onTest}
+                  onEdit={onEdit}
+                  onDuplicate={onDuplicate}
+                  onDelete={onDelete}
+                  onSetDefault={onSetDefault}
+                  onReorder={handleLocalReorder}
+                />
+              )}
+              {visiblePluginModels.length > 0 && (
+                <div className={styles.pluginRowsGroup}>
+                  {isAll && visibleModels.length > 0 && (
+                    <div className={styles.listDividerLabel}>{t("插件模型")}</div>
+                  )}
+                  {visiblePluginModels.map((model) => (
+                    <PluginModelRow
+                      key={model.id}
+                      model={model}
+                      showChannelChip={isAll}
+                      disabled={disabled}
+                      isDefault={model.id === defaultModelId}
+                      testing={testingModelHashes.has(model.id)}
+                      result={testResults.get(model.id)}
+                      onTest={() => onTestPluginModel(model)}
+                      onSettings={onPluginSettings}
+                      onSetDefault={() => onSetDefault(model.id)}
+                    />
+                  ))}
+                </div>
+              )}
+            </>
           )}
         </ScrollableContent>
-      </Card>
+      </div>
+    </Card>
+  );
+}
 
-      <Card as="section" className={styles.detailCard} aria-label={t("渠道模型列表")}>
-        <div className={styles.detailHeader}>
-          <div className={styles.detailTitleGroup}>
-            <div className={styles.detailTitleRow}>
-              {activeChannel && <Icon icon={activeChannel.icon} size="1.15em" />}
-              {activePluginChannel && (activePluginChannel.icon
-                ? <Icon src={activePluginChannel.icon} size="1.15em" />
-                : <Icon icon={flatColorOrganizationIcon} size="1.15em" />)}
-              <strong className={styles.detailTitle}>
-                {activeChannel ? activeChannel.label : activePluginChannel ? activePluginChannel.label : t("全部模型")}
-              </strong>
-              <span className={styles.detailCountBadge}>
-                {t("{count} 个模型", { count: visibleModels.length + visiblePluginModels.length })}
-              </span>
-            </div>
-            <div className={styles.detailSubtitle}>
-              {activeChannel ? (
-                <>
-                  <span>{activeChannel.baseUrlSummary}</span>
-                  {activeChannel.apiKeySummary && <span>· Key: {activeChannel.apiKeySummary}</span>}
-                  {activeChannel.protocols.length > 0 && <span>· {activeChannel.protocols.join(" / ")}</span>}
-                </>
-              ) : activePluginChannel ? (
-                <span>{t("由已启用的插件提供，可在插件配置中管理凭据与模型列表")}</span>
-              ) : (
-                <span>
-                  {sortableEnabled
-                    ? t("拖动左侧手柄可调整模型在 Cursor 中的显示顺序")
-                    : t("按渠道归类展示全部自定义模型与插件模型")}
-                </span>
+function ChannelListView({
+  channels,
+  pluginChannels,
+  searchQuery,
+  disabled,
+  caReady,
+  defaultModelId,
+  testingModelHashes,
+  testResults,
+  onClearSearch,
+  onAddInChannel,
+  onChannelSettings,
+  onTestChannel,
+  onCancelChannelTests,
+  onTest,
+  onEdit,
+  onDuplicate,
+  onDelete,
+  onTestPluginModel,
+  onPluginSettings,
+  onSetDefault,
+}: CursorModelsPanelProps) {
+  const normalizedQuery = searchQuery.trim().toLowerCase();
+
+  const filteredChannels = channels
+    .map((channel) => {
+      if (!normalizedQuery) return channel;
+      const channelMatched = matchesQuery([channel.label, channel.domain, channel.apiKeySummary], normalizedQuery);
+      const matchedModels = channelMatched
+        ? channel.models
+        : channel.models.filter((model) => matchesQuery([model.display_name, model.model_id, model.type], normalizedQuery));
+      if (!matchedModels.length) return null;
+      return { ...channel, models: matchedModels };
+    })
+    .filter((channel): channel is CursorModelChannel => channel !== null);
+
+  const filteredPluginChannels = pluginChannels
+    .map((channel) => {
+      if (!normalizedQuery) return channel;
+      const channelMatched = matchesQuery([channel.label], normalizedQuery);
+      const matchedModels = channelMatched
+        ? channel.models
+        : channel.models.filter((model) => matchesQuery([model.displayName, model.modelId], normalizedQuery));
+      if (!matchedModels.length) return null;
+      return { ...channel, models: matchedModels };
+    })
+    .filter((channel): channel is PluginModelChannel => channel !== null);
+
+  return (
+    <div className={styles.channelsPane}>
+      <ScrollableContent className={styles.listScroller} contentClassName={styles.channelsStack}>
+        {filteredChannels.length === 0 && filteredPluginChannels.length === 0 ? (
+          <Card className={styles.emptyCard}>
+            <div className={styles.emptyPanel}>
+              <span>{t("没有找到匹配的渠道")}</span>
+              {normalizedQuery && (
+                <button type="button" className={`${controls.secondary} ${controls.small}`} onClick={onClearSearch}>
+                  {t("清空搜索")}
+                </button>
               )}
             </div>
-          </div>
-
-          <div className={styles.detailActions}>
-            {activeChannel && (
-              <>
-                <button
-                  type="button"
-                  className={`${controls.secondary} ${controls.small}`}
-                  disabled={disabled}
-                  onClick={() => activeChannelTesting
-                    ? onCancelChannelTests(activeTargets.map((item) => item.model_hash))
-                    : onTestChannel(activeTargets)}
-                >
-                  {activeChannelTesting ? t("取消测试") : t("测试渠道")}
-                </button>
-                <button
-                  type="button"
-                  className={`${controls.secondary} ${controls.small}`}
-                  disabled={disabled}
-                  onClick={() => onChannelSettings(activeChannel)}
-                >
-                  <Icon icon={editIcon} size="0.95em" />
-                  <span>{t("渠道设置")}</span>
-                </button>
-                <TooltipTrigger label={caReady ? t("复用当前渠道的地址与密钥添加新模型") : t("请先初始化 CA")}>
-                  <button
-                    type="button"
-                    className={`${controls.primary} ${controls.small}`}
-                    disabled={!caReady || disabled}
-                    onClick={() => onAddInChannel(activeChannel)}
-                  >
-                    <Icon icon={addIcon} size="1em" />
-                    <span>{t("添加模型")}</span>
-                  </button>
-                </TooltipTrigger>
-              </>
-            )}
-
-            {activePluginChannel && (
-              <>
-                <button
-                  type="button"
-                  className={`${controls.secondary} ${controls.small}`}
-                  disabled={disabled}
-                  onClick={() => activeChannelTesting
-                    ? onCancelChannelTests(activeTargets.map((item) => item.model_hash))
-                    : onTestChannel(activeTargets)}
-                >
-                  {activeChannelTesting ? t("取消测试") : t("测试渠道")}
-                </button>
-                <button
-                  type="button"
-                  className={`${controls.secondary} ${controls.small}`}
-                  disabled={disabled}
-                  onClick={onPluginSettings}
-                >
-                  <Icon icon={settingsIcon} size="0.95em" />
-                  <span>{t("插件设置")}</span>
-                </button>
-              </>
-            )}
-          </div>
-        </div>
-
-        <div className={styles.detailBody}>
-          <ScrollableContent className={styles.detailScroller} contentClassName={styles.detailListWrap}>
-            {visibleModels.length === 0 && visiblePluginModels.length === 0 ? (
-              <div className={styles.emptyPanel}>
-                <span>{normalizedQuery ? t("当前渠道下没有匹配的模型") : t("该渠道下暂无模型")}</span>
-                <div className={styles.emptyActions}>
-                  {normalizedQuery && !isAllView && globalMatchesCount > 0 && (
-                    <button type="button" className={`${controls.secondary} ${controls.small}`} onClick={() => onSelectChannel("all")}>
-                      {t("在全部模型中查看（{count}）", { count: globalMatchesCount })}
-                    </button>
-                  )}
-                  {normalizedQuery && (
-                    <button type="button" className={`${controls.secondary} ${controls.small}`} onClick={onClearSearch}>
-                      {t("清空搜索")}
-                    </button>
-                  )}
-                </div>
-              </div>
-            ) : (
-              <>
-                {visibleModels.length > 0 && (
-                  <SortableModelList
-                    models={visibleModels}
-                    sortable={sortableEnabled}
-                    showChannelChip={isAllView}
-                    disabled={disabled}
-                    defaultModelId={defaultModelId}
-                    testingModelHashes={testingModelHashes}
-                    testResults={testResults}
-                    onTest={onTest}
-                    onEdit={onEdit}
-                    onDuplicate={onDuplicate}
-                    onDelete={onDelete}
-                    onSetDefault={onSetDefault}
-                    onReorder={handleLocalReorder}
-                  />
-                )}
-                {visiblePluginModels.length > 0 && (
-                  <div className={styles.pluginRowsGroup}>
-                    {isAllView && visibleModels.length > 0 && (
-                      <div className={styles.listDividerLabel}>{t("插件模型")}</div>
-                    )}
-                    {visiblePluginModels.map((model) => (
-                      <PluginModelRow
-                        key={model.id}
-                        model={model}
-                        showChannelChip={isAllView}
+          </Card>
+        ) : (
+          <>
+            {filteredChannels.map((channel) => {
+              const targets = channel.models.map((model) => ({ model_hash: model.model_hash, display_name: model.display_name }));
+              const testing = targets.some((target) => testingModelHashes.has(target.model_hash));
+              return (
+                <ChannelCard
+                  key={channel.key}
+                  icon={channel.icon}
+                  title={channel.label}
+                  count={channel.models.length}
+                  hasDefault={channel.hasDefault}
+                  subtitle={[
+                    channel.baseUrlSummary,
+                    channel.apiKeySummary ? `Key: ${channel.apiKeySummary}` : null,
+                    channel.protocols.length ? channel.protocols.join(" / ") : null,
+                  ].filter(Boolean).join(" · ")}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        className={`${controls.secondary} ${controls.small}`}
                         disabled={disabled}
-                        isDefault={model.id === defaultModelId}
-                        testing={testingModelHashes.has(model.id)}
-                        result={testResults.get(model.id)}
-                        onTest={() => onTestPluginModel(model)}
-                        onSettings={onPluginSettings}
-                        onSetDefault={() => onSetDefault(model.id)}
-                      />
-                    ))}
-                  </div>
-                )}
-              </>
-            )}
-          </ScrollableContent>
-        </div>
-      </Card>
+                        onClick={() => testing
+                          ? onCancelChannelTests(targets.map((item) => item.model_hash))
+                          : onTestChannel(targets)}
+                      >
+                        {testing ? t("取消测试") : t("测试渠道")}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${controls.secondary} ${controls.small}`}
+                        disabled={disabled}
+                        onClick={() => onChannelSettings(channel)}
+                      >
+                        <Icon icon={editIcon} size="0.95em" />
+                        <span>{t("渠道设置")}</span>
+                      </button>
+                      <TooltipTrigger label={caReady ? t("复用当前渠道的地址与密钥添加新模型") : t("请先初始化 CA")}>
+                        <button
+                          type="button"
+                          className={`${controls.primary} ${controls.small}`}
+                          disabled={!caReady || disabled}
+                          onClick={() => onAddInChannel(channel)}
+                        >
+                          <Icon icon={addIcon} size="1em" />
+                          <span>{t("添加模型")}</span>
+                        </button>
+                      </TooltipTrigger>
+                    </>
+                  }
+                >
+                  {channel.models.map((model) => (
+                    <StaticModelRow
+                      key={model.model_hash}
+                      model={model}
+                      disabled={disabled}
+                      isDefault={model.model_hash === defaultModelId}
+                      testing={testingModelHashes.has(model.model_hash)}
+                      result={testResults.get(model.model_hash)}
+                      onTest={() => onTest(model)}
+                      onEdit={() => onEdit(model)}
+                      onDuplicate={() => onDuplicate(model)}
+                      onDelete={() => onDelete(model)}
+                      onSetDefault={() => onSetDefault(model.model_hash)}
+                    />
+                  ))}
+                </ChannelCard>
+              );
+            })}
+
+            {filteredPluginChannels.map((channel) => {
+              const targets = channel.models.map((model) => ({ model_hash: model.id, display_name: model.displayName }));
+              const testing = targets.some((target) => testingModelHashes.has(target.model_hash));
+              return (
+                <ChannelCard
+                  key={channel.key}
+                  icon={channel.icon ? undefined : flatColorOrganizationIcon}
+                  iconSrc={channel.icon || undefined}
+                  title={channel.label}
+                  count={channel.models.length}
+                  hasDefault={channel.hasDefault}
+                  subtitle={t("由已启用的插件提供，可在插件配置中管理凭据与模型列表")}
+                  actions={
+                    <>
+                      <button
+                        type="button"
+                        className={`${controls.secondary} ${controls.small}`}
+                        disabled={disabled}
+                        onClick={() => testing
+                          ? onCancelChannelTests(targets.map((item) => item.model_hash))
+                          : onTestChannel(targets)}
+                      >
+                        {testing ? t("取消测试") : t("测试渠道")}
+                      </button>
+                      <button
+                        type="button"
+                        className={`${controls.secondary} ${controls.small}`}
+                        disabled={disabled}
+                        onClick={onPluginSettings}
+                      >
+                        <Icon icon={settingsIcon} size="0.95em" />
+                        <span>{t("插件设置")}</span>
+                      </button>
+                    </>
+                  }
+                >
+                  {channel.models.map((model) => (
+                    <PluginModelRow
+                      key={model.id}
+                      model={model}
+                      showChannelChip={false}
+                      disabled={disabled}
+                      isDefault={model.id === defaultModelId}
+                      testing={testingModelHashes.has(model.id)}
+                      result={testResults.get(model.id)}
+                      onTest={() => onTestPluginModel(model)}
+                      onSettings={onPluginSettings}
+                      onSetDefault={() => onSetDefault(model.id)}
+                    />
+                  ))}
+                </ChannelCard>
+              );
+            })}
+          </>
+        )}
+      </ScrollableContent>
     </div>
+  );
+}
+
+function ChannelCard({
+  icon,
+  iconSrc,
+  title,
+  count,
+  hasDefault,
+  subtitle,
+  actions,
+  children,
+}: {
+  icon?: IconifyIcon;
+  iconSrc?: string;
+  title: string;
+  count: number;
+  hasDefault: boolean;
+  subtitle: string;
+  actions: React.ReactNode;
+  children: React.ReactNode;
+}) {
+  const [open, setOpen] = useState(true);
+  return (
+    <Card as="section" className={styles.channelCard}>
+      <div className={styles.channelCardHeader}>
+        <button
+          type="button"
+          className={styles.channelCardToggle}
+          aria-expanded={open}
+          onClick={() => setOpen((current) => !current)}
+        >
+          <span className={styles.channelChevron}>
+            <Icon icon={open ? chevronDownIcon : chevronRightIcon} size="1em" />
+          </span>
+          <span className={styles.channelIconWrap}>
+            {icon && <Icon icon={icon} size="1.05em" />}
+            {iconSrc && <Icon src={iconSrc} size="1.05em" />}
+          </span>
+          <span className={styles.channelHeaderText}>
+            <span className={styles.channelTitleRow}>
+              <strong className={styles.channelCardTitle}>{title}</strong>
+              <span className={styles.detailCountBadge}>{t("{count} 个模型", { count })}</span>
+              {hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
+            </span>
+            <span className={styles.channelCardSubtitle}>{subtitle}</span>
+          </span>
+        </button>
+        <div className={styles.channelCardActions}>{actions}</div>
+      </div>
+      {open && <div className={styles.channelCardBody}>{children}</div>}
+    </Card>
   );
 }
 
@@ -555,6 +595,7 @@ function SortableModelList({
   defaultModelId,
   testingModelHashes,
   testResults,
+  onSelectChannelFilter,
   onTest,
   onEdit,
   onDuplicate,
@@ -569,6 +610,7 @@ function SortableModelList({
   defaultModelId: string | null;
   testingModelHashes: Set<string>;
   testResults: Map<string, CursorModelTestState>;
+  onSelectChannelFilter: (channelKey: string) => void;
   onTest: (model: Model) => void;
   onEdit: (model: Model) => void;
   onDuplicate: (model: Model) => void;
@@ -628,61 +670,114 @@ function SortableModelList({
 
   return (
     <div ref={container} className={styles.modelList}>
-      {models.map((model) => {
-        const isDefault = model.model_hash === defaultModelId;
-        const testing = testingModelHashes.has(model.model_hash);
-        const result = testResults.get(model.model_hash);
-        const channelLabel = model.group_name?.trim()
-          || [providerDomain(model.base_url), maskApiKey(model.api_key)].filter(Boolean).join(" · ");
-        return (
-          <div
-            key={model.model_hash}
-            data-model-hash={model.model_hash}
-            className={[styles.modelRow, isDefault ? styles.modelRowDefault : ""].filter(Boolean).join(" ")}
-          >
-            {sortableEnabled && (
+      {models.map((model) => (
+        <StaticModelRow
+          key={model.model_hash}
+          model={model}
+          sortable={sortableEnabled}
+          showChannelChip={showChannelChip}
+          disabled={disabled}
+          isDefault={model.model_hash === defaultModelId}
+          testing={testingModelHashes.has(model.model_hash)}
+          result={testResults.get(model.model_hash)}
+          onSelectChannelFilter={showChannelChip ? () => onSelectChannelFilter(channelKeyForModel(model)) : undefined}
+          onTest={() => onTest(model)}
+          onEdit={() => onEdit(model)}
+          onDuplicate={() => onDuplicate(model)}
+          onDelete={() => onDelete(model)}
+          onSetDefault={() => onSetDefault(model.model_hash)}
+        />
+      ))}
+    </div>
+  );
+}
+
+function StaticModelRow({
+  model,
+  sortable = false,
+  showChannelChip = false,
+  disabled,
+  isDefault,
+  testing,
+  result,
+  onSelectChannelFilter,
+  onTest,
+  onEdit,
+  onDuplicate,
+  onDelete,
+  onSetDefault,
+}: {
+  model: Model;
+  sortable?: boolean;
+  showChannelChip?: boolean;
+  disabled: boolean;
+  isDefault: boolean;
+  testing: boolean;
+  result: CursorModelTestState | undefined;
+  onSelectChannelFilter?: () => void;
+  onTest: () => void;
+  onEdit: () => void;
+  onDuplicate: () => void;
+  onDelete: () => void;
+  onSetDefault: () => void;
+}) {
+  const channelLabel = channelBadgeLabel(model);
+  return (
+    <div
+      data-model-hash={model.model_hash}
+      className={[styles.modelRow, isDefault ? styles.modelRowDefault : ""].filter(Boolean).join(" ")}
+    >
+      {sortable && (
+        <button
+          type="button"
+          className={styles.rowSortHandle}
+          disabled={disabled}
+          aria-label={t("拖动排序")}
+          title={t("拖动排序")}
+        >
+          <Icon icon={dragIcon} size="1.05em" />
+        </button>
+      )}
+      <div className={styles.modelRowMain}>
+        <div className={styles.modelRowTop}>
+          <span className={styles.modelRowNameText} title={model.display_name}>{model.display_name}</span>
+          {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
+          <CursorModelTestResult compact state={result} testing={testing} />
+        </div>
+        <div className={styles.modelRowMeta}>
+          <span className={styles.modelRowModelId} title={model.model_id}>{model.model_id}</span>
+          <span className={styles.metaChip}>
+            <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} size="0.95em" />
+            {model.type === "anthropic" ? "Anthropic" : "OpenAI"}
+          </span>
+          {model.context_window_tokens ? (
+            <span className={styles.metaChip}>{Math.round(model.context_window_tokens / 1000)}K</span>
+          ) : null}
+          {showChannelChip && (
+            onSelectChannelFilter ? (
               <button
                 type="button"
-                className={styles.rowSortHandle}
-                disabled={disabled}
-                aria-label={t("拖动排序")}
-                title={t("拖动排序")}
+                className={styles.channelChipButton}
+                title={t("按渠道筛选：{channel}", { channel: channelLabel })}
+                onClick={onSelectChannelFilter}
               >
-                <Icon icon={dragIcon} size="1.05em" />
+                {channelLabel}
               </button>
-            )}
-            <div className={styles.modelRowMain}>
-              <div className={styles.modelRowTop}>
-                <span className={styles.modelRowNameText} title={model.display_name}>{model.display_name}</span>
-                {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
-                <CursorModelTestResult compact state={result} testing={testing} />
-              </div>
-              <div className={styles.modelRowMeta}>
-                <span className={styles.modelRowModelId} title={model.model_id}>{model.model_id}</span>
-                <span className={styles.metaChip}>
-                  <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} size="0.95em" />
-                  {model.type === "anthropic" ? "Anthropic" : "OpenAI"}
-                </span>
-                {model.context_window_tokens ? (
-                  <span className={styles.metaChip}>{Math.round(model.context_window_tokens / 1000)}K</span>
-                ) : null}
-                {showChannelChip && (
-                  <span className={styles.metaChip}>{channelLabel}</span>
-                )}
-              </div>
-            </div>
-            <div className={styles.modelRowActions}>
-              {!isDefault && (
-                <TruncatedButton size="small" disabled={disabled} label={t("设为默认")} onClick={() => onSetDefault(model.model_hash)} />
-              )}
-              <TruncatedButton size="small" disabled={disabled && !testing} label={testing ? t("取消") : t("测试")} onClick={() => onTest(model)} />
-              <TruncatedButton size="small" disabled={disabled} label={t("编辑")} onClick={() => onEdit(model)} />
-              <TruncatedButton size="small" disabled={disabled} label={t("复制")} onClick={() => onDuplicate(model)} />
-              <TruncatedButton size="small" className={styles.deleteButton} disabled={disabled} label={t("删除")} onClick={() => onDelete(model)} />
-            </div>
-          </div>
-        );
-      })}
+            ) : (
+              <span className={styles.metaChip}>{channelLabel}</span>
+            )
+          )}
+        </div>
+      </div>
+      <div className={styles.modelRowActions}>
+        {!isDefault && (
+          <TruncatedButton size="small" disabled={disabled} label={t("设为默认")} onClick={onSetDefault} />
+        )}
+        <TruncatedButton size="small" disabled={disabled && !testing} label={testing ? t("取消") : t("测试")} onClick={onTest} />
+        <TruncatedButton size="small" disabled={disabled} label={t("编辑")} onClick={onEdit} />
+        <TruncatedButton size="small" disabled={disabled} label={t("复制")} onClick={onDuplicate} />
+        <TruncatedButton size="small" className={styles.deleteButton} disabled={disabled} label={t("删除")} onClick={onDelete} />
+      </div>
     </div>
   );
 }

@@ -56,11 +56,13 @@
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 12px;
+  flex-wrap: wrap;
+  gap: 10px 14px;
 }
 
 .takeoverLeft {
   min-width: 0;
+  flex: 1 1 260px;
   display: flex;
   align-items: center;
   gap: 12px;
@@ -88,16 +90,82 @@
   }
 }
 
-.takeoverSummary {
+.viewSegments {
   flex: 0 0 auto;
-  padding: 3px 10px;
-  color: var(--vscode-descriptionForeground);
-  background: var(--oa-bg-surface-elevated);
-  border: 1px solid var(--oa-border-hairline);
-  border-radius: 999px;
-  font-size: type.$font-size-2xs;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--oa-bg-capsule);
+  border: 1px solid var(--oa-border-capsule);
+  border-radius: 9px;
+
+  button {
+    height: 26px;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 0 10px;
+    color: var(--vscode-descriptionForeground);
+    background: transparent;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    font-size: type.$font-size-2xs;
+    font-weight: 500;
+    white-space: nowrap;
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+
+    &:hover {
+      color: var(--vscode-foreground);
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--oa-capsule-active-fg);
+      background: var(--oa-bg-capsule-active);
+      border-color: var(--oa-capsule-active-border);
+      box-shadow: var(--oa-capsule-active-shadow);
+      font-weight: 600;
+    }
+  }
+}
+
+.segmentCount {
+  opacity: 0.72;
+  font-family: var(--oa-code-font);
   font-variant-numeric: tabular-nums;
+}
+
+.toolbarRow {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 8px 12px;
+}
+
+.toolbarLeft {
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.channelSelectWrap {
+  width: 224px;
+}
+
+.toolbarHint {
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
   white-space: nowrap;
+}
+
+.toolbarActions {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 6px;
 }
 
 .gateActions {
@@ -136,199 +204,112 @@
   }
 }
 
-.workbench {
+.listCard {
   flex: 1 1 0;
   min-width: 0;
   min-height: 0;
-  display: grid;
-  grid-template-columns: 204px minmax(0, 1fr);
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+}
+
+.listBody {
+  flex: 1 1 auto;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.listScroller {
+  width: 100%;
+  height: 100%;
+}
+
+.listContent {
+  padding: 6px 10px 10px;
+  display: flex;
+  flex-direction: column;
+}
+
+.channelsPane {
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  overflow: hidden;
+}
+
+.channelsStack {
+  display: flex;
+  flex-direction: column;
   gap: 12px;
+  padding-bottom: 4px;
 }
 
-.sidebarCard {
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
+.channelCard {
   overflow: hidden;
 }
 
-.sidebarScroller {
-  width: 100%;
-  height: 100%;
-}
-
-.sidebarContent {
-  padding: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.channelSection {
-  margin-top: 8px;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.channelSectionTitle {
-  padding: 4px 8px 4px;
-  color: var(--vscode-descriptionForeground);
-  font-size: type.$font-size-2xs;
-  font-weight: 500;
-  opacity: 0.78;
-  user-select: none;
-}
-
-.channelItem {
-  width: 100%;
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 8px;
-  color: var(--vscode-foreground);
-  background: transparent;
-  border: 1px solid transparent;
-  border-radius: 8px;
-  text-align: left;
-  cursor: pointer;
-  transition: background-color 140ms ease, border-color 140ms ease;
-
-  &:hover {
-    background: var(--vscode-list-hoverBackground);
-  }
-}
-
-.channelItemActive {
-  background: var(--oa-accent-soft);
-  border-color: var(--oa-accent-border);
-
-  &:hover {
-    background: var(--oa-accent-soft);
-  }
-
-  .channelName {
-    color: var(--oa-accent-text);
-    font-weight: 600;
-  }
-
-  .channelCount {
-    color: var(--oa-accent-text);
-    background: var(--oa-bg-surface);
-    border-color: var(--oa-accent-border);
-  }
-}
-
-.channelIconWrap {
-  width: 24px;
-  height: 24px;
-  flex: 0 0 24px;
-  display: grid;
-  place-items: center;
-  border-radius: 6px;
-  background: var(--oa-bg-surface-elevated);
-  border: 1px solid var(--oa-border-hairline);
-  color: var(--vscode-descriptionForeground);
-}
-
-.channelText {
-  flex: 1 1 0;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 1px;
-}
-
-.channelNameRow {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 5px;
-}
-
-.channelName {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-size: type.$font-size-xs;
-  font-weight: 500;
-}
-
-.channelSub {
-  min-width: 0;
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  color: var(--vscode-descriptionForeground);
-  font-size: type.$font-size-2xs;
-  font-family: var(--oa-code-font);
-}
-
-.defaultDot {
-  width: 6px;
-  height: 6px;
-  flex: 0 0 6px;
-  border-radius: 50%;
-  background: var(--oa-accent);
-}
-
-.channelCount {
-  flex: 0 0 auto;
-  min-width: 20px;
-  height: 18px;
-  padding: 0 5px;
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  color: var(--vscode-descriptionForeground);
-  background: var(--oa-bg-surface-elevated);
-  border: 1px solid var(--oa-border-hairline);
-  border-radius: 999px;
-  font-size: type.$font-size-2xs;
-  font-family: var(--oa-code-font);
-  font-variant-numeric: tabular-nums;
-}
-
-.detailCard {
-  min-width: 0;
-  min-height: 0;
-  height: 100%;
-  display: flex;
-  flex-direction: column;
-  overflow: hidden;
-}
-
-.detailHeader {
-  flex: 0 0 auto;
-  padding: 12px 14px;
+.channelCardHeader {
+  padding: 10px 14px;
   display: flex;
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 10px;
-  border-bottom: 1px solid var(--oa-border-hairline);
   background: var(--oa-bg-surface-subtle);
 }
 
-.detailTitleGroup {
+.channelCardToggle {
   min-width: 0;
-  flex: 1 1 200px;
+  flex: 1 1 240px;
   display: flex;
-  flex-direction: column;
-  gap: 3px;
+  align-items: center;
+  gap: 9px;
+  padding: 0;
+  color: inherit;
+  background: transparent;
+  border: 0;
+  text-align: left;
+  cursor: pointer;
 }
 
-.detailTitleRow {
+.channelChevron {
+  width: 18px;
+  height: 18px;
+  flex: 0 0 18px;
+  display: grid;
+  place-items: center;
+  color: var(--vscode-descriptionForeground);
+}
+
+.channelIconWrap {
+  width: 26px;
+  height: 26px;
+  flex: 0 0 26px;
+  display: grid;
+  place-items: center;
+  border-radius: 7px;
+  background: var(--oa-bg-surface-elevated);
+  border: 1px solid var(--oa-border-hairline);
+  color: var(--vscode-descriptionForeground);
+}
+
+.channelHeaderText {
+  min-width: 0;
+  flex: 1 1 0;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.channelTitleRow {
   min-width: 0;
   display: flex;
   align-items: center;
   gap: 7px;
 }
 
-.detailTitle {
+.channelCardTitle {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -348,43 +329,33 @@
   font-variant-numeric: tabular-nums;
 }
 
-.detailSubtitle {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  color: var(--vscode-descriptionForeground);
-  font-size: type.$font-size-2xs;
-
-  span {
-    overflow: hidden;
-    text-overflow: ellipsis;
-    white-space: nowrap;
-  }
+.defaultDot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--oa-accent);
 }
 
-.detailActions {
+.channelCardSubtitle {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
+  font-family: var(--oa-code-font);
+}
+
+.channelCardActions {
   flex: 0 0 auto;
   display: flex;
   align-items: center;
   gap: 6px;
 }
 
-.detailBody {
-  flex: 1 1 auto;
-  min-width: 0;
-  min-height: 0;
-  overflow: hidden;
-}
-
-.detailScroller {
-  width: 100%;
-  height: 100%;
-}
-
-.detailListWrap {
-  padding: 6px 10px 10px;
+.channelCardBody {
+  padding: 4px 10px 8px;
+  border-top: 1px solid var(--oa-border-hairline);
   display: flex;
   flex-direction: column;
 }
@@ -401,18 +372,18 @@
 
 .listDividerLabel {
   padding: 10px 6px 4px;
+  margin-top: 4px;
   color: var(--vscode-descriptionForeground);
   font-size: type.$font-size-2xs;
   font-weight: 500;
   border-top: 1px solid var(--oa-border-hairline);
-  margin-top: 4px;
 }
 
 .modelRow {
   display: flex;
   align-items: center;
-  gap: 8px;
-  padding: 9px 8px;
+  gap: 10px;
+  padding: 9px 10px;
   border-radius: 8px;
   border: 1px solid transparent;
   transition: background-color 140ms ease, border-color 140ms ease;
@@ -482,7 +453,7 @@
   min-width: 0;
   display: flex;
   align-items: center;
-  gap: 6px;
+  gap: 7px;
 }
 
 .modelRowNameText {
@@ -514,7 +485,8 @@
   font-family: var(--oa-code-font);
 }
 
-.metaChip {
+.metaChip,
+.channelChipButton {
   flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
@@ -525,6 +497,17 @@
   border: 1px solid var(--oa-border-hairline);
   border-radius: 5px;
   font-size: type.$font-size-2xs;
+}
+
+.channelChipButton {
+  cursor: pointer;
+  transition: color 140ms ease, border-color 140ms ease, background-color 140ms ease;
+
+  &:hover {
+    color: var(--oa-accent-text);
+    background: var(--oa-accent-soft);
+    border-color: var(--oa-accent-border);
+  }
 }
 
 .defaultBadge {
@@ -544,13 +527,17 @@
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 5px;
 }
 
 .deleteButton:hover {
   color: var(--oa-danger);
   border-color: var(--oa-danger-border);
   background: var(--oa-danger-soft);
+}
+
+.emptyCard {
+  padding: 8px;
 }
 
 .emptyPanel {
@@ -639,26 +626,16 @@
 }
 
 @media (max-width: 860px) {
-  .workbench {
-    grid-template-columns: 184px minmax(0, 1fr);
-    gap: 10px;
-  }
-
   .searchField {
     width: 148px;
+  }
+
+  .toolbarHint {
+    display: none;
   }
 }
 
 @media (max-width: 720px) {
-  .workbench {
-    grid-template-columns: 1fr;
-    grid-template-rows: auto minmax(0, 1fr);
-  }
-
-  .sidebarCard {
-    max-height: 152px;
-  }
-
   .grid {
     grid-template-columns: 1fr;
   }
