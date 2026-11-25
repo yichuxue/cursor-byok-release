@@ -148,6 +148,18 @@ impl App {
         self.registry.web_cache().set_service_addr(address);
         self.harness.set_backend_addr(address);
         tracing::info!(%address, "cursor server listening");
+        let restore_harness = self.harness.clone();
+        let restore_shutdown = shutdown.clone();
+        tokio::spawn(async move {
+            tokio::select! {
+                () = restore_shutdown.cancelled() => {}
+                result = restore_harness.restore_if_enabled() => {
+                    if let Err(error) = result {
+                        tracing::warn!(%error, "failed to restore Cursor takeover on startup");
+                    }
+                }
+            }
+        });
         let registry = self.registry;
         let harness = self.harness;
         let graceful = shutdown.clone();
@@ -160,14 +172,14 @@ impl App {
 
         tokio::select! {
             result = &mut server => {
-                if let Err(error) = harness.disable().await {
-                    tracing::warn!(%error, "failed to disable Cursor harness after server stop");
+                if let Err(error) = harness.stop_for_shutdown().await {
+                    tracing::warn!(%error, "failed to stop Cursor harness after server stop");
                 }
                 result?
             },
             () = shutdown.cancelled() => {
-                if let Err(error) = harness.disable().await {
-                    tracing::warn!(%error, "failed to disable Cursor harness during shutdown");
+                if let Err(error) = harness.stop_for_shutdown().await {
+                    tracing::warn!(%error, "failed to stop Cursor harness during shutdown");
                 }
                 registry.shutdown().await;
                 match tokio::time::timeout(Duration::from_secs(10), &mut server).await {

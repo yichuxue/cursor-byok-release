@@ -15,7 +15,8 @@ export function CursorCaGate({ busy, waitingForRefresh, onInitialize, onRefresh,
   const ready = useContext(CaReady);
   const { cursorHarness } = useAppStore();
   if (ready) return children;
-  const installedLocally = cursorHarness?.ca === "untrusted";
+  if (cursorHarness === null) return null;
+  const installedLocally = cursorHarness.ca === "untrusted";
   return <div className={styles.gate}>
     <strong>{installedLocally ? t("需要在系统中信任本地 CA") : t("需要先初始化本地 CA")}</strong>
     <span>{installedLocally ? t("请在终端中粘贴授权命令并输入密码，完成后点击下方按钮") : t("CA 仅保存在本机，用于安全解析 Cursor 的 HTTPS 请求。")}</span>
@@ -31,7 +32,9 @@ export function CursorModelProvider({ children }: { children: ReactNode }) {
 
 export function CursorModelGate({ busy, previewingImport, onAdd, onImport, children }: { busy: boolean; previewingImport: boolean; onAdd: () => void; onImport: () => void; children: ReactNode }) {
   const ready = useContext(ModelsReady);
+  const { modelsLoaded } = useAppStore();
   if (ready) return children;
+  if (!modelsLoaded) return null;
   return <div className={styles.gate}>
     <strong>{t("还没有可供 Cursor 使用的模型")}</strong>
     <span>{t("Cursor 接管已生效；添加模型配置后即可使用 BYOK 模型。")}</span>

@@ -135,6 +135,7 @@ pub(crate) async fn install_portable_update(
             .map_err(|error| format!("failed to start the update replacement process: {error}"))?;
         wait_for_replacement_start(&mut replacement, &handshake).await?;
 
+        crate::desktop::preserve_cursor_settings_for_update(&app, true);
         app.exit(0);
         Ok(())
     }

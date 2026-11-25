@@ -100,7 +100,13 @@ export async function checkForUpdate(): Promise<AppUpdate | null> {
         }
         onProgress({ downloaded, total });
       });
-      await relaunch();
+      await invoke("prepare_for_update_relaunch", { preserve: true }).catch(() => {});
+      try {
+        await relaunch();
+      } catch (error) {
+        await invoke("prepare_for_update_relaunch", { preserve: false }).catch(() => {});
+        throw error;
+      }
     },
     close: () => update.close(),
   };

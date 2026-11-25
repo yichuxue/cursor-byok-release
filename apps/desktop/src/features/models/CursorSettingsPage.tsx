@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, configuredPluginModels, type Model, type ModelInput } from "../../shared/api";
 import { CursorCaGate, CursorCaProvider, CursorModelGate, CursorModelProvider } from "./CursorGates";
@@ -10,7 +10,7 @@ import {
   type CursorModelChannel,
   type CursorModelViewTab,
 } from "./CursorModelCards";
-import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
+import { emptyCursorModelDraft, type CursorModelDraft } from "./cursorModelDraft";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
 import styles from "./CursorSettings.module.scss";
 import { PageContent } from "../../shell/layout/PageContent";
@@ -28,6 +28,8 @@ import { addIcon, editIcon, searchIcon } from "../../shared/ui/icons";
 import { useMessage } from "../../shared/ui/message";
 import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
+
+const CursorModelEditor = lazy(() => import("./CursorModelEditor").then((module) => ({ default: module.CursorModelEditor })));
 
 export function CursorSettingsPage() {
   const { models, defaultModelId, cursorHarness, cursorBusy, plugins, ports } = useAppStore();
@@ -350,8 +352,12 @@ export function CursorSettingsPage() {
   const takeoverMetaParts = [
     defaultModelName ? t("默认路由至 {model}", { model: defaultModelName }) : t("尚未指定默认模型"),
     ports.proxy_port > 0 ? t("本地代理 :{port}", { port: ports.proxy_port }) : null,
-    caReady ? t("CA 证书已信任") : t("CA 待初始化"),
+    cursorHarness ? (caReady ? t("CA 证书已信任") : t("CA 待初始化")) : null,
   ].filter(Boolean).join(" · ");
+
+  const caNeedsAction = cursorHarness !== null && !caReady;
+  const caInstalledLocally = cursorHarness?.ca === "untrusted";
+  const canAddModel = caReady || testTargets.length > 0;
 
   const takeoverBanner = (
     <Card className={styles.takeoverBanner}>
@@ -362,8 +368,15 @@ export function CursorSettingsPage() {
             disabled={cursorBusy || (!cursorTakenOver && !caReady)}
             label={takeoverLabel}
             onChange={(enabled) => {
-              if (enabled) void appStore.setCursorEnabled(true);
-              else setConfirmDisableTakeover(true);
+              if (enabled) {
+                void appStore.setCursorEnabled(true).then((status) => {
+                  if (status?.settings_applied) {
+                    message(t("已开启 Cursor 接管；若现有窗口未立即生效，重启一次 Cursor 即可"));
+                  }
+                });
+              } else {
+                setConfirmDisableTakeover(true);
+              }
             }}
           />
         </TooltipTrigger>
@@ -372,28 +385,48 @@ export function CursorSettingsPage() {
           <span>{takeoverMetaParts}</span>
         </div>
       </div>
-      {testTargets.length > 0 && (
-        <div className={styles.viewSegments} role="tablist" aria-label={t("模型与渠道视图")}>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "models"}
-            aria-pressed={activeTab === "models"}
-            onClick={() => setActiveTab("models")}
-          >
-            <span>{t("模型列表")}</span>
-            <span className={styles.segmentCount}>{testTargets.length}</span>
-          </button>
-          <button
-            type="button"
-            role="tab"
-            aria-selected={activeTab === "channels"}
-            aria-pressed={activeTab === "channels"}
-            onClick={() => setActiveTab("channels")}
-          >
-            <span>{t("渠道管理")}</span>
-            <span className={styles.segmentCount}>{channels.length + pluginChannels.length}</span>
-          </button>
+      {(testTargets.length > 0 || caNeedsAction) && (
+        <div className={styles.takeoverRight}>
+          {caNeedsAction && testTargets.length > 0 && (
+            <button
+              type="button"
+              className={`${controls.secondary} ${controls.small}`}
+              disabled={cursorBusy}
+              onClick={() => void (waitingForCaRefresh ? refreshCa() : initializeCa())}
+            >
+              {cursorBusy
+                ? t("刷新中…")
+                : waitingForCaRefresh
+                  ? t("我已初始化，刷新")
+                  : caInstalledLocally
+                    ? t("打开终端安装 CA")
+                    : t("初始化 CA")}
+            </button>
+          )}
+          {testTargets.length > 0 && (
+            <div className={styles.viewSegments} role="tablist" aria-label={t("模型与渠道视图")}>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "models"}
+                aria-pressed={activeTab === "models"}
+                onClick={() => setActiveTab("models")}
+              >
+                <span>{t("模型列表")}</span>
+                <span className={styles.segmentCount}>{testTargets.length}</span>
+              </button>
+              <button
+                type="button"
+                role="tab"
+                aria-selected={activeTab === "channels"}
+                aria-pressed={activeTab === "channels"}
+                onClick={() => setActiveTab("channels")}
+              >
+                <span>{t("渠道管理")}</span>
+                <span className={styles.segmentCount}>{channels.length + pluginChannels.length}</span>
+              </button>
+            </div>
+          )}
         </div>
       )}
     </Card>
@@ -440,11 +473,11 @@ export function CursorSettingsPage() {
             <Icon icon={editIcon} size="0.95em" />
             <span>{t("渠道设置")}</span>
           </button>
-          <TooltipTrigger label={caReady ? t("复用当前渠道的地址与密钥添加新模型") : t("请先初始化 CA")}>
+          <TooltipTrigger label={canAddModel ? t("复用当前渠道的地址与密钥添加新模型") : t("请先初始化 CA")}>
             <button
               type="button"
               className={`${controls.primary} ${controls.small}`}
-              disabled={!caReady || cursorBusy}
+              disabled={!canAddModel || cursorBusy}
               onClick={() => openNewInChannel(activeFilterChannel)}
             >
               <Icon icon={addIcon} size="1em" />
@@ -468,7 +501,7 @@ export function CursorSettingsPage() {
         channelFilter={channelFilter}
         searchQuery={searchQuery}
         disabled={cursorBusy}
-        caReady={caReady}
+        caReady={canAddModel}
         defaultModelId={defaultModelId}
         testingModelHashes={testingModelHashes}
         testResults={modelTestResults}
@@ -493,17 +526,21 @@ export function CursorSettingsPage() {
   const content = (
     <div className={styles.page}>
       {takeoverBanner}
-      <CursorCaProvider>
-        <CursorCaGate busy={cursorBusy} waitingForRefresh={waitingForCaRefresh} onInitialize={() => void initializeCa()} onRefresh={() => void refreshCa()}>
-          <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
-            <CursorModelProvider>
-              <CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>
-                {mainPanel}
-              </CursorModelGate>
-            </CursorModelProvider>
-          }</LegacyModelImport>
-        </CursorCaGate>
-      </CursorCaProvider>
+      {testTargets.length > 0 ? (
+        mainPanel
+      ) : (
+        <CursorCaProvider>
+          <CursorCaGate busy={cursorBusy} waitingForRefresh={waitingForCaRefresh} onInitialize={() => void initializeCa()} onRefresh={() => void refreshCa()}>
+            <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
+              <CursorModelProvider>
+                <CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>
+                  {mainPanel}
+                </CursorModelGate>
+              </CursorModelProvider>
+            }</LegacyModelImport>
+          </CursorCaGate>
+        </CursorCaProvider>
+      )}
     </div>
   );
 
@@ -536,11 +573,11 @@ export function CursorSettingsPage() {
       )}
     </PageActions>
     <PageActions>
-      <TooltipTrigger label={caReady ? t("添加模型") : t("请先初始化 CA")}>
+      <TooltipTrigger label={canAddModel ? t("添加模型") : t("请先初始化 CA")}>
         <button
           type="button"
           className={controls.primary}
-          disabled={!caReady || cursorBusy}
+          disabled={!canAddModel || cursorBusy}
           onClick={openNew}
         >
           <Icon icon={addIcon} size="1.05em" />
@@ -564,15 +601,17 @@ export function CursorSettingsPage() {
     </ConfirmDialog>
     <Modal fullHeight open={draft !== null} title={editing ? t("编辑模型") : t("添加模型")} banner={draft && (editorTesting || editorTestState) ? <CursorModelTestResult state={editorTestState} testing={editorTesting} /> : undefined} busy={cursorBusy || savingAndTesting} onClose={() => { if (editing && editorTesting) void cancelModelTest(editing.model_hash); setDraft(null); setEditing(null); }} onSubmit={() => void save()} submitLabel={t("保存")} secondaryAction={<button type="button" className={controls.secondary} disabled={cursorBusy || savingAndTesting} onClick={() => void (editorTesting && editing ? cancelModelTest(editing.model_hash) : saveAndTest())}>{savingAndTesting ? t("处理中…") : editorTesting ? t("取消测试") : t("保存并测试")}</button>}>
       {draft && (
-        <CursorModelEditor
-          draft={draft}
-          isEditing={editing !== null}
-          existingChannels={channels}
-          modelOptions={modelOptions}
-          discovering={discovering}
-          onChange={setDraft}
-          onDiscover={discover}
-        />
+        <Suspense fallback={null}>
+          <CursorModelEditor
+            draft={draft}
+            isEditing={editing !== null}
+            existingChannels={channels}
+            modelOptions={modelOptions}
+            discovering={discovering}
+            onChange={setDraft}
+            onDiscover={discover}
+          />
+        </Suspense>
       )}
     </Modal>
     <ConfirmDialog open={caCommand !== null} title={t("安装本地 CA")} cancelLabel={t("关闭")} confirmLabel={t("打开终端")} onCancel={() => setCaCommand(null)} onConfirm={openCaTerminal}>

@@ -107,6 +107,7 @@ export interface CursorHarnessStatus {
   enabled_models: number;
   integration: IntegrationState;
   settings_applied: boolean;
+  restoring?: boolean;
   proxy_url: string | null;
   ca_install_command: string | null;
 }

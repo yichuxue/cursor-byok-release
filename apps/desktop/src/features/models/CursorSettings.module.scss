@@ -90,6 +90,13 @@
   }
 }
 
+.takeoverRight {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+}
+
 .viewSegments {
   flex: 0 0 auto;
   display: inline-flex;

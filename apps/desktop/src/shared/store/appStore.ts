@@ -11,6 +11,7 @@ export const DEFAULT_TOKEN_PRICING: TokenPricingSettings = {
 
 export type AppSnapshot = {
   models: Model[];
+  modelsLoaded: boolean;
   defaultModelId: string | null;
   calls: LlmCall[];
   overview: Overview;
@@ -34,6 +35,7 @@ const savedTheme = (): ThemeId => {
 
 let snapshot: AppSnapshot = {
   models: [],
+  modelsLoaded: false,
   defaultModelId: null,
   calls: [],
   overview: {
@@ -65,10 +67,33 @@ let snapshot: AppSnapshot = {
 };
 
 const listeners = new Set<() => void>();
+let harnessRestorePollTimer: number | null = null;
 
 function update(patch: Partial<AppSnapshot>) {
   snapshot = { ...snapshot, ...patch };
   listeners.forEach((listener) => listener());
+}
+
+function clearHarnessRestorePoll() {
+  if (harnessRestorePollTimer !== null) {
+    window.clearTimeout(harnessRestorePollTimer);
+    harnessRestorePollTimer = null;
+  }
+}
+
+function syncHarnessWhileRestoring(remainingAttempts = 15) {
+  if (harnessRestorePollTimer !== null || remainingAttempts <= 0) return;
+  harnessRestorePollTimer = window.setTimeout(() => {
+    harnessRestorePollTimer = null;
+    void Promise.all([api.cursorHarness(), api.ports()])
+      .then(([cursorHarness, ports]) => {
+        update({ cursorHarness, ports });
+        if (cursorHarness.restoring) {
+          syncHarnessWhileRestoring(remainingAttempts - 1);
+        }
+      })
+      .catch(() => {});
+  }, 400);
 }
 
 async function perform(task: () => Promise<void>) {
@@ -103,16 +128,27 @@ export const appStore = {
     ]).then(([models, defaultModel, settings, ports, pricing]) => {
       update({
         models,
+        modelsLoaded: true,
         defaultModelId: defaultModel.model_id,
         detailed: settings.detailed,
         ports,
         pricing,
       });
-    }).catch(handleError);
+    }).catch((cause) => {
+      update({ modelsLoaded: true });
+      handleError(cause);
+    });
 
     // Independent slower lanes: OS keychain / CA verification and plugin runtime discovery never block first paint.
     const harnessTask = api.cursorHarness()
-      .then((cursorHarness) => update({ cursorHarness }))
+      .then((cursorHarness) => {
+        update({ cursorHarness });
+        if (cursorHarness.restoring) {
+          syncHarnessWhileRestoring();
+        } else {
+          clearHarnessRestorePoll();
+        }
+      })
       .catch(handleError);
 
     const pluginTask = Promise.all([
@@ -213,10 +249,18 @@ export const appStore = {
     });
   },
   async setCursorEnabled(enabled: boolean) {
+    clearHarnessRestorePoll();
     update({ cursorBusy: true, error: null });
-    try { update({ cursorHarness: await api.setCursorEnabled(enabled) }); }
-    catch (cause) { update({ error: cause instanceof Error ? cause.message : String(cause) }); }
-    finally { update({ cursorBusy: false }); }
+    try {
+      const status = await api.setCursorEnabled(enabled);
+      update({ cursorHarness: status });
+      return status;
+    } catch (cause) {
+      update({ error: cause instanceof Error ? cause.message : String(cause) });
+      return null;
+    } finally {
+      update({ cursorBusy: false });
+    }
   },
   async createModels(models: ModelInput[]) {
     update({ cursorBusy: true, error: null });

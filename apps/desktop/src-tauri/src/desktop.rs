@@ -37,10 +37,22 @@ const AUTOSTART_ARG: &str = "--autostart";
 struct DesktopRuntime {
     shutdown: CancellationToken,
     server: Mutex<Option<JoinHandle<Result<()>>>>,
+    harness: cursor_server::local_app::CursorHarness,
     exiting: AtomicBool,
     server_addr: std::net::SocketAddr,
     #[cfg(target_os = "macos")]
     show_dock_icon: AtomicBool,
+}
+
+pub(crate) fn preserve_cursor_settings_for_update(app: &AppHandle, preserve: bool) {
+    app.state::<DesktopRuntime>()
+        .harness
+        .set_preserve_settings_on_shutdown(preserve);
+}
+
+#[tauri::command]
+fn prepare_for_update_relaunch(app: AppHandle, preserve: bool) {
+    preserve_cursor_settings_for_update(&app, preserve);
 }
 
 #[cfg(target_os = "macos")]
@@ -292,6 +304,7 @@ pub fn run() -> ExitCode {
             crate::update::install_portable_update,
             set_dock_icon_visible,
             show_main_window,
+            prepare_for_update_relaunch,
         ])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == AUTOSTART_ARG) {
@@ -329,7 +342,8 @@ pub fn run() -> ExitCode {
             let server = server.merge_router(frontend::router(app.handle().clone()));
             let listener = tauri::async_runtime::block_on(server.bind())?;
             let address = listener.local_addr()?;
-            tauri::async_runtime::block_on(server.harness().cleanup_stale_settings())?;
+            let harness = server.harness();
+            tauri::async_runtime::block_on(harness.cleanup_stale_settings())?;
             let desktop_settings =
                 tauri::async_runtime::block_on(server.store().desktop_settings())
                     .unwrap_or_default();
@@ -351,6 +365,7 @@ pub fn run() -> ExitCode {
             app.manage(DesktopRuntime {
                 shutdown,
                 server: Mutex::new(Some(task)),
+                harness,
                 exiting: AtomicBool::new(false),
                 server_addr: address,
                 #[cfg(target_os = "macos")]
