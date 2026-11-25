@@ -171,7 +171,7 @@ fn create_main_window(
         .inner_size(820.0, 558.0)
         .min_inner_size(820.0, 558.0)
         .center()
-        .background_color(Color(20, 20, 20, 255))
+        .background_color(Color(14, 16, 21, 255))
         .decorations(cfg!(target_os = "macos"))
         .shadow(true)
         .resizable(true)
@@ -180,6 +180,7 @@ fn create_main_window(
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
+        .traffic_light_position(tauri::LogicalPosition::new(16.0, 24.0))
         .hidden_title(true);
 
     builder.build()

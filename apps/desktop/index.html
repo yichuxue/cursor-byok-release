@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#141414" />
+    <meta name="theme-color" content="#0e1015" />
     <style>
       html,
       body,
@@ -11,7 +11,7 @@
         width: 100%;
         height: 100%;
         margin: 0;
-        background-color: var(--vscode-editor-background, var(--startup-background, #141414));
+        background-color: var(--vscode-editor-background, var(--startup-background, #0e1015));
       }
     </style>
     <script>
@@ -21,7 +21,7 @@
             ? "default-light"
             : "default-dark";
           const light = theme === "default-light";
-          const background = light ? "#fcfcfc" : "#141414";
+          const background = light ? "#f2f4f8" : "#0e1015";
           document.documentElement.dataset.theme = theme;
           document.documentElement.style.setProperty("--startup-background", background);
           document.documentElement.style.colorScheme = light ? "light" : "dark";

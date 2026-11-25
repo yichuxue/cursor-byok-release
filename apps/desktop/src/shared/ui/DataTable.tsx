@@ -12,12 +12,22 @@ export type DataTableColumn<T> = {
   sticky?: "right";
 };
 
-export function DataTable<T>({ rows, columns, rowKey, minWidth, emptyText = t("暂无数据") }: {
+export function DataTable<T>({
+  rows,
+  columns,
+  rowKey,
+  minWidth,
+  emptyText = t("暂无数据"),
+  selectedRowKey,
+  onRowClick,
+}: {
   rows: T[];
   columns: DataTableColumn<T>[];
   rowKey: (row: T) => string | number;
   minWidth?: number | string;
   emptyText?: ReactNode;
+  selectedRowKey?: string | number | null;
+  onRowClick?: (row: T) => void;
 }) {
   const [page, setPage] = useState(1);
   const [pageSize, setPageSize] = useState(20);
@@ -26,10 +36,21 @@ export function DataTable<T>({ rows, columns, rowKey, minWidth, emptyText = t("�
   const pageRows = useMemo(() => rows.slice((page - 1) * pageSize, page * pageSize), [page, pageSize, rows]);
   return <div className={styles.root}>
     <div className={styles.tableRegion}>
-      <ScrollableContent horizontal className={[styles.viewport, rows.length === 0 ? styles.emptyViewport : ""].filter(Boolean).join(" ")} viewportClassName={styles.tableViewport} contentClassName={styles.tableContent} scrollbarInsetTop="33px">
+      <ScrollableContent horizontal className={[styles.viewport, rows.length === 0 ? styles.emptyViewport : ""].filter(Boolean).join(" ")} viewportClassName={styles.tableViewport} contentClassName={styles.tableContent} scrollbarInsetTop="38px">
         <table className={styles.table} style={{ minWidth }}>
-        <thead><tr>{columns.map((column) => <th key={column.key} className={columnClass(column)}>{column.header}</th>)}</tr></thead>
-        <tbody>{pageRows.map((row) => <tr key={rowKey(row)}>{columns.map((column) => <td key={column.key} className={columnClass(column)} title={column.title?.(row)}>{column.render(row)}</td>)}</tr>)}</tbody>
+          <thead><tr>{columns.map((column) => <th key={column.key} className={columnClass(column)}>{column.header}</th>)}</tr></thead>
+          <tbody>{pageRows.map((row) => {
+            const key = rowKey(row);
+            const selected = selectedRowKey != null && selectedRowKey === key;
+            return <tr
+              key={key}
+              className={[onRowClick ? styles.clickableRow : "", selected ? styles.selectedRow : ""].filter(Boolean).join(" ") || undefined}
+              aria-selected={onRowClick ? selected : undefined}
+              onClick={onRowClick ? () => onRowClick(row) : undefined}
+            >
+              {columns.map((column) => <td key={column.key} className={columnClass(column)} title={column.title?.(row)}>{column.render(row)}</td>)}
+            </tr>;
+          })}</tbody>
         </table>
       </ScrollableContent>
       {rows.length === 0 && <div className={styles.emptyState}>{emptyText}</div>}

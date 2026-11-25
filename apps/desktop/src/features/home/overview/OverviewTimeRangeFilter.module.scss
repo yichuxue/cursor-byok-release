@@ -6,30 +6,46 @@
   align-items: center;
 }
 
-.filterRow { width: 100%; }
+.filterRow {
+  width: 100%;
+}
 
 .root {
-  gap: 3px;
+  gap: 8px;
 }
 
 .presets {
-  overflow: hidden;
-  // border: 1px solid var(--vscode-sideBar-border);
-  border-radius: 5px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--oa-bg-capsule);
+  border: 1px solid color-mix(in srgb, var(--oa-border-hairline) 80%, transparent);
+  border-radius: 9px;
 
   button {
-    height: 25px;
-    padding: 0 8px;
+    height: 24px;
+    padding: 0 9px;
     color: var(--vscode-descriptionForeground);
     background: transparent;
-    border: 0;
-    border-right: 1px solid var(--vscode-sideBar-border);
-    font-size: type.$font-size-xs;
+    border: 1px solid transparent;
+    border-radius: 7px;
+    font-size: type.$font-size-2xs;
+    font-weight: 500;
     white-space: nowrap;
+    transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
 
-    &:last-child { border-right: 0; }
-    &:hover { color: var(--vscode-foreground); background: var(--vscode-list-hoverBackground); }
-    &[aria-pressed="true"] { color: var(--vscode-list-activeSelectionForeground); background: var(--vscode-list-activeSelectionBackground); }
+    &:hover {
+      color: var(--vscode-foreground);
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--oa-capsule-active-fg);
+      background: var(--oa-bg-capsule-active);
+      border-color: var(--oa-capsule-active-border);
+      box-shadow: var(--oa-capsule-active-shadow);
+      font-weight: 600;
+    }
   }
 }
 
@@ -39,7 +55,7 @@
   display: flex;
   flex-direction: column;
   gap: 12px;
-  padding: 12px;
+  padding: 14px;
   color: var(--vscode-foreground);
   background: var(--vscode-dropdown-background);
   border: 1px solid var(--vscode-dropdown-border);
@@ -58,23 +74,26 @@
 
   input {
     min-width: 0;
-    height: 32px;
-    padding: 0 8px;
+    height: 34px;
+    padding: 0 10px;
     color: var(--vscode-input-foreground);
     background: var(--vscode-input-background);
     border: 1px solid var(--vscode-input-border);
-    border-radius: 5px;
+    border-radius: var(--oa-control-radius);
     outline: none;
     font: inherit;
 
-    &:focus { border-color: var(--vscode-focusBorder); }
+    &:focus {
+      border-color: var(--oa-accent);
+      box-shadow: 0 0 0 3px var(--oa-accent-soft);
+    }
   }
 }
 
 .popoverActions {
   display: flex;
   justify-content: flex-end;
-  gap: 6px;
+  gap: 8px;
 }
 
 .quickPresets {
@@ -82,16 +101,24 @@
   gap: 6px;
 
   button {
-    height: 26px;
+    height: 28px;
     padding: 0 10px;
     color: var(--vscode-descriptionForeground);
-    background: var(--vscode-button-secondaryBackground, var(--vscode-sideBar-background));
-    border: 1px solid var(--vscode-sideBar-border);
-    border-radius: 4px;
+    background: var(--oa-bg-surface-elevated);
+    border: 1px solid var(--oa-border-hairline);
+    border-radius: var(--oa-control-radius);
     font-size: type.$font-size-xs;
     white-space: nowrap;
 
-    &:hover { color: var(--vscode-foreground); background: var(--vscode-list-hoverBackground); }
-    &[aria-pressed="true"] { color: var(--vscode-list-activeSelectionForeground); background: var(--vscode-list-activeSelectionBackground); border-color: transparent; }
+    &:hover {
+      color: var(--vscode-foreground);
+      border-color: var(--oa-border-strong);
+    }
+
+    &[aria-pressed="true"] {
+      color: var(--oa-accent-text);
+      background: var(--oa-accent-soft);
+      border-color: var(--oa-accent-border);
+    }
   }
 }

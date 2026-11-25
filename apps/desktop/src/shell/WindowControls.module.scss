@@ -1,36 +1,37 @@
 .root {
   position: relative;
   z-index: 2;
-  height: 30px;
+  height: 100%;
   display: flex;
-  align-items: center;
-  gap: 1px;
+  align-items: stretch;
   pointer-events: auto;
   -webkit-app-region: no-drag;
 }
 
 .button {
-  width: 30px;
-  height: 30px;
+  width: 46px;
+  height: 100%;
   display: grid;
   place-items: center;
   padding: 0;
   border: 0;
-  border-radius: 0px;
+  border-radius: 0;
   color: var(--vscode-descriptionForeground);
   background: transparent;
+  transition: background-color 120ms ease, color 120ms ease;
 
   &:hover {
     color: var(--vscode-foreground);
-    background: var(--vscode-toolbar-hoverBackground, var(--vscode-list-hoverBackground));
+    background: var(--vscode-list-hoverBackground);
   }
 
   &:focus-visible {
-    outline: 1px solid var(--vscode-focusBorder);
+    outline: 1px solid var(--oa-accent);
     outline-offset: -1px;
   }
 }
 
 .close:hover {
-  color: var(--vscode-foreground);
+  color: #ffffff;
+  background: #e81123;
 }

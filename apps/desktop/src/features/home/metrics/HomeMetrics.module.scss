@@ -1,46 +1,45 @@
 @use "../../../styles/typography" as type;
 
-.scroller {
-  width: 100%;
-  overflow-x: auto;
-  overflow-y: hidden;
-}
-
 .root {
   width: 100%;
-  height: 130px;
   display: grid;
   grid-template-columns: repeat(4, minmax(0, 1fr));
-  overflow: hidden;
-  border: 1px solid var(--vscode-sideBar-border);
-  border-radius: var(--oa-overlay-radius);
-  font-family: var(--oa-metrics-font);
+  border-bottom: 1px solid var(--oa-border-hairline);
 }
 
 .metric {
   min-width: 0;
   display: flex;
   flex-direction: column;
-  justify-content: space-between;
-  padding: 16px;
+  gap: 6px;
+  padding: 14px 16px;
 
   & + & {
-    border-left: 1px solid var(--vscode-sideBar-border);
+    border-left: 1px solid var(--oa-border-hairline);
   }
 }
 
-.label {
+.head {
   display: flex;
   align-items: center;
-  gap: 5px;
+  justify-content: space-between;
+  gap: 6px;
+  min-width: 0;
+}
+
+.label {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
   color: var(--vscode-descriptionForeground);
-  font-size: type.$font-size-xs;
-  line-height: 1;
+  font-size: type.$font-size-2xs;
+  font-weight: 500;
+  white-space: nowrap;
 }
 
 .info {
-  width: 16px;
-  height: 16px;
+  width: 15px;
+  height: 15px;
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -48,39 +47,100 @@
   color: inherit;
   background: transparent;
   border: 0;
-  transition: color 150ms ease;
-  opacity: 0.5;
+  opacity: 0.58;
+  transition: opacity 140ms ease, color 140ms ease;
 
   &:hover,
   &:focus-visible {
+    opacity: 1;
     color: var(--vscode-foreground);
   }
 }
 
-.body {
-  min-width: 0;
+.badgeAccent,
+.badgeSuccess,
+.badgeNeutral {
+  flex: 0 1 auto;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font-size: 11px;
+  font-variant-numeric: tabular-nums;
+}
+
+.badgeAccent {
+  color: var(--oa-accent-text);
+}
+
+.badgeSuccess {
+  color: var(--oa-success);
+}
+
+.badgeNeutral {
+  color: var(--vscode-descriptionForeground);
 }
 
 .value {
   overflow: hidden;
   color: var(--vscode-foreground);
   font-family: var(--oa-number-font);
-  font-size: type.$font-size-xxl;
-  line-height: 1;
+  font-size: clamp(22px, 2.4vw, 28px);
+  font-weight: 600;
+  line-height: 1.08;
+  letter-spacing: -0.025em;
+  font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
+.valueSuccess {
+  color: var(--oa-success);
+}
+
 .secondary {
-  margin-top: 12px;
   overflow: hidden;
   color: var(--vscode-descriptionForeground);
-  font-size: 12px;
-  line-height: 1.4;
+  font-size: type.$font-size-2xs;
+  font-variant-numeric: tabular-nums;
   text-overflow: ellipsis;
   white-space: nowrap;
 }
 
 .tooltipText {
   white-space: pre-wrap;
+}
+
+@media (max-width: 900px) {
+  .metric {
+    padding: 12px 13px;
+    gap: 5px;
+  }
+
+  .head {
+    gap: 4px;
+  }
+
+  .label {
+    gap: 3px;
+  }
+
+  .badgeAccent,
+  .badgeSuccess,
+  .badgeNeutral {
+    font-size: 10.5px;
+  }
+}
+
+@media (max-width: 560px) {
+  .root {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .metric:nth-child(3) {
+    border-left: 0;
+  }
+
+  .metric:nth-child(n + 3) {
+    border-top: 1px solid var(--oa-border-hairline);
+  }
 }

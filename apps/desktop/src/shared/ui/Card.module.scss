@@ -1,6 +1,7 @@
 .root {
   padding: 0;
-  background: var(--vscode-editorWidget-background);
-  border: 1px solid var(--vscode-sideBar-border);
+  background: var(--oa-bg-surface);
+  border: 1px solid var(--oa-border-hairline);
   border-radius: var(--oa-card-radius);
+  box-shadow: var(--oa-panel-highlight), var(--oa-panel-shadow);
 }

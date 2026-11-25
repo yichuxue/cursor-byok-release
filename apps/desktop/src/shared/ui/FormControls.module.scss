@@ -15,13 +15,16 @@
   align-items: center;
   gap: 5px;
   line-height: 20px;
+  font-weight: 500;
 }
+
 .hint {
   display: flex;
   align-items: center;
   justify-content: center;
   color: var(--vscode-descriptionForeground);
   cursor: help;
+
   &:hover {
     color: var(--vscode-foreground);
   }
@@ -29,27 +32,28 @@
 
 .input {
   width: 100%;
+  height: 34px;
+  padding: 0 11px;
   color: var(--vscode-input-foreground);
   background: var(--vscode-input-background);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 5px;
+  border: 1px solid var(--vscode-input-border);
+  border-radius: var(--oa-control-radius);
   outline: none;
   font: inherit;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
 
   &:focus {
-    border-color: var(--vscode-focusBorder);
+    border-color: var(--oa-accent);
+    box-shadow: 0 0 0 3px var(--oa-accent-soft);
   }
-  &:disabled {
-    opacity: 0.6;
-  }
-}
 
-.input {
-  height: 34px;
-  padding: 0 10px;
+  &:disabled {
+    opacity: 0.55;
+  }
 
   &[type="number"] {
     appearance: textfield;
+    font-variant-numeric: tabular-nums;
   }
 
   &[type="number"]::-webkit-inner-spin-button,
@@ -72,7 +76,7 @@
   position: absolute;
   top: 0;
   right: 0;
-  width: 30px;
+  width: 32px;
   height: 34px;
   display: grid;
   place-items: center;

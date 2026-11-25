@@ -8,6 +8,7 @@ import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelT
 import styles from "./CursorSettings.module.scss";
 import { PageContent } from "../../shell/layout/PageContent";
 import { LegacyModelImport } from "./LegacyModelImport";
+import { Card } from "../../shared/ui/Card";
 import { ConfirmDialog } from "../../shared/ui/ConfirmDialog";
 import { FormField, SecretTextInput, TextInput } from "../../shared/ui/FormControls";
 import controls from "../../shared/ui/Controls.module.scss";
@@ -21,7 +22,7 @@ import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
 
 export function CursorSettingsPage() {
-  const { models, defaultModelId, cursorHarness, cursorBusy, plugins } = useAppStore();
+  const { models, defaultModelId, cursorHarness, cursorBusy, plugins, ports } = useAppStore();
   const navigate = useNavigate();
   const message = useMessage();
   const [draft, setDraft] = useState<CursorModelDraft | null>(null);
@@ -55,6 +56,11 @@ export function CursorSettingsPage() {
   const typeGroups = cursorModelGroups(models, "type");
   const canGroupByProvider = providerGroups.length > 1;
   const canGroupByType = typeGroups.length > 1;
+  const defaultModelName = defaultModelId
+    ? models.find((m) => m.model_hash === defaultModelId)?.display_name
+      ?? pluginModels.find((m) => m.id === defaultModelId)?.displayName
+      ?? null
+    : null;
 
   useEffect(() => {
     if ((grouping === "provider" && !canGroupByProvider) || (grouping === "type" && !canGroupByType)) {
@@ -286,26 +292,16 @@ export function CursorSettingsPage() {
     setCaCommand(null);
     setWaitingForCaRefresh(true);
   };
-  const content = <CursorCaProvider><CursorCaGate busy={cursorBusy} waitingForRefresh={waitingForCaRefresh} onInitialize={() => void initializeCa()} onRefresh={() => void refreshCa()}>
-    <div className={styles.page}>
-      <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
-        <CursorModelProvider><CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>{list}</CursorModelGate></CursorModelProvider>
-      }</LegacyModelImport>
-    </div>
-  </CursorCaGate></CursorCaProvider>;
 
-  const editorTestState = editing ? modelTestResults.get(editing.model_hash) : undefined;
-  const editorTesting = Boolean(editing && testingModelHashes.has(editing.model_hash));
-  const activeGroups = grouping === "provider" ? providerGroups : typeGroups;
-  const pluginSectionHeight = pluginModels.length > 0 ? 60 + pluginModels.length * 56 : 0;
-  const estimatedModelHeight = grouping === "flat"
-    ? Math.max(380, Math.ceil(models.length / 3) * 196 + pluginSectionHeight)
-    : Math.max(380, activeGroups.reduce((height, group) => height + 60 + group.models.length * 56, 0) + Math.max(0, activeGroups.length - 1) * 20 + pluginSectionHeight);
+  const takeoverMetaParts = [
+    defaultModelName ? t("默认路由至 {model}", { model: defaultModelName }) : t("尚未指定默认模型"),
+    ports.proxy_port > 0 ? t("本地代理 :{port}", { port: ports.proxy_port }) : null,
+    caReady ? t("CA 证书已信任") : t("CA 待初始化"),
+  ].filter(Boolean).join(" · ");
 
-  return <>
-    <PageActions position="left">
-      <div className={styles.takeoverActions}>
-        <span className={styles.takeoverStatus}>{cursorTakenOver ? t("已接管") : t("未接管")}</span>
+  const takeoverBanner = (
+    <Card className={styles.takeoverBanner}>
+      <div className={styles.takeoverLeft}>
         <TooltipTrigger label={takeoverLabel}>
           <Switch
             checked={cursorTakenOver}
@@ -317,16 +313,69 @@ export function CursorSettingsPage() {
             }}
           />
         </TooltipTrigger>
-        {testTargets.length > 0 && <div className={styles.groupActions} role="group" aria-label={t("操作")}>
+        <div className={styles.takeoverInfo}>
+          <strong>{cursorTakenOver ? t("Cursor 接管已开启") : t("Cursor 接管未开启")}</strong>
+          <span>{takeoverMetaParts}</span>
+        </div>
+      </div>
+      {testTargets.length > 0 && (canGroupByProvider || canGroupByType) && (
+        <div className={styles.viewSegments} role="group" aria-label={t("视图分组")}>
           <button type="button" aria-pressed={grouping === "flat"} onClick={() => setGrouping("flat")}>{t("默认平铺")}</button>
           {canGroupByProvider && <button type="button" aria-pressed={grouping === "provider"} onClick={() => setGrouping("provider")}>{t("按供应商")}</button>}
           {canGroupByType && <button type="button" aria-pressed={grouping === "type"} onClick={() => setGrouping("type")}>{t("按类型")}</button>}
-          <button type="button" disabled={cursorBusy || (!batchTesting && testingModelHashes.size > 0)} onClick={() => void (batchTesting ? cancelAllModelTests() : testAllModels())}>{batchTesting ? t("取消全部测试") : t("一键测试")}</button>
-        </div>}
-      </div>
+        </div>
+      )}
+    </Card>
+  );
+
+  const content = (
+    <div className={styles.page}>
+      {takeoverBanner}
+      <CursorCaProvider>
+        <CursorCaGate busy={cursorBusy} waitingForRefresh={waitingForCaRefresh} onInitialize={() => void initializeCa()} onRefresh={() => void refreshCa()}>
+          <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
+            <CursorModelProvider><CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>{list}</CursorModelGate></CursorModelProvider>
+          }</LegacyModelImport>
+        </CursorCaGate>
+      </CursorCaProvider>
+    </div>
+  );
+
+  const editorTestState = editing ? modelTestResults.get(editing.model_hash) : undefined;
+  const editorTesting = Boolean(editing && testingModelHashes.has(editing.model_hash));
+  const activeGroups = grouping === "provider" ? providerGroups : typeGroups;
+  const pluginSectionHeight = pluginModels.length > 0 ? 60 + pluginModels.length * 56 : 0;
+  const estimatedModelHeight = 96 + (grouping === "flat"
+    ? Math.max(380, Math.ceil(models.length / 3) * 204 + pluginSectionHeight)
+    : Math.max(380, activeGroups.reduce((height, group) => height + 60 + group.models.length * 56, 0) + Math.max(0, activeGroups.length - 1) * 20 + pluginSectionHeight));
+
+  return <>
+    <PageActions position="left">
+      {testTargets.length > 0 && (
+        <button
+          type="button"
+          className={controls.secondary}
+          disabled={cursorBusy || (!batchTesting && testingModelHashes.size > 0)}
+          onClick={() => void (batchTesting ? cancelAllModelTests() : testAllModels())}
+        >
+          {batchTesting ? t("取消全部测试") : t("一键测试")}
+        </button>
+      )}
     </PageActions>
-    <PageActions><TooltipTrigger label={caReady ? t("添加模型") : t("请先初始化 CA")}><button className={controls.iconButton} aria-label={t("添加模型")} disabled={!caReady || cursorBusy} onClick={openNew}><Icon icon={addIcon} size="1.1em" /></button></TooltipTrigger></PageActions>
-    <PageContent title="Cursor" sections={[{ key: "cursor-settings", estimatedHeight: estimatedModelHeight, content }]} />
+    <PageActions>
+      <TooltipTrigger label={caReady ? t("添加模型") : t("请先初始化 CA")}>
+        <button
+          type="button"
+          className={controls.primary}
+          disabled={!caReady || cursorBusy}
+          onClick={openNew}
+        >
+          <Icon icon={addIcon} size="1.05em" />
+          <span>{t("添加模型")}</span>
+        </button>
+      </TooltipTrigger>
+    </PageActions>
+    <PageContent title={t("Cursor 模型")} sections={[{ key: "cursor-settings", estimatedHeight: estimatedModelHeight, content }]} />
     <ConfirmDialog
       open={confirmDisableTakeover}
       title={t("关闭接管Cursor？")}
@@ -370,7 +419,6 @@ function modelInput(model: Model): ModelInput {
   return input;
 }
 
-/** 组内所有模型取值一致时返回该值,否则返回 null(表单留空表示保持不变)。 */
 function sharedValue(values: string[]): string | null {
   const [first, ...rest] = values;
   if (first === undefined) return null;

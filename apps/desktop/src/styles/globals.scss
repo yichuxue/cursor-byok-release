@@ -18,7 +18,8 @@
 }
 
 :root {
-  --window-header-height: 30px;
+  --window-header-height: 44px;
+  --window-footer-height: 34px;
   --oa-ui-font: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   --oa-code-font: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
   --oa-metrics-font: "PingFang-Medium", var(--oa-ui-font);
@@ -26,9 +27,11 @@
   font-family: var(--oa-ui-font);
   font-size: type.$font-size-base;
   color: var(--vscode-foreground);
-  background: transparent;
+  background: var(--oa-bg-canvas);
+  caret-color: var(--vscode-editorCursor-foreground);
   font-synthesis: none;
   text-rendering: optimizeLegibility;
+  -webkit-font-smoothing: antialiased;
 }
 
 * {
@@ -47,6 +50,7 @@ body,
   height: 100%;
   margin: 0;
   overflow: hidden;
+  background: var(--oa-bg-canvas);
 }
 
 button,
@@ -60,6 +64,15 @@ button {
   cursor: pointer;
 }
 
+a {
+  text-underline-offset: 3px;
+}
+
+:focus-visible {
+  outline: 2px solid var(--oa-accent);
+  outline-offset: 2px;
+}
+
 [data-tauri-drag-region] {
   -webkit-app-region: drag;
 }
@@ -68,7 +81,7 @@ button {
   -webkit-mask-image: linear-gradient(
     to bottom,
     transparent 0,
-    black var(--app-content-top) ,
+    black var(--app-content-top),
     black 100%
   );
   mask-image: linear-gradient(

@@ -7,7 +7,9 @@
   right: 0;
   left: 0;
   height: var(--window-header-height);
-  background: transparent;
+  background: color-mix(in srgb, var(--oa-bg-canvas) 88%, transparent);
+  backdrop-filter: blur(16px);
+  border-bottom: 1px solid color-mix(in srgb, var(--oa-border-hairline) 72%, transparent);
   -webkit-user-select: none;
   user-select: none;
 }
@@ -18,50 +20,143 @@
 }
 
 .uiLayer {
-  position: absolute;
+  position: relative;
   z-index: 1;
-  inset: 0;
-  display: flex;
+  width: 100%;
+  height: 100%;
+  display: grid;
+  grid-template-columns: minmax(84px, 1fr) auto minmax(84px, 1fr);
   align-items: center;
-  justify-content: space-between;
-  padding: 0 8px;
-  padding-right: 0px;
+  gap: 12px;
+  padding: 0 12px;
   pointer-events: none;
 }
 
-.identity {
-  position: relative;
-  z-index: 1;
-  display: flex;
-  align-items: center;
-  gap: 4px;
+:global([data-platform="windows"]) .uiLayer,
+:global([data-platform="linux"]) .uiLayer {
+  grid-template-columns: minmax(138px, 1fr) auto minmax(138px, 1fr);
+  padding-right: 0;
+}
+
+.leading {
   min-width: 0;
-  color: var(--vscode-foreground);
-  font-size: type.$font-size-base;
-  font-weight: 500;
-  pointer-events: none;
-
-  img {
-    width: 20px;
-    height: 20px;
-    flex: 0 0 auto;
-  }
-}
-
-// What sits at the right of the header: the update button and, where the window
-// draws its own controls, those. The controls stay flush with the corner.
-.trailing {
-  position: relative;
-  z-index: 2;
   display: flex;
   align-items: center;
   gap: 8px;
-  margin-left: auto;
+}
+
+.identity {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+  min-width: 0;
+  color: var(--vscode-foreground);
+  font-size: type.$font-size-xs;
+  font-weight: 600;
+  letter-spacing: -0.01em;
+
+  img {
+    width: 18px;
+    height: 18px;
+    flex: 0 0 auto;
+    border-radius: 4px;
+  }
+
+  span {
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+}
+
+.capsule {
+  pointer-events: auto;
+  -webkit-app-region: no-drag;
+  height: 30px;
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  padding: 2px;
+  background: var(--oa-bg-capsule);
+  border: 1px solid color-mix(in srgb, var(--oa-border-hairline) 80%, transparent);
+  border-radius: 9px;
+}
+
+.navItem {
+  position: relative;
+  height: 24px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 0 12px;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
+  font-weight: 500;
+  text-decoration: none;
+  border: 1px solid transparent;
+  border-radius: 7px;
+  white-space: nowrap;
+  transition: color 140ms ease, background-color 140ms ease, border-color 140ms ease, box-shadow 140ms ease;
+
+  &:hover {
+    color: var(--vscode-foreground);
+  }
+}
+
+.navItemActive {
+  color: var(--oa-capsule-active-fg);
+  background: var(--oa-bg-capsule-active);
+  border-color: var(--oa-capsule-active-border);
+  box-shadow: var(--oa-capsule-active-shadow);
+  font-weight: 600;
+
+  &:hover {
+    color: var(--oa-capsule-active-fg);
+    background: var(--oa-bg-capsule-active);
+  }
+}
+
+.takenDot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--oa-success);
+}
+
+.alertDot {
+  width: 6px;
+  height: 6px;
+  flex: 0 0 6px;
+  border-radius: 50%;
+  background: var(--oa-danger);
+}
+
+.trailing {
+  justify-self: end;
+  height: 100%;
+  display: flex;
+  align-items: center;
+  gap: 8px;
   pointer-events: none;
 }
 
-// macOS has no window controls here. The button's right edge lines up with the
-// right edge of the toolbar's card underneath it.
-:global([data-platform="macos"]) .trailing {
-  padding-right: calc(var(--app-right-gutter) - var(--app-toolbar-shift));
+@media (max-width: 900px) {
+  .uiLayer {
+    padding: 0 12px;
+    gap: 8px;
+  }
+
+  :global([data-platform="windows"]) .uiLayer,
+  :global([data-platform="linux"]) .uiLayer {
+    padding-right: 0;
+  }
+
+  .navItem {
+    padding: 0 9px;
+  }
+
+  .identity span {
+    display: none;
+  }
 }

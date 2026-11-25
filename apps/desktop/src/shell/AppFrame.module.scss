@@ -1,24 +1,19 @@
 .shell {
-  --app-edge: 8px;
-  --app-menu-width: 204px;
-  --app-page-max-width: 1280px;
-  --app-page-padding: 18px;
-  // How far the toolbar's card is nudged past the column it belongs to.
-  --app-toolbar-shift: 6px;
-  // Room left on the right of the content column. It is measured from the window,
-  // so the header can line up with the toolbar underneath.
+  --app-edge: 12px;
+  --app-page-max-width: 1380px;
+  --app-page-padding: 20px;
+  --app-toolbar-height: 36px;
   --app-right-gutter: max(
     var(--app-page-padding),
-    (100vw - var(--app-edge) - var(--app-menu-width) - var(--app-page-max-width)) / 2
+    (100vw - var(--app-page-max-width)) / 2
   );
   --window-safe-top: var(--window-header-height);
-  --window-menu-top: var(--window-safe-top);
   --window-corner-safe-bottom: 0px;
   position: relative;
   width: 100%;
   height: 100%;
   overflow: hidden;
-  background: var(--vscode-editor-background);
+  background: var(--oa-bg-canvas);
 }
 
 .windows {

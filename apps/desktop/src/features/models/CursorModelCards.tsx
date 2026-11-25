@@ -57,7 +57,7 @@ export function cursorModelGroups(models: Model[], grouping: Exclude<CursorModel
 
 export function CursorModelCards(props: CursorModelCardsProps) {
   const builtins = props.grouping === "flat"
-    ? <div style={{ paddingTop: "10px" }}><ModelGrid {...props} sortable /></div>
+    ? <ModelGrid {...props} sortable />
     : <div className={styles.modelGroups}>
       {cursorModelGroups(props.models, props.grouping).map((group) => <CollapsibleGroup
         key={group.key}
@@ -214,7 +214,7 @@ function DefaultModelControl({ disabled, isDefault, onSetDefault }: {
   onSetDefault: () => void;
 }) {
   return isDefault
-    ? <span className={styles.defaultBadge}>{t("默认")}</span>
+    ? <span className={styles.defaultBadge}>{t("默认模型")}</span>
     : <TruncatedButton size="small" disabled={disabled} label={t("设为默认")} onClick={onSetDefault} />;
 }
 
@@ -287,9 +287,14 @@ function ModelGrid({
       const result = testResults.get(model.model_hash);
       const testing = testingModelHashes.has(model.model_hash);
       const isDefault = model.model_hash === defaultModelId;
-      return <Card className={styles.modelCard} data-model-hash={model.model_hash} key={model.model_hash}>
+      const domain = providerDomain(model.base_url);
+      return <Card
+        className={[styles.modelCard, isDefault ? styles.modelCardDefault : ""].filter(Boolean).join(" ")}
+        data-model-hash={model.model_hash}
+        key={model.model_hash}
+      >
         {sortableEnabled && <button type="button" className={styles.sortHandle} disabled={disabled} aria-label={t("拖动排序")} title={t("拖动排序")} onClick={(event) => event.stopPropagation()}>
-          <Icon icon={dragIcon} size="1.25em" />
+          <Icon icon={dragIcon} size="1.15em" />
         </button>}
         <div className={styles.modelCardContent}>
           <div className={styles.modelCardTop}>
@@ -297,16 +302,26 @@ function ModelGrid({
               <span className={styles.modelCardNameText}>{model.display_name}</span>
               <span className={styles.modelCardModelId}>{model.model_id}</span>
             </div>
-            <span className={styles.modelTypeBadge}>
-              <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} />
-              {model.type === "anthropic" ? "Anthropic" : "OpenAI"}
-            </span>
+            {isDefault ? (
+              <span className={styles.defaultBadge}>{t("默认模型")}</span>
+            ) : (
+              <span className={styles.modelTypeBadge}>
+                <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} />
+                {model.type === "anthropic" ? "Anthropic" : "OpenAI"}
+              </span>
+            )}
+          </div>
+          <div className={styles.modelMetaChips}>
+            <span className={styles.metaChip}>{model.group_name?.trim() || domain}</span>
+            {model.context_window_tokens ? (
+              <span className={styles.metaChip}>{Math.round(model.context_window_tokens / 1000)}K</span>
+            ) : null}
           </div>
           <div className={styles.modelCardTest}>
             <CursorModelTestResult state={result} testing={testing} />
           </div>
           <div className={styles.modelCardActions}>
-            <DefaultModelControl disabled={disabled} isDefault={isDefault} onSetDefault={() => onSetDefault(model.model_hash)} />
+            {!isDefault && <TruncatedButton size="small" disabled={disabled} label={t("设为默认")} onClick={() => onSetDefault(model.model_hash)} />}
             <TruncatedButton size="small" disabled={disabled && !testing} label={testing ? t("取消测试") : t("测试")} onClick={() => onTest(model)} />
             <TruncatedButton size="small" disabled={disabled} label={t("编辑")} onClick={() => onEdit(model)} />
             <TruncatedButton size="small" disabled={disabled} label={t("复制")} onClick={() => onDuplicate(model)} />

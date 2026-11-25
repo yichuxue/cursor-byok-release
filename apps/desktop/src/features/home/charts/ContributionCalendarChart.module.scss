@@ -2,6 +2,36 @@
 
 .root {
   width: 100%;
+  padding: 16px 20px;
+}
+
+.header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-bottom: 14px;
+}
+
+.title {
+  font-size: type.$font-size-xs;
+  font-weight: 600;
+  color: var(--vscode-foreground);
+}
+
+.legend {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  font-size: type.$font-size-2xs;
+  color: var(--vscode-descriptionForeground);
+}
+
+.swatch {
+  display: inline-block;
+  width: 10px;
+  height: 10px;
+  border-radius: 2px;
 }
 
 .scroller {
@@ -18,7 +48,7 @@
   position: relative;
   width: 100%;
   height: 18px;
-  margin-top: 10px;
+  margin-top: 8px;
   color: var(--vscode-descriptionForeground);
   font-size: type.$font-size-2xs;
 
@@ -33,4 +63,5 @@
 .tooltipContent {
   display: flex;
   flex-direction: column;
+  gap: 2px;
 }

@@ -1,12 +1,78 @@
 @use "../../styles/typography" as type;
 
 .status {
-  padding: 3px 7px;
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 8px;
   color: var(--vscode-descriptionForeground);
-  background: var(--vscode-input-background);
-  border-radius: 99px;
-  font-size: type.$font-size-xs;
+  background: var(--oa-bg-surface-elevated);
+  border: 1px solid var(--oa-border-hairline);
+  border-radius: 999px;
+  font-size: type.$font-size-2xs;
+  font-weight: 500;
 }
 
-.completed { color: #56b870; }
-.failed { color: var(--vscode-errorForeground, #f48771); }
+.statusDot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: currentColor;
+}
+
+.completed {
+  color: var(--oa-success);
+  background: var(--oa-success-soft);
+  border-color: var(--oa-success-border);
+}
+
+.failed {
+  color: var(--oa-danger);
+  background: var(--oa-danger-soft);
+  border-color: var(--oa-danger-border);
+}
+
+.running {
+  color: var(--oa-accent-text);
+  background: var(--oa-accent-soft);
+  border-color: var(--oa-accent-border);
+}
+
+.monoCell {
+  font-family: var(--oa-code-font);
+  font-variant-numeric: tabular-nums;
+  font-size: type.$font-size-2xs;
+}
+
+.modelCell {
+  min-width: 0;
+  display: flex;
+  align-items: baseline;
+  gap: 6px;
+}
+
+.modelPrimary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--vscode-foreground);
+  font-weight: 500;
+}
+
+.modelSecondary {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
+  font-family: var(--oa-code-font);
+}
+
+.routePill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 7px;
+  border-radius: 999px;
+  background: var(--oa-bg-surface-elevated);
+  border: 1px solid var(--oa-border-hairline);
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
+}

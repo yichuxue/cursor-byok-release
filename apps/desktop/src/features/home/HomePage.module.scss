@@ -1,0 +1,74 @@
+@use "../../styles/typography" as type;
+
+.heroCard {
+  overflow: hidden;
+}
+
+.chartWrap {
+  padding: 8px 8px 4px;
+}
+
+.compositionFooter {
+  padding: 0 16px 14px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.compositionBar {
+  height: 5px;
+  display: flex;
+  gap: 2px;
+  overflow: hidden;
+  border-radius: 999px;
+  background: var(--oa-bg-surface-elevated);
+
+  span {
+    min-width: 0;
+    height: 100%;
+    border-radius: 999px;
+    transition: flex-grow 240ms ease;
+  }
+}
+
+.segInput { background: var(--oa-chart-input); }
+.segCacheRead { background: var(--oa-chart-cache-read); }
+.segCacheWrite { background: var(--oa-chart-cache-write); }
+.segOutput { background: var(--oa-chart-output); }
+.segEmpty { flex: 1; background: var(--oa-border-hairline); }
+
+.compositionLegend {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px 18px;
+  color: var(--vscode-descriptionForeground);
+  font-size: type.$font-size-2xs;
+  font-variant-numeric: tabular-nums;
+
+  span {
+    display: inline-flex;
+    align-items: center;
+    gap: 6px;
+  }
+
+  b {
+    color: var(--vscode-foreground);
+    font-weight: 500;
+  }
+}
+
+.dotInput,
+.dotCacheRead,
+.dotCacheWrite,
+.dotOutput {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  display: inline-block;
+}
+
+.dotInput { background: var(--oa-chart-input); }
+.dotCacheRead { background: var(--oa-chart-cache-read); }
+.dotCacheWrite { background: var(--oa-chart-cache-write); }
+.dotOutput { background: var(--oa-chart-output); }

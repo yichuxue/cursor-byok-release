@@ -2,6 +2,8 @@ import { useLayoutEffect, useMemo, useRef, useState } from "react";
 import { init, Rect, type ElementEvent } from "zrender";
 import type { Locale } from "../../../i18n/runtime";
 import { useI18n } from "../../../i18n/store";
+import { useAppStore } from "../../../shared/store/appStore";
+import { Card } from "../../../shared/ui/Card";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
 import styles from "./ContributionCalendarChart.module.scss";
 
@@ -34,22 +36,32 @@ type AxisLabel = {
   left: number;
 };
 
-const levelColors = [
-  "rgba(139, 148, 158, 0.20)",
-  "#9be9a8",
-  "#40c463",
-  "#30a14e",
-  "#216e39",
+const DARK_LEVEL_COLORS = [
+  "rgba(148, 163, 184, 0.1)",
+  "#134e3a",
+  "#1c7c54",
+  "#26b178",
+  "#34d399",
 ];
+
+const LIGHT_LEVEL_COLORS = [
+  "#ebeff5",
+  "#bbf7d0",
+  "#4ade80",
+  "#16a34a",
+  "#15803d",
+];
+
 const DAY_IN_MS = 24 * 60 * 60 * 1000;
 const CALENDAR_CONFIG = {
-  cellAspectRatio: 0.9,
+  cellAspectRatio: 0.92,
   cellGap: 3,
   resizeTransitionMs: 180,
   rowCount: 7,
   axisLabelGap: 8,
   axisLabelWidth: 28,
 } as const;
+
 function parseDate(date: string) {
   return new Date(`${date}T00:00:00Z`);
 }
@@ -91,6 +103,11 @@ function buildCalendarLayout(data: ContributionDay[], locale: Locale) {
 
 export function ContributionCalendarChart({ data }: ContributionCalendarChartProps) {
   const { locale } = useI18n();
+  const { theme } = useAppStore();
+  const levelColors = theme === "default-light" ? LIGHT_LEVEL_COLORS : DARK_LEVEL_COLORS;
+  const colorsRef = useRef(levelColors);
+  colorsRef.current = levelColors;
+
   const scrollerRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLDivElement>(null);
   const layoutRef = useRef<ReturnType<typeof buildCalendarLayout>>(null);
@@ -140,11 +157,13 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
     let lastAvailableWidth = -1;
     let lastCanvasHeight = -1;
     let lastLayout: typeof layout = null;
+    let lastColors = colorsRef.current;
     const draw = () => {
       const currentLayout = layoutRef.current;
+      const currentColors = colorsRef.current;
       if (!currentLayout) return;
       const availableWidth = Math.floor(scroller.getBoundingClientRect().width);
-      if (availableWidth <= 0 || (availableWidth === lastAvailableWidth && currentLayout === lastLayout)) return;
+      if (availableWidth <= 0 || (availableWidth === lastAvailableWidth && currentLayout === lastLayout && currentColors === lastColors)) return;
       const gapsWidth = (currentLayout.columnCount - 1) * CALENDAR_CONFIG.cellGap;
       const cellWidth = Math.max(0, (availableWidth - gapsWidth) / currentLayout.columnCount);
       const cellHeight = cellWidth / CALENDAR_CONFIG.cellAspectRatio;
@@ -172,6 +191,7 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
         lastCanvasHeight = height;
       }
       lastLayout = currentLayout;
+      lastColors = currentColors;
 
       const currentDates = new Set(currentLayout.cells.map((cell) => cell.date));
       for (const [date, rect] of cellRects) {
@@ -204,7 +224,7 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
           current.extra = extra;
           current.stopAnimation();
           current.animateTo(
-            { shape, style: { fill: levelColors[cell.level] } },
+            { shape, style: { fill: currentColors[cell.level] } },
             { duration: CALENDAR_CONFIG.resizeTransitionMs, easing: "cubicOut" },
           );
           continue;
@@ -213,8 +233,8 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
         const rect = new Rect({
           shape,
           style: {
-            fill: levelColors[cell.level],
-            stroke: "rgba(139, 148, 158, 0.10)",
+            fill: currentColors[cell.level],
+            stroke: "rgba(148, 163, 184, 0.08)",
             lineWidth: 1,
           },
           cursor: "default",
@@ -244,12 +264,22 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
 
   useLayoutEffect(() => {
     scheduleDrawRef.current();
-  }, [layout]);
+  }, [layout, levelColors]);
 
   if (!layout) return null;
 
   return (
-    <section className={styles.root} aria-label={t("过去一年的 Token 用量")}>
+    <Card as="section" className={styles.root} aria-label={t("过去一年的 Token 用量")}>
+      <div className={styles.header}>
+        <span className={styles.title}>{t("365 天活跃热力图")}</span>
+        <div className={styles.legend} aria-hidden="true">
+          <span>{t("少")}</span>
+          {levelColors.map((color, index) => (
+            <i key={index} className={styles.swatch} style={{ backgroundColor: color }} />
+          ))}
+          <span>{t("多")}</span>
+        </div>
+      </div>
       <div ref={scrollerRef} className={styles.scroller}>
         <div
           ref={canvasRef}
@@ -261,6 +291,6 @@ export function ContributionCalendarChart({ data }: ContributionCalendarChartPro
           {axisLabels.map((label) => <span key={label.key} style={{ left: label.left }}>{label.text}</span>)}
         </div>
       </div>
-    </section>
+    </Card>
   );
 }

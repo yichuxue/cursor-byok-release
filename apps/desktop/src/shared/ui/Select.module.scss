@@ -6,12 +6,15 @@
   height: 34px;
   color: var(--vscode-input-foreground);
   background: var(--vscode-input-background);
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 5px;
+  border: 1px solid var(--vscode-input-border);
+  border-radius: var(--oa-control-radius);
   outline: none;
   font-size: type.$font-size-xs;
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+
   &:focus {
-    border-color: var(--vscode-focusBorder);
+    border-color: var(--oa-accent);
+    box-shadow: 0 0 0 3px var(--oa-accent-soft);
   }
 }
 
@@ -22,6 +25,7 @@
   gap: 8px;
   padding: 0 10px;
 }
+
 .optionContent {
   min-width: 0;
   display: flex;
@@ -36,18 +40,24 @@
     white-space: nowrap;
   }
 }
+
 .dropdownIcon {
+  flex: 0 0 auto;
+  color: var(--vscode-descriptionForeground);
   transition: transform 160ms ease;
 }
+
 .dropdownIconOpen {
   transform: rotate(180deg);
 }
+
 .comboRow {
   width: 100%;
   display: flex;
   align-items: center;
   gap: 8px;
 }
+
 .combo {
   min-width: 0;
   flex: 1;
@@ -55,20 +65,29 @@
   display: flex;
   align-items: center;
   overflow: hidden;
-  border: 1px solid var(--vscode-input-border, transparent);
-  border-radius: 6px;
+  border: 1px solid var(--vscode-input-border);
+  border-radius: var(--oa-control-radius);
   background: var(--vscode-input-background);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+
   &:focus-within {
-    border-color: var(--vscode-focusBorder);
+    border-color: var(--oa-accent);
+    box-shadow: 0 0 0 3px var(--oa-accent-soft);
   }
 }
+
 .combo input {
   min-width: 0;
   flex: 1;
   padding: 0 10px;
   border: 0;
   background: transparent;
+
+  &:focus {
+    box-shadow: none;
+  }
 }
+
 .comboToggle {
   width: 34px;
   height: 34px;
@@ -85,12 +104,14 @@
   display: inline-flex;
   align-items: center;
   justify-content: center;
+
   &:hover {
     color: var(--vscode-foreground);
   }
+
   &:disabled {
     cursor: not-allowed;
-    opacity: 0.6;
+    opacity: 0.55;
   }
 }
 
@@ -98,23 +119,24 @@
   position: fixed;
   z-index: 14000;
   overflow: hidden;
-  padding: 4px;
+  padding: 5px;
   background: var(--vscode-dropdown-background);
   border: 1px solid var(--vscode-dropdown-border);
-  border-radius: 6px;
+  border-radius: var(--oa-overlay-radius);
   box-shadow: var(--oa-dropdown-shadow);
 
   button {
     width: 100%;
     min-height: 30px;
     display: block;
-    padding: 5px 8px;
+    padding: 5px 9px;
     color: var(--vscode-dropdown-foreground);
     text-align: left;
     background: transparent;
     border: 0;
-    border-radius: 4px;
+    border-radius: 6px;
     font-size: type.$font-size-xs;
+
     &:hover,
     &[data-active],
     &[aria-selected="true"] {

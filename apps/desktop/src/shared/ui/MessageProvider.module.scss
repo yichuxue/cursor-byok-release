@@ -3,7 +3,7 @@
 .region {
   position: fixed;
   z-index: 16000;
-  top: calc(48px + env(safe-area-inset-top));
+  top: calc(var(--window-header-height) + 12px);
   right: 0;
   left: 0;
   display: flex;

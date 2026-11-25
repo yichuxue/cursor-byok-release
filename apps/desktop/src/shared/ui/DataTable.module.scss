@@ -7,7 +7,7 @@
   min-height: 0;
   display: flex;
   flex-direction: column;
-  gap: 6px;
+  gap: 8px;
 }
 
 .tableRegion {
@@ -17,9 +17,10 @@
   min-height: 0;
   display: flex;
   overflow: hidden;
-  background: var(--vscode-editorWidget-background);
-  border: 1px solid var(--vscode-sideBar-border);
+  background: var(--oa-bg-surface);
+  border: 1px solid var(--oa-border-hairline);
   border-radius: var(--oa-card-radius);
+  box-shadow: var(--oa-panel-highlight), var(--oa-panel-shadow);
 }
 
 .viewport {
@@ -47,7 +48,7 @@
 .emptyState {
   position: absolute;
   z-index: 4;
-  inset: 33px 0 0;
+  inset: 38px 0 0;
   display: flex;
   align-items: center;
   justify-content: center;
@@ -60,34 +61,48 @@
   width: 100%;
   border-collapse: separate;
   border-spacing: 0;
-  font-size: type.$font-size-base;
+  font-size: type.$font-size-xs;
+  font-variant-numeric: tabular-nums;
 
   th,
   td {
-    max-width: 220px;
-    height: 36px;
-    padding: 0 12px;
+    max-width: 240px;
+    height: 42px;
+    padding: 0 14px;
     overflow: hidden;
     text-align: left;
     text-overflow: ellipsis;
     white-space: nowrap;
-    border-bottom: 1px solid var(--vscode-sideBar-border);
+    border-bottom: 1px solid var(--oa-border-hairline);
+    transition: background-color 120ms ease;
   }
 
   th {
     position: sticky;
     top: 0;
     z-index: 2;
-    height: 33px;
+    height: 38px;
     color: var(--vscode-descriptionForeground);
-    background: var(--vscode-editor-background);
-    font-size: type.$font-size-xs;
-    font-weight: 400;
+    background: var(--oa-bg-surface-elevated);
+    font-size: type.$font-size-2xs;
+    font-weight: 500;
+  }
+
+  tbody tr:last-child td {
+    border-bottom: 0;
   }
 
   tbody tr:hover td {
     background: var(--vscode-list-hoverBackground);
   }
+}
+
+.clickableRow {
+  cursor: pointer;
+}
+
+.selectedRow td {
+  background: var(--oa-accent-soft) !important;
 }
 
 .stickyRight {
@@ -96,7 +111,7 @@
   z-index: 1;
   width: 72px;
   min-width: 72px;
-  background: var(--vscode-editor-background);
+  background: var(--oa-bg-surface-elevated);
 }
 
 thead .stickyRight {
@@ -104,5 +119,5 @@ thead .stickyRight {
 }
 
 tbody .stickyRight {
-  background: var(--vscode-editorWidget-background);
+  background: var(--oa-bg-surface);
 }

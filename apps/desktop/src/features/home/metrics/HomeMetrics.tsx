@@ -3,7 +3,6 @@ import { useAppStore } from "../../../shared/store/appStore";
 import { Icon } from "../../../shared/ui/Icon";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
 import { informationOutlineIcon } from "../../../shared/ui/icons";
-import { CacheHitRateChart } from "./CacheHitRateChart";
 import styles from "./HomeMetrics.module.scss";
 
 export type HomeMetricsData = {
@@ -23,7 +22,7 @@ function formatMetricValue(value: number) {
 }
 
 function formatRate(value: number | null) {
-  return value === null ? t("暂无数据") : `${(Math.max(0, Math.min(1, value)) * 100).toFixed(2)}%`;
+  return value === null ? t("暂无数据") : `${(Math.max(0, Math.min(1, value)) * 100).toFixed(1)}%`;
 }
 
 function calculateRate(numerator: number, denominator: number) {
@@ -56,10 +55,10 @@ function InfoTooltip({ content }: { content: string }) {
     onMouseLeave={hide}
     onFocus={(event) => show(elementAnchor(event.currentTarget), undefined, <div className={styles.tooltipText}>{content}</div>)}
     onBlur={hide}
-  ><Icon icon={informationOutlineIcon} size="1.1em" /></button>;
+  ><Icon icon={informationOutlineIcon} size="1.05em" /></button>;
 }
 
-export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsData; refreshVersion?: number }) {
+export function HomeMetrics({ data }: { data: HomeMetricsData; refreshVersion?: number }) {
   const { pricing } = useAppStore();
   const inputTokens = Math.max(0, data.promptTokens - data.cacheReadTokens - data.cacheWriteTokens);
   const outputTokens = Math.max(0, data.tokenUsage - data.promptTokens);
@@ -77,6 +76,11 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
   };
   const totalCost = costs.input + costs.output + costs.cacheRead + costs.cacheWrite;
   const cacheCost = costs.cacheRead + costs.cacheWrite;
+  const savedCost = Math.max(
+    0,
+    priceTokens(data.cacheReadTokens, pricing.input_per_million - pricing.cache_read_per_million),
+  );
+
   const cacheTooltip = [
     t("当前：{rate}", { rate: formatRate(defaultCacheHitRate) }),
     t("公式：缓存读取 /（缓存读取 + 非缓存输入）"),
@@ -133,36 +137,58 @@ export function HomeMetrics({ data, refreshVersion = 0 }: { data: HomeMetricsDat
     t("合计：{cost}", { cost: formatUSD(totalCost) }),
   ].join("\n");
 
-  return <div className={styles.scroller}>
+  return (
     <section className={styles.root} aria-label={t("调用统计")}>
       <article className={styles.metric}>
-        <div className={styles.label}>{t("缓存命中率")}<InfoTooltip content={cacheTooltip} /></div>
-        <CacheHitRateChart rate={defaultCacheHitRate ?? 0} animationKey={refreshVersion} />
-      </article>
-      <article className={styles.metric}>
-        <div className={styles.label}>{t("LLM 调用")}<InfoTooltip content={callsTooltip} /></div>
-        <div className={styles.body}>
-          <div className={styles.value} title={formatInteger(data.llmCalls)}>{formatCompactInteger(data.llmCalls)}</div>
-          <div className={styles.secondary}>{t("成功 {successful} / 异常 {failed}", {
-            successful: formatCompactInteger(data.successfulCalls),
-            failed: formatCompactInteger(data.failedCalls),
-          })}</div>
+        <div className={styles.head}>
+          <span className={styles.label}>{t("Token 消耗")}<InfoTooltip content={tokensTooltip} /></span>
+          <span className={styles.badgeAccent}>{t("输出 {tokens}", { tokens: formatCompactInteger(outputTokens) })}</span>
         </div>
+        <div className={styles.value} title={formatInteger(data.tokenUsage)}>{formatCompactInteger(data.tokenUsage)}</div>
+        <div className={styles.secondary}>{t("提示词 {tokens}", { tokens: formatCompactInteger(data.promptTokens) })}</div>
       </article>
+
       <article className={styles.metric}>
-        <div className={styles.label}>{t("Token 消耗")}<InfoTooltip content={tokensTooltip} /></div>
-        <div className={styles.body}>
-          <div className={styles.value} title={formatInteger(data.tokenUsage)}>{formatCompactInteger(data.tokenUsage)}</div>
-          <div className={styles.secondary}>{t("提示词 {tokens}", { tokens: formatCompactInteger(data.promptTokens) })}</div>
+        <div className={styles.head}>
+          <span className={styles.label}>{t("缓存命中率")}<InfoTooltip content={cacheTooltip} /></span>
+          {defaultCacheHitRate !== null && (
+            <span className={styles.badgeSuccess}>
+              {defaultCacheHitRate >= 0.5 ? t("高效") : t("一般")}
+            </span>
+          )}
         </div>
+        <div className={`${styles.value} ${styles.valueSuccess}`}>
+          {defaultCacheHitRate === null ? "--" : `${(defaultCacheHitRate * 100).toFixed(1)}%`}
+        </div>
+        <div className={styles.secondary}>{t("缓存读取 {tokens}", { tokens: formatCompactInteger(data.cacheReadTokens) })}</div>
       </article>
+
       <article className={styles.metric}>
-        <div className={styles.label}>{t("价值估算")}<InfoTooltip content={costTooltip} /></div>
-        <div className={styles.body}>
-          <div className={styles.value} title={formatUSD(totalCost)}>{formatUSD(totalCost)}</div>
-          <div className={styles.secondary}>{t("缓存读写 {cost}", { cost: formatUSD(cacheCost) })}</div>
+        <div className={styles.head}>
+          <span className={styles.label}>{t("LLM 调用")}<InfoTooltip content={callsTooltip} /></span>
+          {successfulCallRate !== null && (
+            <span className={styles.badgeNeutral}>{t("成功率 {rate}", { rate: formatRate(successfulCallRate) })}</span>
+          )}
+        </div>
+        <div className={styles.value} title={formatInteger(data.llmCalls)}>{formatCompactInteger(data.llmCalls)}</div>
+        <div className={styles.secondary}>{t("成功 {successful} / 异常 {failed}", {
+          successful: formatCompactInteger(data.successfulCalls),
+          failed: formatCompactInteger(data.failedCalls),
+        })}</div>
+      </article>
+
+      <article className={styles.metric}>
+        <div className={styles.head}>
+          <span className={styles.label}>{t("价值估算")}<InfoTooltip content={costTooltip} /></span>
+          <span className={styles.badgeNeutral}>{t("缓存读写 {cost}", { cost: formatUSD(cacheCost) })}</span>
+        </div>
+        <div className={styles.value} title={formatUSD(totalCost)}>{formatUSD(totalCost)}</div>
+        <div className={styles.secondary}>
+          {savedCost > 0
+            ? t("缓存节省约 {cost}", { cost: formatUSD(savedCost) })
+            : t("按本地价格表估算")}
         </div>
       </article>
     </section>
-  </div>;
+  );
 }

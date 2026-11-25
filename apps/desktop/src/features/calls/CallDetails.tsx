@@ -6,7 +6,7 @@ import styles from "./CallDetails.module.scss";
 const show = (value: string | number | null) => value ?? "-";
 const timing = (value: number | null) => value == null ? "-" : `${value} ms`;
 
-export function CallDetails({ detail }: { detail: CallDetail }) {
+export function CallDetails({ detail, compact = false }: { detail: CallDetail; compact?: boolean }) {
   const { call, request, response_chunks: chunks, cursor_trace: cursorTrace } = detail;
   const responseBody = chunks.map((chunk) => chunk.data).join("");
   const responseBytes = chunks.reduce((total, chunk) => total + chunk.byte_count, 0);
@@ -49,7 +49,9 @@ export function CallDetails({ detail }: { detail: CallDetail }) {
 
   const tabs: TabItem[] = [
     { value: "call", label: t("调用信息"), content: <section>
-      <dl className={styles.details}>{fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}</dl>
+      <dl className={[styles.details, compact ? styles.compact : ""].filter(Boolean).join(" ")}>
+        {fields.map(([label, value]) => <div key={label}><dt>{label}</dt><dd><code>{value}</code></dd></div>)}
+      </dl>
     </section> },
     { value: "request", label: t("请求"), content: <section>
       {request ? <>

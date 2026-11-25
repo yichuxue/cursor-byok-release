@@ -6,27 +6,31 @@
 
   .header {
     position: relative;
-    min-height: 36px;
+    min-height: 44px;
     display: flex;
     align-items: center;
     justify-content: space-between;
-    padding: 0 10px;
-    border-bottom: 1px solid var(--vscode-sideBar-border);
+    gap: 12px;
+    padding: 0 18px;
+    border-bottom: 1px solid var(--oa-border-hairline);
+    background: var(--oa-bg-surface-subtle);
   }
 
   .title {
     margin: 0;
     font-size: type.$font-size-base;
-    font-weight: 630;
+    font-weight: 600;
+    letter-spacing: -0.01em;
   }
 
   pre {
-    margin: 14px;
-    padding: 12px;
+    margin: 14px 18px;
+    padding: 12px 14px;
     overflow-wrap: anywhere;
     white-space: pre-wrap;
-    background: var(--vscode-input-background);
-    border-radius: 6px;
+    background: var(--vscode-textCodeBlock-background);
+    border: 1px solid var(--oa-border-hairline);
+    border-radius: var(--oa-control-radius);
     font-family: var(--oa-code-font);
     font-size: type.$font-size-xs;
     line-height: 1.55;

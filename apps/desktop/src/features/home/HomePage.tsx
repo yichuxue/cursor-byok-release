@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
 import { api, pluginText, type Overview } from "../../shared/api";
+import { Card } from "../../shared/ui/Card";
 import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
 import { HomeMetrics } from "./metrics/HomeMetrics";
@@ -8,10 +9,12 @@ import type { VirtualPageSection } from "../../shell/layout/VirtualPage";
 import { OverviewTimeRangeFilter, type OverviewRangePreset, type QuickPreset } from "./overview/OverviewTimeRangeFilter";
 import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
+import { formatCompactInteger } from "../../shared/utils/numberFormat";
 import { formatTimeInput, parseTimeInput } from "../../shared/utils/parseTimeInput";
 import { modelProviderName } from "../../shared/utils/modelProvider";
 import { claudeIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
 import { useI18n } from "../../i18n/store";
+import styles from "./HomePage.module.scss";
 
 type TimeRange = { startMs: number; endMs: number };
 
@@ -101,6 +104,10 @@ export function HomePage() {
     cacheReadTokens: filteredOverview.metrics.cache_read_tokens,
     cacheWriteTokens: filteredOverview.metrics.cache_write_tokens,
   };
+  const inputTokens = Math.max(0, metrics.promptTokens - metrics.cacheReadTokens - metrics.cacheWriteTokens);
+  const outputTokens = Math.max(0, metrics.tokenUsage - metrics.promptTokens);
+  const breakdownTotal = inputTokens + metrics.cacheReadTokens + metrics.cacheWriteTokens + outputTokens;
+
   const openCustom = (open: boolean) => {
     if (open && !customStart && !customEnd) {
       const now = new Date();
@@ -157,24 +164,46 @@ export function HomePage() {
       })) : [],
     )),
   ];
+
   const sections: VirtualPageSection[] = [
     {
-      key: "daily-token-usage",
-      estimatedHeight: 240,
-      content: <DailyTokenUsageChart
-        data={dailyTokenUsage}
-        granularity={filteredOverview.token_usage_granularity}
-      />,
+      key: "overview-hero",
+      estimatedHeight: 365,
+      content: (
+        <Card className={styles.heroCard}>
+          <HomeMetrics data={metrics} refreshVersion={refreshVersion} />
+          <div className={styles.chartWrap}>
+            <DailyTokenUsageChart
+              data={dailyTokenUsage}
+              granularity={filteredOverview.token_usage_granularity}
+            />
+          </div>
+          <div className={styles.compositionFooter}>
+            <div className={styles.compositionBar} role="img" aria-label={t("Token 构成比例")}>
+              {breakdownTotal > 0 ? (
+                <>
+                  <span className={styles.segInput} style={{ flexGrow: inputTokens }} />
+                  <span className={styles.segCacheRead} style={{ flexGrow: metrics.cacheReadTokens }} />
+                  <span className={styles.segCacheWrite} style={{ flexGrow: metrics.cacheWriteTokens }} />
+                  <span className={styles.segOutput} style={{ flexGrow: outputTokens }} />
+                </>
+              ) : (
+                <span className={styles.segEmpty} />
+              )}
+            </div>
+            <div className={styles.compositionLegend}>
+              <span><i className={styles.dotInput} />{t("输入（非缓存）")} <b>{formatCompactInteger(inputTokens)}</b></span>
+              <span><i className={styles.dotCacheRead} />{t("缓存输入")} <b>{formatCompactInteger(metrics.cacheReadTokens)}</b></span>
+              <span><i className={styles.dotCacheWrite} />{t("缓存写入")} <b>{formatCompactInteger(metrics.cacheWriteTokens)}</b></span>
+              <span><i className={styles.dotOutput} />{t("模型输出")} <b>{formatCompactInteger(outputTokens)}</b></span>
+            </div>
+          </div>
+        </Card>
+      ),
     },
-    {
-      key: "metrics",
-      estimatedHeight: 130,
-      content: <HomeMetrics data={metrics} refreshVersion={refreshVersion} />,
-    },
-
     {
       key: "activity",
-      estimatedHeight: 106,
+      estimatedHeight: 168,
       content: <ContributionCalendarChart data={contribution} />,
     },
   ];
@@ -198,6 +227,6 @@ export function HomePage() {
       onCustomApply={applyCustom}
       onRefresh={() => void refresh()}
     /></PageActions>
-    <PageContent title={t("概览")} sections={sections} />
+    <PageContent title={t("数据概览")} sections={sections} />
   </>;
 }

@@ -12,27 +12,25 @@
 .title {
   position: absolute;
   z-index: 21;
-  top: var(--app-content-top);
+  top: var(--app-title-band-top);
   left: max(var(--app-page-padding), calc((100% - var(--app-page-max-width)) / 2));
+  height: var(--app-toolbar-height);
+  display: flex;
+  align-items: center;
   margin: 0;
-  padding-left:0;
-  font-size: type.$font-size-xxl;
-  font-weight: bolder;
-  transform: translateY(-150%);
+  font-size: type.$font-size-xl;
+  font-weight: 600;
+  letter-spacing: -0.02em;
+  color: var(--vscode-foreground);
   -webkit-user-select: none;
   user-select: none;
-  -webkit-user-select: none;
-  -moz-user-select: none;
-  -ms-user-select: none;
-  -webkit-touch-callout: none;
-  -webkit-user-drag: none;
-  -webkit-app-region: drag;
 }
 
 .fixedContent {
   width: calc(100% - var(--app-page-padding) * 2);
   max-width: var(--app-page-max-width);
   padding-top: var(--app-content-top);
+  padding-bottom: 14px;
   margin-right: auto;
   margin-left: auto;
 }

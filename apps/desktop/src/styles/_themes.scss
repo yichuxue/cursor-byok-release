@@ -5,112 +5,188 @@
 }
 
 :root {
-  --oa-card-radius: 9px;
-  --oa-overlay-radius: 8px;
+  --oa-card-radius: 14px;
+  --oa-overlay-radius: 10px;
+  --oa-control-radius: 8px;
 }
 
 :root:not([data-platform="macos"]) {
-  --oa-card-radius: 7px;
-  --oa-overlay-radius: 6px;
+  --oa-card-radius: 10px;
+  --oa-overlay-radius: 8px;
+  --oa-control-radius: 6px;
 }
 
 :root,
 :root[data-theme="default-dark"] {
-  --oa-tooltip-shadow: 0 12px 32px rgb(0 0 0 / 30%);
-  --oa-dropdown-shadow: 0 12px 28px rgb(0 0 0 / 38%);
+  --oa-bg-canvas: #0e1015;
+  --oa-bg-surface: #141822;
+  --oa-bg-surface-elevated: #1a202d;
+  --oa-bg-surface-subtle: rgba(255, 255, 255, 0.03);
+  --oa-bg-capsule: rgba(255, 255, 255, 0.045);
+  --oa-bg-capsule-active: #232b3e;
+  --oa-capsule-active-fg: #eef2f8;
+  --oa-capsule-active-border: rgba(255, 255, 255, 0.09);
+  --oa-capsule-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --oa-bg-statusbar: #11141c;
+  --oa-border-hairline: #232a3b;
+  --oa-border-strong: #323c52;
+  --oa-panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
+  --oa-panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.24);
+  --oa-accent: #5c7cfa;
+  --oa-accent-hover: #748ffc;
+  --oa-accent-soft: rgba(92, 124, 250, 0.14);
+  --oa-accent-border: rgba(92, 124, 250, 0.36);
+  --oa-accent-text: #8ea5ff;
+  --oa-success: #34d399;
+  --oa-success-soft: rgba(52, 211, 153, 0.12);
+  --oa-success-border: rgba(52, 211, 153, 0.32);
+  --oa-warning: #f59e0b;
+  --oa-warning-soft: rgba(245, 158, 11, 0.14);
+  --oa-danger: #f87171;
+  --oa-danger-soft: rgba(248, 113, 113, 0.14);
+  --oa-danger-border: rgba(248, 113, 113, 0.32);
+  --oa-chart-input: #5c7cfa;
+  --oa-chart-cache-read: #34d399;
+  --oa-chart-cache-write: #a78bfa;
+  --oa-chart-output: #f59e0b;
+  --oa-chart-grid: rgba(148, 163, 184, 0.1);
+  --oa-chart-axis: #7f8ba3;
+  --oa-tooltip-shadow: 0 14px 36px rgb(0 0 0 / 48%);
+  --oa-dropdown-shadow: 0 16px 40px rgb(0 0 0 / 52%);
 
   @include vscode-theme((
-    foreground: #ffffffe6,
-    errorForeground: #f53b3a,
-    descriptionForeground: #FFFFFFB3,
-    focusBorder: #49b0ff,
-    textLink-foreground: #49b0ff,
-    textCodeBlock-background: #2a2a2a,
-    editor-background: #141414,
-    editor-selectionBackground: #49b0ff33,
+    foreground: #eef2f8,
+    errorForeground: #f87171,
+    descriptionForeground: #8b96ad,
+    focusBorder: #5c7cfa,
+    textLink-foreground: #7d98ff,
+    textLink-activeForeground: #a5b8ff,
+    textCodeBlock-background: #1a202d,
+    editor-background: #0e1015,
+    editor-selectionBackground: rgba(92, 124, 250, 0.32),
     editor-selectionForeground: #ffffff,
-    editorCursor-foreground: #ffffff,
-    editorLineNumber-foreground: #ffffff40,
-    editorLineNumber-activeForeground: #ffffffe6,
-    editorWidget-background: #1f1f1f,
-    editorWidget-border: #ffffff0a,
-    editorHoverWidget-background: #1f1f1f,
-    editorHoverWidget-border: #ffffff0a,
-    editorHoverWidget-foreground: #ffffffe6,
-    sideBar-border: #ffffff0a,
-    list-activeSelectionBackground: #ffffff0d,
-    list-activeSelectionForeground: #ffffffe6,
-    list-hoverBackground: #2a2a2a,
-    input-background: #2a2a2a,
-    input-foreground: #ffffffe6,
-    input-border: #ffffff0a,
-    button-background: #4489ff,
+    editorCursor-foreground: #7d98ff,
+    editorLineNumber-foreground: rgba(238, 242, 248, 0.28),
+    editorLineNumber-activeForeground: #eef2f8,
+    editorWidget-background: #141822,
+    editorWidget-border: #232a3b,
+    editorHoverWidget-background: #191f2c,
+    editorHoverWidget-border: #2b3448,
+    editorHoverWidget-foreground: #eef2f8,
+    sideBar-background: #11141c,
+    sideBar-border: #232a3b,
+    list-activeSelectionBackground: rgba(92, 124, 250, 0.16),
+    list-activeSelectionForeground: #eef2f8,
+    list-hoverBackground: rgba(255, 255, 255, 0.045),
+    input-background: #11151e,
+    input-foreground: #eef2f8,
+    input-border: #272f42,
+    button-background: #5c7cfa,
     button-foreground: #ffffff,
-    dropdown-background: #2a2a2a,
-    dropdown-foreground: #ffffffe6,
-    dropdown-border: #ffffff0a,
-    badge-background: #4489ff,
-    badge-foreground: #fffffff2,
-    scrollbarSlider-background: #ffffff14,
-    scrollbarSlider-hoverBackground: #ffffff1a,
-    scrollbarSlider-activeBackground: #ffffff26,
-    gitDecoration-addedResourceForeground: #00ec7e,
-    notifications-background: #1f1f1f,
-    notifications-foreground: #ffffffe6,
-    notifications-border: #ffffff14,
-    checkbox-background: #ffffff0d,
+    button-secondaryBackground: #1b2230,
+    dropdown-background: #171c28,
+    dropdown-foreground: #eef2f8,
+    dropdown-border: #2b3448,
+    badge-background: #5c7cfa,
+    badge-foreground: #ffffff,
+    scrollbarSlider-background: rgba(148, 163, 184, 0.18),
+    scrollbarSlider-hoverBackground: rgba(148, 163, 184, 0.28),
+    scrollbarSlider-activeBackground: rgba(148, 163, 184, 0.38),
+    gitDecoration-addedResourceForeground: #34d399,
+    testing-iconPassed: #34d399,
+    notifications-background: #191f2c,
+    notifications-foreground: #eef2f8,
+    notifications-border: #2b3448,
+    checkbox-background: #11151e,
     checkbox-foreground: #ffffff,
-    checkbox-border: #ffffff0a,
+    checkbox-border: #2e384e,
   ));
   color-scheme: dark;
 }
 
 :root[data-theme="default-light"] {
-  --oa-tooltip-shadow: 0 8px 22px rgb(0 0 0 / 12%);
-  --oa-dropdown-shadow: 0 8px 20px rgb(0 0 0 / 14%);
+  --oa-bg-canvas: #f2f4f8;
+  --oa-bg-surface: #ffffff;
+  --oa-bg-surface-elevated: #f8fafc;
+  --oa-bg-surface-subtle: rgba(15, 23, 42, 0.025);
+  --oa-bg-capsule: rgba(15, 23, 42, 0.055);
+  --oa-bg-capsule-active: #ffffff;
+  --oa-capsule-active-fg: #0f172a;
+  --oa-capsule-active-border: rgba(15, 23, 42, 0.08);
+  --oa-capsule-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 1px rgba(15, 23, 42, 0.04);
+  --oa-bg-statusbar: #f8fafc;
+  --oa-border-hairline: #e2e8f0;
+  --oa-border-strong: #cbd5e1;
+  --oa-panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.9);
+  --oa-panel-shadow: 0 1px 3px rgba(15, 23, 42, 0.04), 0 6px 18px rgba(15, 23, 42, 0.03);
+  --oa-accent: #2563eb;
+  --oa-accent-hover: #1d4ed8;
+  --oa-accent-soft: rgba(37, 99, 235, 0.1);
+  --oa-accent-border: rgba(37, 99, 235, 0.32);
+  --oa-accent-text: #1d4ed8;
+  --oa-success: #059669;
+  --oa-success-soft: rgba(5, 150, 105, 0.1);
+  --oa-success-border: rgba(5, 150, 105, 0.28);
+  --oa-warning: #d97706;
+  --oa-warning-soft: rgba(217, 119, 6, 0.1);
+  --oa-danger: #dc2626;
+  --oa-danger-soft: rgba(220, 38, 38, 0.1);
+  --oa-danger-border: rgba(220, 38, 38, 0.28);
+  --oa-chart-input: #2563eb;
+  --oa-chart-cache-read: #059669;
+  --oa-chart-cache-write: #7c3aed;
+  --oa-chart-output: #d97706;
+  --oa-chart-grid: rgba(15, 23, 42, 0.07);
+  --oa-chart-axis: #64748b;
+  --oa-tooltip-shadow: 0 10px 26px rgb(15 23 42 / 12%);
+  --oa-dropdown-shadow: 0 12px 28px rgb(15 23 42 / 14%);
 
   @include vscode-theme((
-    foreground: #191919,
-    errorForeground: #f53b3a,
-    descriptionForeground: #888888,
-    focusBorder: #317cff,
-    textLink-foreground: #317cff,
-    textCodeBlock-background: #f0f0f0,
-    editor-background: #f5f5f5,
-    editor-selectionBackground: #317cff40,
-    editor-selectionForeground: #191919,
-    editorCursor-foreground: #000000,
-    editorLineNumber-foreground: #1919194d,
-    editorLineNumber-activeForeground: #191919,
+    foreground: #0f172a,
+    errorForeground: #dc2626,
+    descriptionForeground: #526075,
+    focusBorder: #2563eb,
+    textLink-foreground: #2563eb,
+    textLink-activeForeground: #1d4ed8,
+    textCodeBlock-background: #f1f5f9,
+    editor-background: #f2f4f8,
+    editor-selectionBackground: rgba(37, 99, 235, 0.2),
+    editor-selectionForeground: #0f172a,
+    editorCursor-foreground: #2563eb,
+    editorLineNumber-foreground: rgba(15, 23, 42, 0.34),
+    editorLineNumber-activeForeground: #0f172a,
     editorWidget-background: #ffffff,
-    editorWidget-border: #00000024,
+    editorWidget-border: #e2e8f0,
     editorHoverWidget-background: #ffffff,
-    editorHoverWidget-border: #00000024,
-    editorHoverWidget-foreground: #191919,
-    sideBar-border: #00000024,
-    list-activeSelectionBackground: #0000000f,
-    list-activeSelectionForeground: #191919,
-    list-hoverBackground: #f3f3f3,
+    editorHoverWidget-border: #d8e1ec,
+    editorHoverWidget-foreground: #0f172a,
+    sideBar-background: #f8fafc,
+    sideBar-border: #e2e8f0,
+    list-activeSelectionBackground: rgba(37, 99, 235, 0.1),
+    list-activeSelectionForeground: #0f172a,
+    list-hoverBackground: rgba(15, 23, 42, 0.04),
     input-background: #ffffff,
-    input-foreground: #191919,
-    input-border: #00000024,
-    button-background: #317cff,
+    input-foreground: #0f172a,
+    input-border: #d5dde8,
+    button-background: #2563eb,
     button-foreground: #ffffff,
+    button-secondaryBackground: #f8fafc,
     dropdown-background: #ffffff,
-    dropdown-foreground: #191919,
-    dropdown-border: #00000024,
-    badge-background: #317cff,
-    badge-foreground: #fffffff2,
-    scrollbarSlider-background: #00000014,
-    scrollbarSlider-hoverBackground: #1919191a,
-    scrollbarSlider-activeBackground: #19191926,
-    gitDecoration-addedResourceForeground: #00a558,
+    dropdown-foreground: #0f172a,
+    dropdown-border: #d5dde8,
+    badge-background: #2563eb,
+    badge-foreground: #ffffff,
+    scrollbarSlider-background: rgba(15, 23, 42, 0.14),
+    scrollbarSlider-hoverBackground: rgba(15, 23, 42, 0.24),
+    scrollbarSlider-activeBackground: rgba(15, 23, 42, 0.34),
+    gitDecoration-addedResourceForeground: #059669,
+    testing-iconPassed: #059669,
     notifications-background: #ffffff,
-    notifications-foreground: #191919,
-    notifications-border: #00000024,
-    checkbox-background: #0000000f,
+    notifications-foreground: #0f172a,
+    notifications-border: #d5dde8,
+    checkbox-background: #ffffff,
     checkbox-foreground: #ffffff,
-    checkbox-border: #00000024,
+    checkbox-border: #cbd5e1,
   ));
   color-scheme: light;
 }

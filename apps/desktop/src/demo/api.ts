@@ -86,7 +86,9 @@ let harnessStatus: CursorHarnessStatus = {
 };
 
 let detailed = true;
-let portSettings = { proxy_port: 0, service_port: 0 };
+let portSettings = { proxy_port: 18080, service_port: 18081 };
+let pricingSettings = { input_per_million: 5.0, output_per_million: 25.0, cache_read_per_million: 0.5, cache_write_per_million: 6.25 };
+let commitSettings = { model_id: null as string | null, prompt: "" };
 let externalApiSettings: ExternalApiSettings = { enabled: false, api_key: "" };
 let proxySettings: ProxySettings = {
   mode: "default",
@@ -182,6 +184,18 @@ export function installDemoApi() {
     }
     if (path === "/settings/desktop" && method === "GET") return json({ silent_start: false, show_dock_icon: true });
     if (path === "/settings/desktop") return json(body);
+    if (path === "/settings/pricing" && method === "GET") return json(pricingSettings);
+    if (path === "/settings/pricing") {
+      pricingSettings = body as typeof pricingSettings;
+      return json(pricingSettings);
+    }
+    if (path === "/settings/commit" && method === "GET") return json(commitSettings);
+    if (path === "/settings/commit") {
+      commitSettings = body as typeof commitSettings;
+      return json(commitSettings);
+    }
+    if (path === "/plugins/runtime") return json({ state: "ready", version: "1.0.0", phase: null, downloaded_bytes: 0, total_bytes: null, error: null });
+    if (path === "/plugins") return json([]);
     if (path === "/desktop/open-external-url") {
       const target = (body as { url?: string } | null)?.url;
       if (target) {
