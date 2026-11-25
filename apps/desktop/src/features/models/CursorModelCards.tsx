@@ -568,17 +568,13 @@ function ChannelCard({
             <Icon icon={open ? chevronDownIcon : chevronRightIcon} size="1em" />
           </span>
           <span className={styles.channelIconWrap}>
-            {icon && <Icon icon={icon} size="1.05em" />}
-            {iconSrc && <Icon src={iconSrc} size="1.05em" />}
+            {icon && <Icon icon={icon} size="1em" />}
+            {iconSrc && <Icon src={iconSrc} size="1em" />}
           </span>
-          <span className={styles.channelHeaderText}>
-            <span className={styles.channelTitleRow}>
-              <strong className={styles.channelCardTitle}>{title}</strong>
-              <span className={styles.detailCountBadge}>{t("{count} 个模型", { count })}</span>
-              {hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
-            </span>
-            <span className={styles.channelCardSubtitle}>{subtitle}</span>
-          </span>
+          <strong className={styles.channelCardTitle} title={title}>{title}</strong>
+          <span className={styles.detailCountBadge}>{count}</span>
+          {hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
+          {subtitle && <span className={styles.channelCardSubtitle} title={subtitle}>{subtitle}</span>}
         </button>
         <div className={styles.channelCardActions}>{actions}</div>
       </div>
@@ -722,6 +718,7 @@ function StaticModelRow({
   onSetDefault: () => void;
 }) {
   const channelLabel = channelBadgeLabel(model);
+  const showModelId = model.model_id && model.model_id !== model.display_name;
   return (
     <div
       data-model-hash={model.model_hash}
@@ -738,21 +735,21 @@ function StaticModelRow({
           <Icon icon={dragIcon} size="1.05em" />
         </button>
       )}
+      <span
+        className={styles.modelTypeIcon}
+        title={model.type === "anthropic" ? "Anthropic" : "OpenAI"}
+        aria-hidden="true"
+      >
+        <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} size="1em" />
+      </span>
       <div className={styles.modelRowMain}>
-        <div className={styles.modelRowTop}>
-          <span className={styles.modelRowNameText} title={model.display_name}>{model.display_name}</span>
-          {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
-          <CursorModelTestResult compact state={result} testing={testing} />
-        </div>
-        <div className={styles.modelRowMeta}>
-          <span className={styles.modelRowModelId} title={model.model_id}>{model.model_id}</span>
-          <span className={styles.metaChip}>
-            <Icon icon={model.type === "anthropic" ? claudeIcon : openAiIcon} size="0.95em" />
-            {model.type === "anthropic" ? "Anthropic" : "OpenAI"}
-          </span>
-          {model.context_window_tokens ? (
-            <span className={styles.metaChip}>{Math.round(model.context_window_tokens / 1000)}K</span>
-          ) : null}
+        <span className={styles.modelRowNameText} title={model.display_name}>{model.display_name}</span>
+        {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
+        <CursorModelTestResult compact state={result} testing={testing} />
+        <div className={styles.modelRowExtras}>
+          {showModelId && (
+            <span className={styles.modelRowModelId} title={model.model_id}>{model.model_id}</span>
+          )}
           {showChannelChip && (
             onSelectChannelFilter ? (
               <button
@@ -764,7 +761,7 @@ function StaticModelRow({
                 {channelLabel}
               </button>
             ) : (
-              <span className={styles.metaChip}>{channelLabel}</span>
+              <span className={styles.metaChip} title={channelLabel}>{channelLabel}</span>
             )
           )}
         </div>
@@ -803,17 +800,21 @@ function PluginModelRow({
   onSettings: () => void;
   onSetDefault: () => void;
 }) {
+  const showModelId = model.modelId && model.modelId !== model.displayName;
   return (
     <div className={[styles.modelRow, isDefault ? styles.modelRowDefault : ""].filter(Boolean).join(" ")}>
+      <span className={styles.modelTypeIcon} aria-hidden="true">
+        {model.icon ? <Icon src={model.icon} size="1em" /> : <Icon icon={flatColorOrganizationIcon} size="1em" />}
+      </span>
       <div className={styles.modelRowMain}>
-        <div className={styles.modelRowTop}>
-          <span className={styles.modelRowNameText} title={model.displayName}>{model.displayName}</span>
-          {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
-          <CursorModelTestResult compact state={result} testing={testing} />
-        </div>
-        <div className={styles.modelRowMeta}>
-          <span className={styles.modelRowModelId} title={model.modelId}>{model.modelId}</span>
-          {showChannelChip && <span className={styles.metaChip}>{model.pluginName}</span>}
+        <span className={styles.modelRowNameText} title={model.displayName}>{model.displayName}</span>
+        {isDefault && <span className={styles.defaultBadge}>{t("默认")}</span>}
+        <CursorModelTestResult compact state={result} testing={testing} />
+        <div className={styles.modelRowExtras}>
+          {showModelId && (
+            <span className={styles.modelRowModelId} title={model.modelId}>{model.modelId}</span>
+          )}
+          {showChannelChip && <span className={styles.metaChip} title={model.pluginName}>{model.pluginName}</span>}
         </div>
       </div>
       <div className={styles.modelRowActions}>

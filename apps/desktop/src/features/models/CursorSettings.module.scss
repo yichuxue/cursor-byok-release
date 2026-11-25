@@ -250,22 +250,24 @@
 }
 
 .channelCardHeader {
-  padding: 10px 14px;
+  padding: 8px 12px;
   display: flex;
   align-items: center;
   justify-content: space-between;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 10px;
   background: var(--oa-bg-surface-subtle);
 }
 
 .channelCardToggle {
   min-width: 0;
-  flex: 1 1 240px;
+  flex: 1 1 0;
   display: flex;
   align-items: center;
-  gap: 9px;
+  flex-wrap: nowrap;
+  gap: 7px;
   padding: 0;
+  overflow: hidden;
   color: inherit;
   background: transparent;
   border: 0;
@@ -274,58 +276,51 @@
 }
 
 .channelChevron {
-  width: 18px;
-  height: 18px;
-  flex: 0 0 18px;
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
   display: grid;
   place-items: center;
   color: var(--vscode-descriptionForeground);
 }
 
 .channelIconWrap {
-  width: 26px;
-  height: 26px;
-  flex: 0 0 26px;
+  width: 22px;
+  height: 22px;
+  flex: 0 0 22px;
   display: grid;
   place-items: center;
-  border-radius: 7px;
+  border-radius: 6px;
   background: var(--oa-bg-surface-elevated);
   border: 1px solid var(--oa-border-hairline);
   color: var(--vscode-descriptionForeground);
 }
 
-.channelHeaderText {
-  min-width: 0;
-  flex: 1 1 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.channelTitleRow {
-  min-width: 0;
-  display: flex;
-  align-items: center;
-  gap: 7px;
-}
-
 .channelCardTitle {
+  flex: 0 1 auto;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
   color: var(--vscode-foreground);
-  font-size: type.$font-size-base;
+  font-size: type.$font-size-xs;
   font-weight: 600;
 }
 
 .detailCountBadge {
   flex: 0 0 auto;
-  padding: 1px 7px;
+  min-width: 20px;
+  height: 18px;
+  padding: 0 6px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
   color: var(--vscode-descriptionForeground);
   background: var(--oa-bg-surface-elevated);
   border: 1px solid var(--oa-border-hairline);
   border-radius: 999px;
   font-size: type.$font-size-2xs;
+  font-family: var(--oa-code-font);
   font-variant-numeric: tabular-nums;
 }
 
@@ -338,6 +333,8 @@
 }
 
 .channelCardSubtitle {
+  flex: 1 1 0;
+  min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -350,11 +347,12 @@
   flex: 0 0 auto;
   display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 6px;
 }
 
 .channelCardBody {
-  padding: 4px 10px 8px;
+  padding: 4px 10px 6px;
   border-top: 1px solid var(--oa-border-hairline);
   display: flex;
   flex-direction: column;
@@ -371,7 +369,7 @@
 }
 
 .listDividerLabel {
-  padding: 10px 6px 4px;
+  padding: 8px 6px 4px;
   margin-top: 4px;
   color: var(--vscode-descriptionForeground);
   font-size: type.$font-size-2xs;
@@ -380,11 +378,13 @@
 }
 
 .modelRow {
+  height: 38px;
   display: flex;
   align-items: center;
-  gap: 10px;
-  padding: 9px 10px;
-  border-radius: 8px;
+  flex-wrap: nowrap;
+  gap: 8px;
+  padding: 0 8px;
+  border-radius: 7px;
   border: 1px solid transparent;
   transition: background-color 140ms ease, border-color 140ms ease;
 
@@ -402,7 +402,7 @@
 .modelRowDefault {
   background: var(--oa-accent-soft);
   border-color: var(--oa-accent-border) !important;
-  border-radius: 8px !important;
+  border-radius: 7px !important;
 
   & + .modelRow {
     border-top-color: transparent;
@@ -410,9 +410,9 @@
 }
 
 .rowSortHandle {
-  width: 22px;
-  height: 22px;
-  flex: 0 0 22px;
+  width: 20px;
+  height: 20px;
+  flex: 0 0 20px;
   display: grid;
   place-items: center;
   padding: 0;
@@ -441,22 +441,27 @@
   }
 }
 
+.modelTypeIcon {
+  width: 16px;
+  height: 16px;
+  flex: 0 0 16px;
+  display: grid;
+  place-items: center;
+  color: var(--vscode-descriptionForeground);
+}
+
 .modelRowMain {
   flex: 1 1 0;
   min-width: 0;
   display: flex;
-  flex-direction: column;
-  gap: 4px;
-}
-
-.modelRowTop {
-  min-width: 0;
-  display: flex;
   align-items: center;
+  flex-wrap: nowrap;
   gap: 7px;
+  overflow: hidden;
 }
 
 .modelRowNameText {
+  flex: 0 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
@@ -466,17 +471,19 @@
   font-weight: 600;
 }
 
-.modelRowMeta {
+.modelRowExtras {
+  flex: 1 1 0;
   min-width: 0;
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 6px;
+  overflow: hidden;
 }
 
 .modelRowModelId {
+  flex: 0 1 auto;
   min-width: 0;
-  max-width: 100%;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -487,10 +494,12 @@
 
 .metaChip,
 .channelChipButton {
-  flex: 0 0 auto;
-  display: inline-flex;
-  align-items: center;
-  gap: 4px;
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 140px;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
   padding: 1px 6px;
   color: var(--vscode-descriptionForeground);
   background: var(--oa-bg-surface-elevated);
@@ -527,7 +536,8 @@
   flex: 0 0 auto;
   display: flex;
   align-items: center;
-  gap: 5px;
+  flex-wrap: nowrap;
+  gap: 4px;
 }
 
 .deleteButton:hover {
@@ -630,7 +640,8 @@
     width: 148px;
   }
 
-  .toolbarHint {
+  .toolbarHint,
+  .modelRowModelId {
     display: none;
   }
 }
