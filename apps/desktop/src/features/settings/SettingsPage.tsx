@@ -211,7 +211,7 @@ export function SettingsPage() {
                     </span>
                     <span className={styles.themeMeta}>
                       <strong>{id === "default-dark" ? t("默认暗色") : t("默认亮色")}</strong>
-                      <small>{id === "default-dark" ? t("靛蓝夜空磨砂工作台") : t("柔雾浅银明亮工作台")}</small>
+                      <small>{id === "default-dark" ? t("墨黑翠绿工作台") : t("素白翠绿明亮工作台")}</small>
                     </span>
                   </button>
                 ))}

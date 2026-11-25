@@ -58,11 +58,6 @@
       ],
       "refs": [
         {
-          "file": "features/models/CursorModelCards.tsx",
-          "line": 577,
-          "column": 58
-        },
-        {
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 344,
           "column": 13
@@ -135,7 +130,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 777,
+          "line": 774,
           "column": 66
         },
         {
@@ -737,18 +732,6 @@
           "file": "features/models/CursorModelEditor.tsx",
           "line": 218,
           "column": 322
-        }
-      ]
-    },
-    "14f3466ac75901ee": {
-      "source": "靛蓝夜空磨砂工作台",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/settings/SettingsPage.tsx",
-          "line": 214,
-          "column": 55
         }
       ]
     },
@@ -1453,12 +1436,12 @@
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 776,
+          "line": 773,
           "column": 88
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 821,
+          "line": 822,
           "column": 88
         },
         {
@@ -1674,7 +1657,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 779,
+          "line": 776,
           "column": 98
         },
         {
@@ -1835,12 +1818,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 774,
+          "line": 771,
           "column": 68
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 820,
+          "line": 821,
           "column": 81
         }
       ]
@@ -2328,6 +2311,18 @@
           "file": "features/settings/PricingSettingsCard.tsx",
           "line": 41,
           "column": 62
+        }
+      ]
+    },
+    "47c514b07e23f3d0": {
+      "source": "素白翠绿明亮工作台",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/SettingsPage.tsx",
+          "line": 214,
+          "column": 70
         }
       ]
     },
@@ -3211,7 +3206,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 778,
+          "line": 775,
           "column": 66
         },
         {
@@ -3410,12 +3405,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 776,
+          "line": 773,
           "column": 98
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 821,
+          "line": 822,
           "column": 98
         }
       ]
@@ -3873,13 +3868,13 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 744,
-          "column": 64
+          "line": 747,
+          "column": 62
         },
         {
           "file": "features/models/CursorModelCards.tsx",
           "line": 811,
-          "column": 64
+          "column": 62
         },
         {
           "file": "features/settings/ProxySettingsCard.tsx",
@@ -4944,12 +4939,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 735,
+          "line": 732,
           "column": 23
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 736,
+          "line": 733,
           "column": 18
         }
       ]
@@ -5023,7 +5018,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 761,
+          "line": 758,
           "column": 24
         }
       ]
@@ -5755,6 +5750,18 @@
         }
       ]
     },
+    "c91fdc50a3fe854e": {
+      "source": "墨黑翠绿工作台",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/settings/SettingsPage.tsx",
+          "line": 214,
+          "column": 55
+        }
+      ]
+    },
     "c954a5dfee2eb79d": {
       "source": "本地代理 :{port}",
       "kind": "template",
@@ -5819,18 +5826,6 @@
           "file": "features/home/metrics/HomeMetrics.tsx",
           "line": 114,
           "column": 5
-        }
-      ]
-    },
-    "ca4b078b7d247113": {
-      "source": "柔雾浅银明亮工作台",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/settings/SettingsPage.tsx",
-          "line": 214,
-          "column": 72
         }
       ]
     },
@@ -6400,7 +6395,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 822,
+          "line": 823,
           "column": 66
         }
       ]
@@ -7342,13 +7337,13 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 578,
-          "column": 70
+          "line": 576,
+          "column": 66
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 578,
-          "column": 95
+          "line": 576,
+          "column": 91
         }
       ]
     },

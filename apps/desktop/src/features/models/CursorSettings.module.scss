@@ -524,11 +524,11 @@
   display: inline-flex;
   align-items: center;
   padding: 1px 7px;
-  color: #ffffff;
+  color: var(--oa-on-accent);
   background: var(--oa-accent);
   border-radius: 999px;
   font-size: type.$font-size-2xs;
-  font-weight: 500;
+  font-weight: 600;
   white-space: nowrap;
 }
 

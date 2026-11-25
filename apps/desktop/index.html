@@ -3,7 +3,7 @@
   <head>
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
-    <meta name="theme-color" content="#0e1015" />
+    <meta name="theme-color" content="#0f1110" />
     <style>
       html,
       body,
@@ -11,7 +11,7 @@
         width: 100%;
         height: 100%;
         margin: 0;
-        background-color: var(--startup-background, #0e1015);
+        background-color: var(--startup-background, #0f1110);
       }
     </style>
     <script>
@@ -22,7 +22,7 @@
             : "default-dark";
           const light = theme === "default-light";
           const isWindowsDesktop = "__TAURI_INTERNALS__" in window && /Windows/i.test(navigator.userAgent);
-          const background = light ? "#f2f4f8" : "#0e1015";
+          const background = light ? "#f2f3f2" : "#0f1110";
           document.documentElement.dataset.theme = theme;
           if (isWindowsDesktop) {
             document.documentElement.dataset.platform = "windows";

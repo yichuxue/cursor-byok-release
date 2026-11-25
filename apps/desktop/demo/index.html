@@ -10,17 +10,17 @@
         width: 100%;
         height: 100%;
         margin: 0;
-        background: var(--boot-bg, #0e1015);
+        background: var(--boot-bg, #0f1110);
       }
     </style>
     <script>
       // 在应用样式加载前按主题参数铺底色，避免切换 poster 时闪出错误颜色
       (function () {
         var light = new URLSearchParams(location.search).get("theme") === "default-light";
-        document.documentElement.style.setProperty("--boot-bg", light ? "#f2f4f8" : "#0e1015");
+        document.documentElement.style.setProperty("--boot-bg", light ? "#f2f3f2" : "#0f1110");
         var meta = document.createElement("meta");
         meta.name = "theme-color";
-        meta.content = light ? "#f2f4f8" : "#0e1015";
+        meta.content = light ? "#f2f3f2" : "#0f1110";
         document.head.appendChild(meta);
       })();
     </script>
