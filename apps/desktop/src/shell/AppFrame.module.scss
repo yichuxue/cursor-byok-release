@@ -16,6 +16,12 @@
   background: var(--oa-bg-canvas);
 }
 
-.windows {
-  --window-corner-safe-bottom: 0px;
+.windows[data-native-desktop="true"] {
+  border-radius: 12px;
+  border: 1px solid var(--oa-window-border);
+
+  &[data-maximized="true"] {
+    border-radius: 0;
+    border: 0;
+  }
 }

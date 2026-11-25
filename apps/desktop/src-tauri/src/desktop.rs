@@ -13,9 +13,11 @@ use axum::{
     routing::post,
     Router,
 };
+#[cfg(not(windows))]
+use tauri::webview::Color;
 use tauri::{
-    async_runtime::JoinHandle, webview::Color, AppHandle, Manager, RunEvent, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder,
+    async_runtime::JoinHandle, AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder,
 };
 use tauri_plugin_opener::OpenerExt;
 use tokio_util::sync::CancellationToken;
@@ -159,34 +161,6 @@ fn desktop_api_router(app: AppHandle) -> Router {
         .layer(Extension(app))
 }
 
-#[cfg(windows)]
-fn apply_windows_rounded_corners(window: &WebviewWindow) {
-    use std::ffi::c_void;
-    use windows_sys::Win32::Graphics::Dwm::{
-        DwmSetWindowAttribute, DWMWCP_ROUND, DWMWA_WINDOW_CORNER_PREFERENCE,
-        DWM_WINDOW_CORNER_PREFERENCE,
-    };
-
-    let Ok(hwnd) = window.hwnd() else {
-        return;
-    };
-    let preference: DWM_WINDOW_CORNER_PREFERENCE = DWMWCP_ROUND;
-    let hr = unsafe {
-        DwmSetWindowAttribute(
-            hwnd.0 as windows_sys::Win32::Foundation::HWND,
-            DWMWA_WINDOW_CORNER_PREFERENCE as u32,
-            (&preference as *const DWM_WINDOW_CORNER_PREFERENCE).cast::<c_void>(),
-            std::mem::size_of::<DWM_WINDOW_CORNER_PREFERENCE>() as u32,
-        )
-    };
-    if hr < 0 {
-        tracing::debug!(
-            hresult = format_args!("0x{:08x}", hr as u32),
-            "skipping Windows 11 rounded corners"
-        );
-    }
-}
-
 fn create_main_window(
     app: &AppHandle,
     address: std::net::SocketAddr,
@@ -199,11 +173,16 @@ fn create_main_window(
         .inner_size(820.0, 558.0)
         .min_inner_size(820.0, 558.0)
         .center()
-        .background_color(Color(14, 16, 21, 255))
         .decorations(cfg!(target_os = "macos"))
-        .shadow(true)
+        .shadow(!cfg!(windows))
         .resizable(true)
         .visible(false);
+
+    #[cfg(not(windows))]
+    let builder = builder.background_color(Color(14, 16, 21, 255));
+
+    #[cfg(windows)]
+    let builder = builder.transparent(true);
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -211,30 +190,13 @@ fn create_main_window(
         .traffic_light_position(tauri::LogicalPosition::new(16.0, 24.0))
         .hidden_title(true);
 
-    let window = builder.build()?;
-    #[cfg(windows)]
-    apply_windows_rounded_corners(&window);
-    Ok(window)
+    builder.build()
 }
 
-/// 按需打开主窗口:webview 仅在需要界面时创建,关闭窗口即销毁释放内存。
-pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
-    #[cfg(target_os = "macos")]
-    {
-        // Launchpad/Dock 的激活必须落在 Regular 上。窗口显示后再改回 Accessory
-        // 会把刚拿到的前台身份交出去,窗口会闪到其它界面后面。
-        app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
-        app.show()?;
+fn reveal_main_window(window: &WebviewWindow) -> tauri::Result<()> {
+    if !window.is_visible().unwrap_or(false) {
+        window.show()?;
     }
-
-    let window = if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        let _ = window.unminimize();
-        window
-    } else {
-        let address = app.state::<DesktopRuntime>().server_addr;
-        create_main_window(app, address)?
-    };
-    window.show()?;
     window.set_focus()?;
 
     #[cfg(target_os = "macos")]
@@ -247,6 +209,43 @@ pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
             let _ = window.set_focus();
         });
     }
+
+    Ok(())
+}
+
+#[tauri::command]
+fn show_main_window(app: AppHandle) -> tauri::Result<()> {
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        reveal_main_window(&window)?;
+    }
+    Ok(())
+}
+
+/// 按需打开主窗口:webview 仅在需要界面时创建,关闭窗口即销毁释放内存。
+pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
+    #[cfg(target_os = "macos")]
+    {
+        // Launchpad/Dock 的激活必须落在 Regular 上。窗口显示后再改回 Accessory
+        // 会把刚拿到的前台身份交出去,窗口会闪到其它界面后面。
+        app.set_activation_policy(tauri::ActivationPolicy::Regular)?;
+        app.show()?;
+    }
+
+    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
+        let _ = window.unminimize();
+        return reveal_main_window(&window);
+    }
+
+    let address = app.state::<DesktopRuntime>().server_addr;
+    let window = create_main_window(app, address)?;
+    // 等待前端首帧绘制完成后由 show_main_window 显示窗口,避免 Windows/macOS 露出空白屏。
+    // 兜底定时器确保即使前端异常未回调也不会卡在隐藏态。
+    tauri::async_runtime::spawn(async move {
+        tokio::time::sleep(Duration::from_millis(1500)).await;
+        if !window.is_visible().unwrap_or(true) {
+            let _ = reveal_main_window(&window);
+        }
+    });
 
     Ok(())
 }
@@ -292,6 +291,7 @@ pub fn run() -> ExitCode {
             crate::update::check_portable_update,
             crate::update::install_portable_update,
             set_dock_icon_visible,
+            show_main_window,
         ])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {
             if !args.iter().any(|arg| arg == AUTOSTART_ARG) {

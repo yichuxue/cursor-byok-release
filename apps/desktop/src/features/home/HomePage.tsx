@@ -1,7 +1,6 @@
-import { useEffect, useState } from "react";
+import { lazy, Suspense, useEffect, useState } from "react";
 import { api, pluginText, type Overview } from "../../shared/api";
 import { Card } from "../../shared/ui/Card";
-import { ContributionCalendarChart } from "./charts/ContributionCalendarChart";
 import { DailyTokenUsageChart } from "./charts/DailyTokenUsageChart";
 import { HomeMetrics } from "./metrics/HomeMetrics";
 import { PageContent } from "../../shell/layout/PageContent";
@@ -15,6 +14,10 @@ import { modelProviderName } from "../../shared/utils/modelProvider";
 import { claudeIcon, flatColorOrganizationIcon, openAiIcon } from "../../shared/ui/icons";
 import { useI18n } from "../../i18n/store";
 import styles from "./HomePage.module.scss";
+
+const ContributionCalendarChart = lazy(() =>
+  import("./charts/ContributionCalendarChart").then((m) => ({ default: m.ContributionCalendarChart })),
+);
 
 type TimeRange = { startMs: number; endMs: number };
 
@@ -167,44 +170,46 @@ export function HomePage() {
 
   const sections: VirtualPageSection[] = [
     {
-      key: "overview-hero",
-      estimatedHeight: 365,
+      key: "overview-page",
+      estimatedHeight: 400,
       content: (
-        <Card className={styles.heroCard}>
-          <HomeMetrics data={metrics} refreshVersion={refreshVersion} />
-          <div className={styles.chartWrap}>
-            <DailyTokenUsageChart
-              data={dailyTokenUsage}
-              granularity={filteredOverview.token_usage_granularity}
-            />
-          </div>
-          <div className={styles.compositionFooter}>
-            <div className={styles.compositionBar} role="img" aria-label={t("Token 构成比例")}>
-              {breakdownTotal > 0 ? (
-                <>
-                  <span className={styles.segInput} style={{ flexGrow: inputTokens }} />
-                  <span className={styles.segCacheRead} style={{ flexGrow: metrics.cacheReadTokens }} />
-                  <span className={styles.segCacheWrite} style={{ flexGrow: metrics.cacheWriteTokens }} />
-                  <span className={styles.segOutput} style={{ flexGrow: outputTokens }} />
-                </>
-              ) : (
-                <span className={styles.segEmpty} />
-              )}
+        <div className={styles.layout}>
+          <Card className={styles.heroCard}>
+            <HomeMetrics data={metrics} refreshVersion={refreshVersion} />
+            <div className={styles.chartWrap}>
+              <DailyTokenUsageChart
+                data={dailyTokenUsage}
+                granularity={filteredOverview.token_usage_granularity}
+              />
             </div>
-            <div className={styles.compositionLegend}>
-              <span><i className={styles.dotInput} />{t("输入（非缓存）")} <b>{formatCompactInteger(inputTokens)}</b></span>
-              <span><i className={styles.dotCacheRead} />{t("缓存输入")} <b>{formatCompactInteger(metrics.cacheReadTokens)}</b></span>
-              <span><i className={styles.dotCacheWrite} />{t("缓存写入")} <b>{formatCompactInteger(metrics.cacheWriteTokens)}</b></span>
-              <span><i className={styles.dotOutput} />{t("模型输出")} <b>{formatCompactInteger(outputTokens)}</b></span>
+            <div className={styles.compositionFooter}>
+              <div className={styles.compositionBar} role="img" aria-label={t("Token 构成比例")}>
+                {breakdownTotal > 0 ? (
+                  <>
+                    <span className={styles.segInput} style={{ flexGrow: inputTokens }} />
+                    <span className={styles.segCacheRead} style={{ flexGrow: metrics.cacheReadTokens }} />
+                    <span className={styles.segCacheWrite} style={{ flexGrow: metrics.cacheWriteTokens }} />
+                    <span className={styles.segOutput} style={{ flexGrow: outputTokens }} />
+                  </>
+                ) : (
+                  <span className={styles.segEmpty} />
+                )}
+              </div>
+              <div className={styles.compositionLegend}>
+                <span><i className={styles.dotInput} />{t("输入（非缓存）")} <b>{formatCompactInteger(inputTokens)}</b></span>
+                <span><i className={styles.dotCacheRead} />{t("缓存输入")} <b>{formatCompactInteger(metrics.cacheReadTokens)}</b></span>
+                <span><i className={styles.dotCacheWrite} />{t("缓存写入")} <b>{formatCompactInteger(metrics.cacheWriteTokens)}</b></span>
+                <span><i className={styles.dotOutput} />{t("模型输出")} <b>{formatCompactInteger(outputTokens)}</b></span>
+              </div>
             </div>
+          </Card>
+          <div className={styles.calendarSlot}>
+            <Suspense fallback={<div className={styles.calendarPlaceholder} />}>
+              <ContributionCalendarChart data={contribution} />
+            </Suspense>
           </div>
-        </Card>
+        </div>
       ),
-    },
-    {
-      key: "activity",
-      estimatedHeight: 168,
-      content: <ContributionCalendarChart data={contribution} />,
     },
   ];
 
@@ -227,6 +232,6 @@ export function HomePage() {
       onCustomApply={applyCustom}
       onRefresh={() => void refresh()}
     /></PageActions>
-    <PageContent title={t("数据概览")} sections={sections} />
+    <PageContent title={t("数据概览")} sections={sections} fixed />
   </>;
 }

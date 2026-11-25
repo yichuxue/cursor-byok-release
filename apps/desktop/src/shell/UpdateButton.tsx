@@ -1,10 +1,13 @@
 import { autoUpdate, computePosition, flip, offset, shift, size } from "@floating-ui/dom";
-import { useEffect, useId, useLayoutEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useId, useLayoutEffect, useRef, useState } from "react";
 import { createPortal } from "react-dom";
 import { updateStore, useUpdateStore } from "../shared/store/updateStore";
-import { ReleaseNotes } from "../shared/ui/ReleaseNotes";
 import controls from "../shared/ui/Controls.module.scss";
 import styles from "./UpdateButton.module.scss";
+
+const ReleaseNotes = lazy(() =>
+  import("../shared/ui/ReleaseNotes").then((m) => ({ default: m.ReleaseNotes })),
+);
 
 // The pointer crosses the gap between the button and the notes, so closing waits for it.
 const SHOW_DELAY_MS = 150;
@@ -123,7 +126,9 @@ export function UpdateButton() {
         onPointerEnter={clearTimer}
         onPointerLeave={hideLater}
       >
-        <ReleaseNotes>{notes}</ReleaseNotes>
+        <Suspense fallback={null}>
+          <ReleaseNotes>{notes}</ReleaseNotes>
+        </Suspense>
       </div>,
       document.body,
     )}

@@ -107,7 +107,7 @@ export function DailyTokenUsageChart({
   const option = useMemo<EChartsCoreOption>(() => ({
     animationDuration: 420,
     animationEasing: "cubicOut",
-    grid: { top: 18, right: 16, bottom: 26, left: 16, containLabel: false },
+    grid: { top: 10, right: 14, bottom: 22, left: 14, containLabel: false },
     tooltip: {
       trigger: "axis",
       confine: true,
