@@ -38,12 +38,12 @@
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 290,
+          "line": 315,
           "column": 53
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 367,
+          "line": 396,
           "column": 106
         }
       ]
@@ -55,7 +55,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 157,
+          "line": 216,
           "column": 40
         }
       ]
@@ -67,7 +67,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 385,
+          "line": 415,
           "column": 23
         }
       ]
@@ -81,7 +81,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 370,
+          "line": 399,
           "column": 18
         },
         {
@@ -145,7 +145,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 648,
+          "line": 679,
           "column": 72
         },
         {
@@ -219,7 +219,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 200,
+          "line": 199,
           "column": 27
         }
       ]
@@ -231,7 +231,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 451,
+          "line": 452,
           "column": 31
         },
         {
@@ -310,12 +310,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 402,
+          "line": 432,
           "column": 55
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 437,
+          "line": 467,
           "column": 55
         }
       ]
@@ -341,12 +341,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 188,
+          "line": 246,
           "column": 16
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 512,
+          "line": 521,
           "column": 73
         }
       ]
@@ -385,7 +385,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 523,
+          "line": 532,
           "column": 89
         }
       ]
@@ -593,7 +593,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 347,
+          "line": 376,
           "column": 60
         }
       ]
@@ -670,12 +670,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 175,
+          "line": 233,
           "column": 16
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 522,
+          "line": 531,
           "column": 36
         }
       ]
@@ -687,7 +687,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 433,
+          "line": 434,
           "column": 43
         }
       ]
@@ -740,7 +740,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 159,
+          "line": 218,
           "column": 322
         }
       ]
@@ -764,12 +764,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 148,
+          "line": 207,
           "column": 59
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 148,
+          "line": 207,
           "column": 124
         }
       ]
@@ -786,22 +786,22 @@
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 421,
+          "line": 451,
           "column": 28
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 439,
+          "line": 440,
           "column": 40
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 447,
+          "line": 448,
           "column": 18
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 74
         }
       ]
@@ -813,7 +813,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 413,
+          "line": 443,
           "column": 50
         }
       ]
@@ -953,7 +953,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 486,
+          "line": 495,
           "column": 52
         }
       ]
@@ -977,7 +977,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 423,
+          "line": 424,
           "column": 27
         }
       ]
@@ -1090,6 +1090,18 @@
         }
       ]
     },
+    "1df4a471a026ee5e": {
+      "source": "用于将同一账号或中转站的模型归入同一渠道，同一地址使用不同 API Key 时请填写不同渠道名称。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorModelEditor.tsx",
+          "line": 196,
+          "column": 15
+        }
+      ]
+    },
     "1f9b46e61efcccb5": {
       "source": "筛选项：{label}，{summary}",
       "kind": "template",
@@ -1112,17 +1124,17 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 164,
+          "line": 222,
           "column": 49
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 166,
+          "line": 224,
           "column": 50
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 169,
+          "line": 227,
           "column": 50
         }
       ]
@@ -1136,7 +1148,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 516,
+          "line": 525,
           "column": 89
         }
       ]
@@ -1282,8 +1294,20 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 159,
+          "line": 218,
           "column": 42
+        }
+      ]
+    },
+    "274e03e9af5a6cc3": {
+      "source": "渠道名称、服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorSettingsPage.tsx",
+          "line": 523,
+          "column": 144
         }
       ]
     },
@@ -1316,7 +1340,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 350,
+          "line": 351,
           "column": 58
         }
       ]
@@ -1347,7 +1371,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 57,
+          "line": 56,
           "column": 43
         }
       ]
@@ -1383,7 +1407,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 358,
+          "line": 387,
           "column": 68
         }
       ]
@@ -1395,12 +1419,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 171,
+          "line": 229,
           "column": 27
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 515,
+          "line": 524,
           "column": 186
         }
       ]
@@ -1429,22 +1453,22 @@
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 647,
+          "line": 678,
           "column": 94
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 695,
+          "line": 726,
           "column": 88
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 455,
+          "line": 456,
           "column": 20
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 486,
+          "line": 495,
           "column": 76
         },
         {
@@ -1516,7 +1540,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 454,
+          "line": 455,
           "column": 14
         }
       ]
@@ -1542,7 +1566,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 475,
+          "line": 484,
           "column": 44
         }
       ]
@@ -1571,7 +1595,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 160,
+          "line": 219,
           "column": 42
         }
       ]
@@ -1585,7 +1609,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 529,
+          "line": 538,
           "column": 70
         }
       ]
@@ -1650,12 +1674,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 650,
+          "line": 681,
           "column": 104
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 486,
+          "line": 495,
           "column": 99
         },
         {
@@ -1713,7 +1737,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 422,
+          "line": 423,
           "column": 28
         }
       ]
@@ -1725,12 +1749,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 479,
+          "line": 488,
           "column": 35
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 482,
+          "line": 491,
           "column": 41
         }
       ]
@@ -1797,12 +1821,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 645,
+          "line": 676,
           "column": 74
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 694,
+          "line": 725,
           "column": 81
         }
       ]
@@ -1826,20 +1850,8 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 332,
+          "line": 333,
           "column": 31
-        }
-      ]
-    },
-    "37125ef2e1d707cb": {
-      "source": "服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorSettingsPage.tsx",
-          "line": 514,
-          "column": 123
         }
       ]
     },
@@ -1954,6 +1966,18 @@
           "file": "features/settings/SettingsPage.tsx",
           "line": 343,
           "column": 20
+        }
+      ]
+    },
+    "3a43bbf82887d06d": {
+      "source": "例如：主力中转 / OpenAI 个人账号（可下拉选择已有渠道）",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "features/models/CursorModelEditor.tsx",
+          "line": 201,
+          "column": 24
         }
       ]
     },
@@ -2089,7 +2113,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 433,
+          "line": 434,
           "column": 29
         }
       ]
@@ -2106,7 +2130,7 @@
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 470,
+          "line": 479,
           "column": 80
         },
         {
@@ -2262,7 +2286,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 209,
+          "line": 208,
           "column": 27
         }
       ]
@@ -2403,12 +2427,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 164,
+          "line": 222,
           "column": 25
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 515,
+          "line": 524,
           "column": 34
         }
       ]
@@ -2420,17 +2444,17 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 402,
+          "line": 432,
           "column": 43
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 437,
+          "line": 467,
           "column": 43
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 703
         }
       ]
@@ -2502,7 +2526,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 154,
+          "line": 213,
           "column": 145
         }
       ]
@@ -2526,7 +2550,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 332,
+          "line": 333,
           "column": 15
         }
       ]
@@ -2579,7 +2603,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 328,
+          "line": 357,
           "column": 60
         }
       ]
@@ -2591,7 +2615,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 213,
+          "line": 271,
           "column": 41
         }
       ]
@@ -2661,7 +2685,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 246,
+          "line": 245,
           "column": 13
         }
       ]
@@ -2738,7 +2762,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 315,
+          "line": 316,
           "column": 47
         }
       ]
@@ -2762,12 +2786,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 413,
+          "line": 443,
           "column": 75
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 439,
+          "line": 440,
           "column": 52
         }
       ]
@@ -2791,17 +2815,17 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 166,
+          "line": 224,
           "column": 27
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 169,
+          "line": 227,
           "column": 27
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 515,
+          "line": 524,
           "column": 83
         }
       ]
@@ -2825,8 +2849,8 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 162,
-          "column": 40
+          "line": 220,
+          "column": 69
         }
       ]
     },
@@ -2837,7 +2861,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 350,
+          "line": 351,
           "column": 38
         }
       ]
@@ -2981,7 +3005,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 461,
+          "line": 491,
           "column": 24
         }
       ]
@@ -3177,7 +3201,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 649,
+          "line": 680,
           "column": 72
         },
         {
@@ -3376,12 +3400,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 647,
+          "line": 678,
           "column": 104
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 695,
+          "line": 726,
           "column": 98
         }
       ]
@@ -3504,18 +3528,6 @@
         }
       ]
     },
-    "77f5614f605a9767": {
-      "source": "选填，例如：主力中转",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorModelEditor.tsx",
-          "line": 161,
-          "column": 111
-        }
-      ]
-    },
     "78440a5703a23f17": {
       "source": "切换精简列",
       "kind": "text",
@@ -3619,12 +3631,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 182,
+          "line": 240,
           "column": 16
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 510,
+          "line": 519,
           "column": 67
         }
       ]
@@ -3640,6 +3652,20 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 81,
           "column": 18
+        }
+      ]
+    },
+    "7df90557669fd708": {
+      "source": "{count} 个密钥",
+      "kind": "template",
+      "placeholders": [
+        "count"
+      ],
+      "refs": [
+        {
+          "file": "features/models/CursorModelCards.tsx",
+          "line": 124,
+          "column": 11
         }
       ]
     },
@@ -3674,7 +3700,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 457,
+          "line": 487,
           "column": 42
         }
       ]
@@ -3776,7 +3802,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 244,
+          "line": 243,
           "column": 11
         }
       ]
@@ -3808,7 +3834,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 159,
+          "line": 218,
           "column": 334
         }
       ]
@@ -3849,12 +3875,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 626,
+          "line": 657,
           "column": 70
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 685,
+          "line": 716,
           "column": 64
         },
         {
@@ -3884,7 +3910,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 100,
+          "line": 117,
           "column": 9
         }
       ]
@@ -4005,7 +4031,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 154,
+          "line": 213,
           "column": 115
         }
       ]
@@ -4097,7 +4123,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 298,
+          "line": 323,
           "column": 60
         }
       ]
@@ -4109,7 +4135,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 148,
+          "line": 207,
           "column": 76
         }
       ]
@@ -4147,7 +4173,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 530,
+          "line": 539,
           "column": 87
         }
       ]
@@ -4262,7 +4288,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 486,
+          "line": 495,
           "column": 250
         }
       ]
@@ -4320,7 +4346,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 57,
+          "line": 56,
           "column": 61
         }
       ]
@@ -4437,18 +4463,6 @@
         }
       ]
     },
-    "9bd2f3d6e3e2ca21": {
-      "source": "留空时自动按服务器域名归入同一渠道，同时作为 Cursor 中的分组标签。",
-      "kind": "text",
-      "placeholders": [],
-      "refs": [
-        {
-          "file": "features/models/CursorModelEditor.tsx",
-          "line": 161,
-          "column": 42
-        }
-      ]
-    },
     "9c2dfe51aadb7beb": {
       "source": "Cursor 已接管",
       "kind": "text",
@@ -4478,12 +4492,12 @@
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 170,
+          "line": 228,
           "column": 27
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 170,
+          "line": 228,
           "column": 58
         }
       ]
@@ -4562,7 +4576,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 384,
+          "line": 414,
           "column": 23
         }
       ]
@@ -4667,7 +4681,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 259,
+          "line": 258,
           "column": 22
         }
       ]
@@ -4720,12 +4734,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 432
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 473,
+          "line": 482,
           "column": 201
         },
         {
@@ -4829,7 +4843,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 180,
+          "line": 179,
           "column": 15
         }
       ]
@@ -4884,7 +4898,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 715
         }
       ]
@@ -4908,7 +4922,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 155,
+          "line": 214,
           "column": 61
         }
       ]
@@ -4920,12 +4934,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 617,
+          "line": 648,
           "column": 29
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 618,
+          "line": 649,
           "column": 24
         }
       ]
@@ -4951,7 +4965,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 493,
+          "line": 523,
           "column": 65
         }
       ]
@@ -4973,7 +4987,7 @@
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 160,
+          "line": 219,
           "column": 25
         }
       ]
@@ -5026,8 +5040,8 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 162,
-          "column": 89
+          "line": 220,
+          "column": 118
         }
       ]
     },
@@ -5187,7 +5201,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 446,
+          "line": 476,
           "column": 26
         }
       ]
@@ -5305,7 +5319,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 466,
+          "line": 496,
           "column": 24
         }
       ]
@@ -5357,7 +5371,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 330,
+          "line": 331,
           "column": 24
         }
       ]
@@ -5369,7 +5383,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 470,
+          "line": 479,
           "column": 103
         }
       ]
@@ -5449,7 +5463,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 160,
+          "line": 219,
           "column": 99
         }
       ]
@@ -5476,7 +5490,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 247,
+          "line": 246,
           "column": 13
         }
       ]
@@ -5535,7 +5549,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 355,
+          "line": 356,
           "column": 16
         }
       ]
@@ -5547,12 +5561,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 161,
-          "column": 25
+          "line": 195,
+          "column": 16
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 475,
+          "line": 484,
           "column": 27
         }
       ]
@@ -5681,7 +5695,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 62
         }
       ]
@@ -5693,12 +5707,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 167,
+          "line": 225,
           "column": 27
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 167,
+          "line": 225,
           "column": 58
         }
       ]
@@ -5724,7 +5738,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 331,
+          "line": 332,
           "column": 28
         }
       ]
@@ -5806,7 +5820,7 @@
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 159,
+          "line": 218,
           "column": 25
         },
         {
@@ -5835,7 +5849,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 278,
+          "line": 303,
           "column": 67
         }
       ]
@@ -5922,7 +5936,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 171,
+          "line": 229,
           "column": 50
         }
       ]
@@ -5987,12 +6001,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 154,
+          "line": 213,
           "column": 70
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 478,
+          "line": 487,
           "column": 27
         }
       ]
@@ -6004,7 +6018,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 465,
+          "line": 466,
           "column": 675
         },
         {
@@ -6057,17 +6071,17 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 164,
+          "line": 222,
           "column": 121
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 166,
+          "line": 224,
           "column": 122
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 169,
+          "line": 227,
           "column": 122
         }
       ]
@@ -6079,7 +6093,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 171,
+          "line": 229,
           "column": 137
         }
       ]
@@ -6091,7 +6105,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 463,
+          "line": 464,
           "column": 11
         }
       ]
@@ -6117,7 +6131,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 380,
+          "line": 410,
           "column": 24
         }
       ]
@@ -6167,7 +6181,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 471,
+          "line": 480,
           "column": 47
         }
       ]
@@ -6191,13 +6205,13 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 116,
+          "line": 162,
           "column": 88
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 162,
-          "column": 25
+          "line": 220,
+          "column": 54
         }
       ]
     },
@@ -6288,7 +6302,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 330,
+          "line": 331,
           "column": 74
         }
       ]
@@ -6360,7 +6374,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 696,
+          "line": 727,
           "column": 66
         }
       ]
@@ -6475,12 +6489,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 411,
+          "line": 441,
           "column": 26
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 473,
+          "line": 482,
           "column": 51
         }
       ]
@@ -6492,7 +6506,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 271,
+          "line": 270,
           "column": 26
         }
       ]
@@ -6571,7 +6585,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 154,
+          "line": 213,
           "column": 54
         }
       ]
@@ -6595,12 +6609,12 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 478,
+          "line": 487,
           "column": 45
         },
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 481,
+          "line": 490,
           "column": 42
         }
       ]
@@ -6653,7 +6667,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 457,
+          "line": 487,
           "column": 62
         }
       ]
@@ -6701,12 +6715,12 @@
       "refs": [
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 147,
+          "line": 206,
           "column": 25
         },
         {
           "file": "features/models/CursorModelEditor.tsx",
-          "line": 147,
+          "line": 206,
           "column": 55
         }
       ]
@@ -6744,7 +6758,7 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 291,
+          "line": 316,
           "column": 52
         }
       ]
@@ -6804,7 +6818,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 471,
+          "line": 480,
           "column": 77
         }
       ]
@@ -6866,7 +6880,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 470,
+          "line": 479,
           "column": 53
         }
       ]
@@ -7294,7 +7308,7 @@
       "refs": [
         {
           "file": "features/models/CursorSettingsPage.tsx",
-          "line": 456,
+          "line": 457,
           "column": 21
         }
       ]
@@ -7306,22 +7320,22 @@
       "refs": [
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 315,
+          "line": 340,
           "column": 88
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 315,
+          "line": 340,
           "column": 113
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 345,
+          "line": 374,
           "column": 88
         },
         {
           "file": "features/models/CursorModelCards.tsx",
-          "line": 345,
+          "line": 374,
           "column": 113
         }
       ]

@@ -24,8 +24,10 @@ import styles from "./CursorSettings.module.scss";
 export type CursorModelChannel = {
   key: string;
   label: string;
+  hasCustomName: boolean;
   domain: string;
   baseUrlSummary: string;
+  apiKeySummary: string;
   protocols: string[];
   icon: IconifyIcon;
   models: Model[];
@@ -54,17 +56,27 @@ export function providerDomain(baseUrl: string) {
   }
 }
 
+export function maskApiKey(apiKey: string) {
+  const value = apiKey.trim();
+  if (!value) return "";
+  if (value.length <= 8) return `${value.slice(0, 2)}…${value.slice(-2)}`;
+  return `${value.slice(0, 4)}…${value.slice(-4)}`;
+}
+
 export function channelKeyForModel(model: Model) {
   const custom = model.group_name?.trim();
   if (custom) return `group:${custom.toLowerCase()}`;
-  return `host:${providerDomain(model.base_url)}`;
+  const normalizedUrl = model.base_url.trim().replace(/\/+$/, "").toLowerCase();
+  return `cred:${normalizedUrl}\0${model.api_key.trim()}`;
 }
 
 export function buildModelChannels(models: Model[], defaultModelId: string | null): CursorModelChannel[] {
   const map = new Map<string, {
     key: string;
     label: string;
+    hasCustomName: boolean;
     domains: Set<string>;
+    apiKeys: Set<string>;
     protocols: Set<string>;
     models: Model[];
     hasDefault: boolean;
@@ -73,19 +85,24 @@ export function buildModelChannels(models: Model[], defaultModelId: string | nul
   for (const model of models) {
     const key = channelKeyForModel(model);
     const domain = providerDomain(model.base_url);
-    const label = model.group_name?.trim() || domain;
+    const customName = model.group_name?.trim() || "";
+    const label = customName || domain;
     const protocol = model.type === "anthropic" ? "Anthropic" : "OpenAI";
+    const apiKey = model.api_key.trim();
     const existing = map.get(key);
     if (existing) {
       existing.models.push(model);
       existing.domains.add(domain);
+      if (apiKey) existing.apiKeys.add(apiKey);
       existing.protocols.add(protocol);
       if (model.model_hash === defaultModelId) existing.hasDefault = true;
     } else {
       map.set(key, {
         key,
         label,
+        hasCustomName: Boolean(customName),
         domains: new Set([domain]),
+        apiKeys: new Set(apiKey ? [apiKey] : []),
         protocols: new Set([protocol]),
         models: [model],
         hasDefault: model.model_hash === defaultModelId,
@@ -99,6 +116,12 @@ export function buildModelChannels(models: Model[], defaultModelId: string | nul
     const baseUrlSummary = domainList.length > 1
       ? t("{domain} 等 {count} 个地址", { domain, count: domainList.length })
       : domain;
+    const apiKeyList = [...item.apiKeys];
+    const apiKeySummary = apiKeyList.length === 0
+      ? ""
+      : apiKeyList.length === 1
+        ? maskApiKey(apiKeyList[0])
+        : t("{count} 个密钥", { count: apiKeyList.length });
     const icon = item.protocols.size === 1 && item.protocols.has("Anthropic")
       ? claudeIcon
       : item.protocols.size === 1 && item.protocols.has("OpenAI")
@@ -107,8 +130,10 @@ export function buildModelChannels(models: Model[], defaultModelId: string | nul
     return {
       key: item.key,
       label: item.label,
+      hasCustomName: item.hasCustomName,
       domain,
       baseUrlSummary,
+      apiKeySummary,
       protocols: [...item.protocols],
       icon,
       models: item.models,
@@ -314,7 +339,11 @@ export function CursorModelCards({
                         <span className={styles.channelName}>{channel.label}</span>
                         {channel.hasDefault && <i className={styles.defaultDot} title={t("包含默认模型")} aria-label={t("包含默认模型")} />}
                       </span>
-                      <span className={styles.channelSub}>{channel.domain}</span>
+                      <span className={styles.channelSub}>
+                        {channel.hasCustomName
+                          ? [channel.domain, channel.apiKeySummary].filter(Boolean).join(" · ")
+                          : channel.apiKeySummary || channel.domain}
+                      </span>
                     </span>
                     <span className={styles.channelCount}>{channel.models.length}</span>
                   </button>
@@ -374,6 +403,7 @@ export function CursorModelCards({
               {activeChannel ? (
                 <>
                   <span>{activeChannel.baseUrlSummary}</span>
+                  {activeChannel.apiKeySummary && <span>· Key: {activeChannel.apiKeySummary}</span>}
                   {activeChannel.protocols.length > 0 && <span>· {activeChannel.protocols.join(" / ")}</span>}
                 </>
               ) : activePluginChannel ? (
@@ -602,7 +632,8 @@ function SortableModelList({
         const isDefault = model.model_hash === defaultModelId;
         const testing = testingModelHashes.has(model.model_hash);
         const result = testResults.get(model.model_hash);
-        const channelLabel = model.group_name?.trim() || providerDomain(model.base_url);
+        const channelLabel = model.group_name?.trim()
+          || [providerDomain(model.base_url), maskApiKey(model.api_key)].filter(Boolean).join(" · ");
         return (
           <div
             key={model.model_hash}

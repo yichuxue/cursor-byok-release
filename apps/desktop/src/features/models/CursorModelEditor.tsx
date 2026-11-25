@@ -1,4 +1,4 @@
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import type { ModelInput, ModelType } from "../../shared/api";
 import { defaultCustomHeadersText } from "../../shared/utils/modelDefaults";
 import { modelPresets, presetEndpoint, trimTrailingSlash, type ModelPreset } from "../../shared/utils/modelPresets";
@@ -9,6 +9,7 @@ import { JsonEditor } from "../../shared/ui/JsonEditor";
 import { Combobox, Select, type ComboboxHandle } from "../../shared/ui/Select";
 import { Switch } from "../../shared/ui/Switch";
 import { claudeIcon, openAiIcon } from "../../shared/ui/icons";
+import type { CursorModelChannel } from "./CursorModelCards";
 import { CursorPresetChips } from "./CursorPresetChips";
 import styles from "./CursorSettings.module.scss";
 
@@ -51,8 +52,18 @@ export const emptyCursorModelDraft = (): CursorModelDraft => ({
   anthropicExtraParamsText: "{}",
 });
 
-export function CursorModelEditor({ draft, modelOptions, discovering, onChange, onDiscover }: {
+export function CursorModelEditor({
+  draft,
+  isEditing = false,
+  existingChannels = [],
+  modelOptions,
+  discovering,
+  onChange,
+  onDiscover,
+}: {
   draft: CursorModelDraft;
+  isEditing?: boolean;
+  existingChannels?: CursorModelChannel[];
   modelOptions: string[];
   discovering: boolean;
   onChange: (draft: CursorModelDraft) => void;
@@ -60,6 +71,40 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
 }) {
   const modelCombobox = useRef<ComboboxHandle>(null);
   const setModel = (patch: Partial<ModelInput>) => onChange({ ...draft, model: { ...draft.model, ...patch } });
+  const channelOptions = useMemo(
+    () => [...new Set(existingChannels.filter((channel) => channel.hasCustomName).map((channel) => channel.label))],
+    [existingChannels],
+  );
+  const handleChannelNameChange = (value: string) => {
+    const trimmed = value.trim();
+    const matched = !isEditing && trimmed
+      ? existingChannels.find((channel) => channel.hasCustomName && channel.label.toLowerCase() === trimmed.toLowerCase())
+      : undefined;
+    const template = matched?.models[0];
+    // 新建模型时如果选中已有渠道且当前尚未填写地址和密钥，自动带入该渠道的连接配置
+    if (template && !draft.model.base_url.trim() && !draft.model.api_key.trim()) {
+      onChange({
+        ...draft,
+        providerId: `builtin/${template.type}`,
+        model: {
+          ...draft.model,
+          group_name: value || null,
+          type: template.type,
+          base_url: template.base_url,
+          use_full_url: template.use_full_url,
+          api_key: template.api_key,
+          openai_endpoint: template.openai_endpoint,
+          custom_headers_enabled: template.custom_headers_enabled,
+          custom_headers: { ...template.custom_headers },
+          tooltip_data: draft.model.tooltip_data.trim() ? draft.model.tooltip_data : (template.tooltip_data || matched.label),
+          anthropic_thinking_effort: template.type === "anthropic" ? (template.anthropic_thinking_effort || "xhigh") : null,
+        },
+        customHeadersText: JSON.stringify(template.custom_headers, null, 2),
+      });
+      return;
+    }
+    setModel({ group_name: value || null });
+  };
   const setType = (type: ModelType) => {
     // 切换协议类型时，若当前地址命中某预设的另一协议端点，自动换到该预设对应协议的端点，
     // 避免出现「类型是 Anthropic、URL 却是 OpenAI chat/completions」的错配
@@ -105,6 +150,7 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
       ...draft,
       model: {
         ...draft.model,
+        group_name: sameProvider && draft.model.group_name?.trim() ? draft.model.group_name : preset.name,
         base_url: endpoint.baseUrl,
         use_full_url: endpoint.useFullUrl,
         openai_endpoint: draft.model.type === "openai" ? endpoint.openaiEndpoint : draft.model.openai_endpoint,
@@ -119,7 +165,7 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
           ? { max_completion_tokens: first?.max_output_tokens ?? draft.model.max_completion_tokens }
           : { anthropic_max_tokens: first?.max_output_tokens ?? draft.model.anthropic_max_tokens }),
       },
-      customHeadersText: endpoint.customHeaders ? JSON.stringify(endpoint.customHeaders, null, 2) : draft.customHeadersText,
+      customHeadersText: endpoint?.customHeaders ? JSON.stringify(endpoint.customHeaders, null, 2) : draft.customHeadersText,
     });
   };
   const requestUrlPlaceholder = draft.model.use_full_url
@@ -144,6 +190,19 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
   return <div className={styles.editor}>
     <CursorPresetChips type={draft.model.type} baseUrl={draft.model.base_url} onPick={applyPreset} />
     <div className={styles.grid}>
+      <FormField
+        className={styles.fullWidth}
+        label={t("渠道名称")}
+        hint={t("用于将同一账号或中转站的模型归入同一渠道，同一地址使用不同 API Key 时请填写不同渠道名称。")}
+      >
+        <Combobox
+          value={draft.model.group_name ?? ""}
+          options={channelOptions}
+          placeholder={t("例如：主力中转 / OpenAI 个人账号（可下拉选择已有渠道）")}
+          onChange={handleChannelNameChange}
+        />
+      </FormField>
+
       <FormField label={t("模型类型")}><Select ariaLabel={t("模型类型")} value={draft.providerId} options={providerOptions} onChange={setProvider} /></FormField>
       {draft.model.type === "openai" && <FormField label={t("请求协议")} hint={t("只决定请求与响应的格式，不会改变请求地址。")}> <Select ariaLabel={t("请求协议")} value={draft.model.openai_endpoint} options={[
         { value: "/v1/responses", label: "Responses API" },
@@ -158,8 +217,7 @@ export function CursorModelEditor({ draft, modelOptions, discovering, onChange, 
 
       <FormField label={t("模型名称")} hint={t("可以直接输入模型标识，也可以读取接口返回的模型列表。")}><Combobox ref={modelCombobox} value={draft.model.model_id} options={combinedOptions} placeholder="gpt-5" append={<Button className={styles.discoverButton} disabled={discovering || !canDiscover} onClick={() => void discoverModels()}>{discovering ? t("获取中…") : t("获取模型")}</Button>} onChange={(model_id) => setModel({ model_id, display_name: draft.model.display_name || model_id })} /></FormField>
       <FormField label={t("显示名称")} hint={t("仅用于界面展示，不会改变发送给模型服务的模型名称。")}> <TextInput placeholder={t("例如：主力模型")} value={draft.model.display_name} onChange={(event) => setModel({ display_name: event.target.value })} /></FormField>
-      <FormField label={t("渠道名称")} hint={t("留空时自动按服务器域名归入同一渠道，同时作为 Cursor 中的分组标签。")}> <TextInput placeholder={t("选填，例如：主力中转")} value={draft.model.group_name ?? ""} onChange={(event) => setModel({ group_name: event.target.value.trim() ? event.target.value : null })} /></FormField>
-      <FormField label={t("备注")} hint={t("显示在 Cursor 模型说明中。")}> <TextInput placeholder={t("请输入模型备注")} value={draft.model.tooltip_data} onChange={(event) => setModel({ tooltip_data: event.target.value })} /></FormField>
+      <FormField className={styles.fullWidth} label={t("备注")} hint={t("显示在 Cursor 模型说明中。")}> <TextInput placeholder={t("请输入模型备注")} value={draft.model.tooltip_data} onChange={(event) => setModel({ tooltip_data: event.target.value })} /></FormField>
 
       <FormField label={t("上下文窗口 Token")} hint={t("留空时使用默认值。")}> <TextInput type="number" min={1} step={1} placeholder={t("留空使用默认值")} value={draft.model.context_window_tokens ?? ""} onChange={(event) => setModel({ context_window_tokens: numberValue(event.target.value) })} /></FormField>
       {draft.model.type === "openai" ? <>

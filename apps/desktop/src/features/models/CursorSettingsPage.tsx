@@ -7,7 +7,6 @@ import {
   buildPluginChannels,
   channelKeyForModel,
   CursorModelCards,
-  providerDomain,
   type CursorModelChannel,
 } from "./CursorModelCards";
 import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
@@ -101,7 +100,7 @@ export function CursorSettingsPage() {
     next.model = {
       ...next.model,
       sort_order: models.length + 1,
-      group_name: template.group_name,
+      group_name: template.group_name?.trim() || channel.label,
       type: template.type,
       base_url: template.base_url,
       use_full_url: template.use_full_url,
@@ -297,10 +296,12 @@ export function CursorSettingsPage() {
       }
       await appStore.refresh();
       if (selectedChannelKey === settingsChannel.key) {
-        const nextBaseUrl = base_url || settingsChannel.models[0]?.base_url || "";
+        const sample = settingsChannel.models[0];
+        const nextBaseUrl = (base_url || sample?.base_url || "").trim().replace(/\/+$/, "").toLowerCase();
+        const nextApiKey = (api_key || sample?.api_key || "").trim();
         const nextKey = group_name
           ? `group:${group_name.toLowerCase()}`
-          : `host:${providerDomain(nextBaseUrl)}`;
+          : `cred:${nextBaseUrl}\0${nextApiKey}`;
         setSelectedChannelKey(nextKey);
       }
       setSettingsChannel(null);
@@ -464,7 +465,15 @@ export function CursorSettingsPage() {
     </ConfirmDialog>
     <Modal fullHeight open={draft !== null} title={editing ? t("编辑模型") : t("添加模型")} banner={draft && (editorTesting || editorTestState) ? <CursorModelTestResult state={editorTestState} testing={editorTesting} /> : undefined} busy={cursorBusy || savingAndTesting} onClose={() => { if (editing && editorTesting) void cancelModelTest(editing.model_hash); setDraft(null); setEditing(null); }} onSubmit={() => void save()} submitLabel={t("保存")} secondaryAction={<button type="button" className={controls.secondary} disabled={cursorBusy || savingAndTesting} onClick={() => void (editorTesting && editing ? cancelModelTest(editing.model_hash) : saveAndTest())}>{savingAndTesting ? t("处理中…") : editorTesting ? t("取消测试") : t("保存并测试")}</button>}>
       {draft && (
-        <CursorModelEditor draft={draft} modelOptions={modelOptions} discovering={discovering} onChange={setDraft} onDiscover={discover} />
+        <CursorModelEditor
+          draft={draft}
+          isEditing={editing !== null}
+          existingChannels={channels}
+          modelOptions={modelOptions}
+          discovering={discovering}
+          onChange={setDraft}
+          onDiscover={discover}
+        />
       )}
     </Modal>
     <ConfirmDialog open={caCommand !== null} title={t("安装本地 CA")} cancelLabel={t("关闭")} confirmLabel={t("打开终端")} onCancel={() => setCaCommand(null)} onConfirm={openCaTerminal}>
@@ -511,7 +520,7 @@ function draftInput(draft: CursorModelDraft): ModelInput {
     custom_headers: parseHeaders(draft.customHeadersText),
     anthropic_extra_params: parseObject(draft.anthropicExtraParamsText, t("Anthropic 额外参数")),
   };
-  if (!model.display_name || !model.base_url || !model.api_key || !model.tooltip_data || !model.model_id) throw new Error(t("服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空"));
+  if (!model.group_name || !model.display_name || !model.base_url || !model.api_key || !model.tooltip_data || !model.model_id) throw new Error(t("渠道名称、服务器地址或完整请求 URL、API Key、模型名称、显示名称和备注不能为空"));
   for (const [label, value] of [[t("上下文窗口 Token"), model.context_window_tokens], [t("最大输出 Token"), model.type === "openai" ? model.max_completion_tokens : model.anthropic_max_tokens], [t("思考预算 Token"), model.thinking_budget_tokens]] as const) {
     if (value !== null && (!Number.isSafeInteger(value) || value <= 0)) throw new Error(t("{label} 必须是大于 0 的整数", { label }));
   }
