@@ -20,7 +20,7 @@
 :root {
   --window-header-height: 44px;
   --window-footer-height: 34px;
-  --oa-ui-font: Inter, ui-sans-serif, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+  --oa-ui-font: -apple-system, BlinkMacSystemFont, "SF Pro Text", "Segoe UI", "PingFang SC", "Microsoft YaHei UI", "Microsoft YaHei", sans-serif;
   --oa-code-font: ui-monospace, "SF Mono", Menlo, Monaco, Consolas, monospace;
   --oa-metrics-font: "PingFang-Medium", var(--oa-ui-font);
   --oa-number-font: "HFKos", "PingFang-Medium", var(--oa-ui-font);
@@ -29,7 +29,6 @@
   color: var(--vscode-foreground);
   background: var(--oa-bg-canvas);
   caret-color: var(--vscode-editorCursor-foreground);
-  font-synthesis: none;
   text-rendering: optimizeLegibility;
   -webkit-font-smoothing: antialiased;
 }

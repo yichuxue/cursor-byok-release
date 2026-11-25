@@ -7,9 +7,9 @@
   right: 0;
   left: 0;
   height: var(--window-header-height);
-  background: color-mix(in srgb, var(--oa-bg-canvas) 88%, transparent);
+  background: var(--oa-bg-header);
   backdrop-filter: blur(16px);
-  border-bottom: 1px solid color-mix(in srgb, var(--oa-border-hairline) 72%, transparent);
+  border-bottom: 1px solid var(--oa-border-header);
   -webkit-user-select: none;
   user-select: none;
 }
@@ -35,6 +35,7 @@
 :global([data-platform="windows"]) .uiLayer,
 :global([data-platform="linux"]) .uiLayer {
   grid-template-columns: minmax(138px, 1fr) auto minmax(138px, 1fr);
+  padding-left: 14px;
   padding-right: 0;
 }
 
@@ -78,7 +79,7 @@
   gap: 2px;
   padding: 2px;
   background: var(--oa-bg-capsule);
-  border: 1px solid color-mix(in srgb, var(--oa-border-hairline) 80%, transparent);
+  border: 1px solid var(--oa-border-capsule);
   border-radius: 9px;
 }
 
@@ -149,13 +150,16 @@
 
   :global([data-platform="windows"]) .uiLayer,
   :global([data-platform="linux"]) .uiLayer {
+    padding-left: 14px;
     padding-right: 0;
   }
 
   .navItem {
     padding: 0 9px;
   }
+}
 
+@media (max-width: 720px) {
   .identity span {
     display: none;
   }

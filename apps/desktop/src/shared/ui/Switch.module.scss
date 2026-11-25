@@ -5,7 +5,7 @@
   padding: 0;
   border: 1px solid var(--oa-border-hairline);
   border-radius: 999px;
-  background: color-mix(in srgb, var(--vscode-foreground) 14%, transparent);
+  background: var(--oa-bg-track);
   transition: background-color 160ms ease, border-color 160ms ease;
 
   &[data-checked] {

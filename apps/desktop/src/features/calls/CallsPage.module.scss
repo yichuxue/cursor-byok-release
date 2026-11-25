@@ -65,7 +65,7 @@
   gap: 2px;
   padding: 2px;
   background: var(--oa-bg-capsule);
-  border: 1px solid color-mix(in srgb, var(--oa-border-hairline) 80%, transparent);
+  border: 1px solid var(--oa-border-capsule);
   border-radius: 9px;
 
   button {

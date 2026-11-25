@@ -10,23 +10,24 @@
   --oa-control-radius: 8px;
 }
 
-:root:not([data-platform="macos"]) {
-  --oa-card-radius: 10px;
-  --oa-overlay-radius: 8px;
-  --oa-control-radius: 6px;
-}
-
 :root,
 :root[data-theme="default-dark"] {
   --oa-bg-canvas: #0e1015;
+  --oa-bg-header: rgba(14, 16, 21, 0.88);
+  --oa-border-header: rgba(35, 42, 59, 0.78);
   --oa-bg-surface: #141822;
   --oa-bg-surface-elevated: #1a202d;
   --oa-bg-surface-subtle: rgba(255, 255, 255, 0.03);
   --oa-bg-capsule: rgba(255, 255, 255, 0.045);
+  --oa-border-capsule: rgba(255, 255, 255, 0.08);
   --oa-bg-capsule-active: #232b3e;
   --oa-capsule-active-fg: #eef2f8;
   --oa-capsule-active-border: rgba(255, 255, 255, 0.09);
   --oa-capsule-active-shadow: 0 1px 2px rgba(0, 0, 0, 0.34), inset 0 1px 0 rgba(255, 255, 255, 0.06);
+  --oa-bg-track: rgba(238, 242, 248, 0.14);
+  --oa-bg-progress: rgba(238, 242, 248, 0.1);
+  --oa-bg-code: rgba(238, 242, 248, 0.1);
+  --oa-bg-pre: rgba(238, 242, 248, 0.08);
   --oa-bg-statusbar: #11141c;
   --oa-border-hairline: #232a3b;
   --oa-border-strong: #323c52;
@@ -106,14 +107,21 @@
 
 :root[data-theme="default-light"] {
   --oa-bg-canvas: #f2f4f8;
+  --oa-bg-header: rgba(242, 244, 248, 0.88);
+  --oa-border-header: rgba(226, 232, 240, 0.78);
   --oa-bg-surface: #ffffff;
   --oa-bg-surface-elevated: #f8fafc;
   --oa-bg-surface-subtle: rgba(15, 23, 42, 0.025);
   --oa-bg-capsule: rgba(15, 23, 42, 0.055);
+  --oa-border-capsule: rgba(15, 23, 42, 0.06);
   --oa-bg-capsule-active: #ffffff;
   --oa-capsule-active-fg: #0f172a;
   --oa-capsule-active-border: rgba(15, 23, 42, 0.08);
   --oa-capsule-active-shadow: 0 1px 3px rgba(15, 23, 42, 0.08), 0 1px 1px rgba(15, 23, 42, 0.04);
+  --oa-bg-track: rgba(15, 23, 42, 0.14);
+  --oa-bg-progress: rgba(15, 23, 42, 0.1);
+  --oa-bg-code: rgba(15, 23, 42, 0.08);
+  --oa-bg-pre: rgba(15, 23, 42, 0.06);
   --oa-bg-statusbar: #f8fafc;
   --oa-border-hairline: #e2e8f0;
   --oa-border-strong: #cbd5e1;
