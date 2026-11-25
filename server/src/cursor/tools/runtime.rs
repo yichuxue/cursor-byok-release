@@ -9,11 +9,15 @@ use std::{
 
 use tokio::sync::Mutex;
 
-use crate::{cursor::protocol::proto::agent::v1 as pb, model::ToolCall, Error, Result};
+use crate::{
+    cursor::protocol::proto::agent::v1 as pb,
+    model::{ModelSpec, ToolCall},
+    Error, Result,
+};
 
 use super::{
     edit::EditWrite,
-    subagent_models::{self, ByokModel},
+    subagent_models::{self, ByokModel, SubagentModelRegistry},
 };
 
 #[derive(Clone, Default)]
@@ -47,6 +51,7 @@ pub struct ExecContext {
     pub root_conversation_id: String,
     pub default_subagent_model: String,
     pub subagent_model: Option<SubagentModel>,
+    pub subagent_models: SubagentModelRegistry,
     pub byok_models: Vec<ByokModel>,
     pub allow_subagents: bool,
     pub subagents_disabled: bool,
@@ -65,7 +70,7 @@ pub struct McpRoute {
 
 #[derive(Clone, Debug)]
 pub enum SubagentModel {
-    Model(String),
+    Model(ModelSpec),
     Disabled,
 }
 
@@ -97,15 +102,18 @@ impl ExecContext {
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|model| !model.is_empty() && *model != "inherit");
-        let model = match (explicit, &self.subagent_model) {
-            (Some(requested), _) => {
-                subagent_models::resolve(&self.byok_models, requested)?.to_string()
+        let (model, remembered_variant) = match (explicit, &self.subagent_model) {
+            (Some(requested), _) => (
+                subagent_models::resolve(&self.byok_models, requested)?.to_string(),
+                None,
+            ),
+            (None, Some(SubagentModel::Model(selection))) => {
+                (selection.model_id.clone(), Some(selection))
             }
-            (None, Some(SubagentModel::Model(model))) => model.clone(),
             (None, Some(SubagentModel::Disabled)) => {
                 unreachable!("disabled Task returned above")
             }
-            (None, None) => self.default_subagent_model.clone(),
+            (None, None) => (self.default_subagent_model.clone(), None),
         };
         if model.is_empty() {
             return Err(Error::Protocol(format!(
@@ -118,6 +126,13 @@ impl ExecContext {
             .as_object_mut()
             .expect("Task arguments were validated")
             .insert("model".into(), serde_json::Value::String(model));
+        if let Some(selection) = remembered_variant {
+            // The client only receives the model string; keep the selected
+            // context/effort/fast variant for the child run keyed by this Task
+            // call id. Without this the child falls back to saved defaults.
+            self.subagent_models
+                .remember(&call.call_id, selection.clone());
+        }
         Ok(prepared)
     }
 }
@@ -413,7 +428,7 @@ mod tests {
 
     #[test]
     fn explicit_byok_model_overrides_cursor_setting() {
-        let context = context(Some(SubagentModel::Model("grok-x".into())));
+        let context = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
         for requested in [
             "aaaa",
             "gpt-x",
@@ -427,11 +442,12 @@ mod tests {
                 "{requested}"
             );
         }
+        assert!(context.subagent_models.get("call-1").is_none());
     }
 
     #[test]
     fn missing_or_inherit_model_falls_back_to_setting_then_parent() {
-        let with_setting = context(Some(SubagentModel::Model("grok-x".into())));
+        let with_setting = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
         let without_setting = context(None);
         for arguments in [
             serde_json::json!({}),
@@ -445,7 +461,7 @@ mod tests {
 
     #[test]
     fn unknown_explicit_model_passes_through() {
-        let context = context(Some(SubagentModel::Model("grok-x".into())));
+        let context = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
         assert_eq!(
             prepared_model(
                 &context,
@@ -453,6 +469,33 @@ mod tests {
             ),
             "composer-2.5-fast"
         );
+    }
+
+    #[test]
+    fn task_call_remembers_the_selected_variant_for_the_child() {
+        let mut selection = ModelSpec::new("model-hash");
+        selection.context_window_tokens = Some(1_000_000);
+        selection.reasoning.effort = Some("max".into());
+        selection.reasoning.enabled = true;
+        selection.latency = crate::model::ModelLatency::Fast;
+        let context = context(Some(SubagentModel::Model(selection)));
+
+        let prepared = context
+            .prepare_call(&task(serde_json::json!({
+                "prompt": "do work",
+                "description": "work",
+                "subagent_type": "generalPurpose",
+            })))
+            .expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "model-hash");
+        let remembered = context
+            .subagent_models
+            .get("call-1")
+            .expect("variant registered for the child");
+        assert_eq!(remembered.context_window_tokens, Some(1_000_000));
+        assert_eq!(remembered.reasoning.effort.as_deref(), Some("max"));
+        assert_eq!(remembered.latency, crate::model::ModelLatency::Fast);
     }
 
     #[test]

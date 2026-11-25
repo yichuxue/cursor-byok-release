@@ -157,4 +157,44 @@ mod tests {
         assert_eq!(model.latency, ModelLatency::Standard);
         assert!(!model.reasoning.enabled);
     }
+
+    #[test]
+    fn subagent_override_preserves_context_effort_and_fast_parameters() {
+        let request = pb::AgentRunRequest {
+            subagent_model_overrides: vec![pb::SubagentModelOverride {
+                subagent_type: "generalPurpose".into(),
+                selection: Some(pb::subagent_model_override::Selection::Model(
+                    pb::RequestedModel {
+                        model_id: "model-hash".into(),
+                        parameters: vec![
+                            pb::requested_model::ModelParameterValue {
+                                id: "context".into(),
+                                value: "1000000".into(),
+                            },
+                            pb::requested_model::ModelParameterValue {
+                                id: "effort".into(),
+                                value: "max".into(),
+                            },
+                            pb::requested_model::ModelParameterValue {
+                                id: "fast".into(),
+                                value: "true".into(),
+                            },
+                        ],
+                        ..Default::default()
+                    },
+                )),
+            }],
+            ..Default::default()
+        };
+
+        let parsed = overrides(&request).expect("parse overrides");
+        let [(_, SubagentModelOverride::Explicit(spec))] = parsed.as_slice() else {
+            panic!("expected one explicit override, got {parsed:?}");
+        };
+        assert_eq!(spec.model_id, "model-hash");
+        assert_eq!(spec.context_window_tokens, Some(1_000_000));
+        assert_eq!(spec.reasoning.effort.as_deref(), Some("max"));
+        assert!(spec.reasoning.enabled);
+        assert_eq!(spec.latency, ModelLatency::Fast);
+    }
 }

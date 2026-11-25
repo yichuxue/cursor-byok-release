@@ -12,12 +12,12 @@ use crate::{
         services::context_sync::RequestContextSynchronizer,
         tools::{
             runtime::{ExecContext, SubagentModel},
-            subagent_models::ByokModel,
+            subagent_models::{ByokModel, SubagentModelRegistry},
         },
     },
     model::{
-        CanonicalMessage, ContentPart, ConversationId, MessageContent, Origin, PreparedRun,
-        PromptSpec, Role, RunAction, RunId, RunKind,
+        CanonicalMessage, ContentPart, ConversationId, MessageContent, ModelLatency, ModelSpec,
+        Origin, PreparedRun, PromptSpec, Role, RunAction, RunId, RunKind,
     },
     store::{BlobId, Store},
     Error, Result,
@@ -53,6 +53,8 @@ pub(crate) struct PrepareDependencies<'a> {
     pub checkpoint: &'a CheckpointBuilder,
     pub blob_sync: &'a BlobSynchronizer,
     pub context_sync: &'a RequestContextSynchronizer,
+    pub subagent_models: &'a SubagentModelRegistry,
+    pub subagent_model: Option<&'a ModelSpec>,
     pub local_rules_dir: Option<&'a std::path::Path>,
 }
 
@@ -67,6 +69,8 @@ pub(crate) async fn prepare(
         checkpoint,
         blob_sync,
         context_sync,
+        subagent_models,
+        subagent_model,
         local_rules_dir,
     } = dependencies;
     checkpoint
@@ -144,6 +148,9 @@ pub(crate) async fn prepare(
     let mut model = model::requested_model(request)?;
     if let Some(configured_model) = store.model(&model.model_id).await? {
         configured_model.configure(&mut model);
+    }
+    if let Some(selection) = subagent_model {
+        apply_subagent_model(&mut model, selection);
     }
     let dynamic = context::dynamic_mcp(request, &request_context)?;
     let subagent_model_overrides = model::overrides(request)?;
@@ -338,9 +345,10 @@ pub(crate) async fn prepare(
         request,
         &request_context,
         &conversation_id,
-        &model.model_id,
+        &model,
         subagents_disabled,
         &subagent_model_overrides,
+        subagent_models.clone(),
         byok_models,
     );
     Ok((
@@ -594,19 +602,18 @@ fn exec_context(
     request: &pb::AgentRunRequest,
     request_context: &pb::RequestContext,
     conversation_id: &ConversationId,
-    model_id: &str,
+    model: &ModelSpec,
     subagents_disabled: bool,
     overrides: &[(
         crate::model::SubagentKind,
         crate::model::SubagentModelOverride,
     )],
+    subagent_models: SubagentModelRegistry,
     byok_models: Vec<ByokModel>,
 ) -> ExecContext {
     let subagent_model = overrides.first().map(|(_, value)| match value {
-        crate::model::SubagentModelOverride::Explicit(model) => {
-            SubagentModel::Model(model.model_id.clone())
-        }
-        crate::model::SubagentModelOverride::Inherit => SubagentModel::Model(model_id.into()),
+        crate::model::SubagentModelOverride::Explicit(model) => SubagentModel::Model(model.clone()),
+        crate::model::SubagentModelOverride::Inherit => SubagentModel::Model(model.clone()),
         crate::model::SubagentModelOverride::Disabled => SubagentModel::Disabled,
     });
     ExecContext {
@@ -615,8 +622,9 @@ fn exec_context(
             .conversation_group_id
             .clone()
             .unwrap_or_else(|| conversation_id.to_string()),
-        default_subagent_model: model_id.into(),
+        default_subagent_model: model.model_id.clone(),
         subagent_model,
+        subagent_models,
         byok_models,
         allow_subagents: request.subagent_type_name.is_none() && !subagents_disabled,
         subagents_disabled,
@@ -627,5 +635,85 @@ fn exec_context(
             .unwrap_or_default(),
         admin_command_denylist: request_context.admin_command_denylist.clone(),
         mcp_routes: context::meta_mcp_routes(request_context),
+    }
+}
+
+/// Applies the parent Task's selected subagent variant (context window,
+/// reasoning effort, fast mode) onto a child run that Cursor launched with only
+/// the bare model id. Parameters explicitly set on the child request stay
+/// authoritative if the model differs.
+fn apply_subagent_model(model: &mut ModelSpec, selection: &ModelSpec) {
+    if selection.model_id != model.model_id {
+        return;
+    }
+    if let Some(tokens) = selection.context_window_tokens {
+        model.context_window_tokens = Some(tokens);
+    }
+    if selection.reasoning.effort.is_some() {
+        model.reasoning.effort = selection.reasoning.effort.clone();
+        model.reasoning.enabled = true;
+    } else if selection.reasoning.enabled {
+        model.reasoning.enabled = true;
+    }
+    if selection.latency == ModelLatency::Fast {
+        model.latency = ModelLatency::Fast;
+    }
+}
+
+#[cfg(test)]
+mod subagent_model_tests {
+    use super::*;
+
+    #[test]
+    fn applies_selected_context_effort_and_fast_to_matching_child_model() {
+        let mut child = ModelSpec::new("model-hash");
+        child.context_window_tokens = Some(256_000);
+        child.reasoning.effort = Some("high".into());
+        child.reasoning.enabled = true;
+
+        let mut selection = ModelSpec::new("model-hash");
+        selection.context_window_tokens = Some(1_000_000);
+        selection.reasoning.effort = Some("max".into());
+        selection.reasoning.enabled = true;
+        selection.latency = ModelLatency::Fast;
+
+        apply_subagent_model(&mut child, &selection);
+
+        assert_eq!(child.context_window_tokens, Some(1_000_000));
+        assert_eq!(child.reasoning.effort.as_deref(), Some("max"));
+        assert!(child.reasoning.enabled);
+        assert_eq!(child.latency, ModelLatency::Fast);
+    }
+
+    #[test]
+    fn keeps_configured_defaults_when_variant_has_no_override_for_a_field() {
+        let mut child = ModelSpec::new("model-hash");
+        child.context_window_tokens = Some(256_000);
+        child.reasoning.effort = Some("high".into());
+        child.reasoning.enabled = true;
+
+        let mut selection = ModelSpec::new("model-hash");
+        selection.context_window_tokens = Some(1_000_000);
+
+        apply_subagent_model(&mut child, &selection);
+
+        assert_eq!(child.context_window_tokens, Some(1_000_000));
+        assert_eq!(child.reasoning.effort.as_deref(), Some("high"));
+        assert_eq!(child.latency, ModelLatency::Standard);
+    }
+
+    #[test]
+    fn ignores_selection_for_a_different_model() {
+        let mut child = ModelSpec::new("child-hash");
+        child.context_window_tokens = Some(256_000);
+
+        let mut selection = ModelSpec::new("other-hash");
+        selection.context_window_tokens = Some(1_000_000);
+        selection.latency = ModelLatency::Fast;
+
+        apply_subagent_model(&mut child, &selection);
+
+        assert_eq!(child.context_window_tokens, Some(256_000));
+        assert_eq!(child.latency, ModelLatency::Standard);
     }
 }

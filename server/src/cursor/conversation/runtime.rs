@@ -630,6 +630,9 @@ fn spawn_run_request(
             return;
         }
 
+        let subagent_model = handle
+            .parent()
+            .and_then(|parent| dependencies.subagent_models.get(&parent.tool_call_id));
         let mut checkpoint = CheckpointBuilder::new(
             dependencies.store.clone(),
             blob_sync.clone(),
@@ -648,6 +651,8 @@ fn spawn_run_request(
                     checkpoint: &checkpoint,
                     blob_sync: &blob_sync,
                     context_sync: &context_sync,
+                    subagent_models: &dependencies.subagent_models,
+                    subagent_model: subagent_model.as_ref(),
                     local_rules_dir: dependencies.local_rules_dir.as_deref(),
                 },
             ) => prepared,
