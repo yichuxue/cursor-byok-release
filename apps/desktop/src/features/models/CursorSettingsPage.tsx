@@ -1,8 +1,15 @@
-import { useCallback, useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import { api, configuredPluginModels, type Model, type ModelInput } from "../../shared/api";
 import { CursorCaGate, CursorCaProvider, CursorModelGate, CursorModelProvider } from "./CursorGates";
-import { CursorModelCards, cursorModelGroups, type CursorModelGroup, type CursorModelGrouping } from "./CursorModelCards";
+import {
+  buildModelChannels,
+  buildPluginChannels,
+  channelKeyForModel,
+  CursorModelCards,
+  providerDomain,
+  type CursorModelChannel,
+} from "./CursorModelCards";
 import { CursorModelEditor, emptyCursorModelDraft, type CursorModelDraft } from "./CursorModelEditor";
 import { CursorModelTestResult, type CursorModelTestState } from "./CursorModelTestResult";
 import styles from "./CursorSettings.module.scss";
@@ -16,7 +23,7 @@ import { Icon } from "../../shared/ui/Icon";
 import { Modal } from "../../shared/ui/Modal";
 import { Switch } from "../../shared/ui/Switch";
 import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
-import { addIcon } from "../../shared/ui/icons";
+import { addIcon, searchIcon } from "../../shared/ui/icons";
 import { useMessage } from "../../shared/ui/message";
 import { PageActions } from "../../shell/PageActions";
 import { appStore, useAppStore } from "../../shared/store/appStore";
@@ -37,25 +44,24 @@ export function CursorSettingsPage() {
   const [modelTestResults, setModelTestResults] = useState<Map<string, CursorModelTestState>>(() => new Map());
   const [savingAndTesting, setSavingAndTesting] = useState(false);
   const [batchTesting, setBatchTesting] = useState(false);
-  const [grouping, setGrouping] = useState<CursorModelGrouping>("flat");
-  const [settingsGroup, setSettingsGroup] = useState<CursorModelGroup | null>(null);
-  const [groupNameDraft, setGroupNameDraft] = useState("");
-  const [groupBaseUrlDraft, setGroupBaseUrlDraft] = useState("");
-  const [groupApiKeyDraft, setGroupApiKeyDraft] = useState("");
-  const [groupSettingsBusy, setGroupSettingsBusy] = useState(false);
+  const [selectedChannelKey, setSelectedChannelKey] = useState<string>("all");
+  const [searchQuery, setSearchQuery] = useState("");
+  const [settingsChannel, setSettingsChannel] = useState<CursorModelChannel | null>(null);
+  const [channelNameDraft, setChannelNameDraft] = useState("");
+  const [channelBaseUrlDraft, setChannelBaseUrlDraft] = useState("");
+  const [channelApiKeyDraft, setChannelApiKeyDraft] = useState("");
+  const [channelSettingsBusy, setChannelSettingsBusy] = useState(false);
   const activeModelTests = useRef(new Map<string, { testId: string; controller: AbortController; cancelling: boolean }>());
   const caReady = cursorHarness?.ca === "ready";
   const cursorTakenOver = cursorHarness?.settings_applied ?? false;
   const takeoverLabel = cursorTakenOver ? t("关闭接管Cursor") : t("开启接管Cursor");
-  const pluginModels = configuredPluginModels(plugins);
-  const testTargets = [
+  const pluginModels = useMemo(() => configuredPluginModels(plugins), [plugins]);
+  const channels = useMemo(() => buildModelChannels(models, defaultModelId), [defaultModelId, models]);
+  const pluginChannels = useMemo(() => buildPluginChannels(pluginModels, defaultModelId), [defaultModelId, pluginModels]);
+  const testTargets = useMemo(() => [
     ...models.map((model) => ({ model_hash: model.model_hash, display_name: model.display_name })),
     ...pluginModels.map((model) => ({ model_hash: model.id, display_name: model.displayName })),
-  ];
-  const providerGroups = cursorModelGroups(models, "provider");
-  const typeGroups = cursorModelGroups(models, "type");
-  const canGroupByProvider = providerGroups.length > 1;
-  const canGroupByType = typeGroups.length > 1;
+  ], [models, pluginModels]);
   const defaultModelName = defaultModelId
     ? models.find((m) => m.model_hash === defaultModelId)?.display_name
       ?? pluginModels.find((m) => m.id === defaultModelId)?.displayName
@@ -63,10 +69,11 @@ export function CursorSettingsPage() {
     : null;
 
   useEffect(() => {
-    if ((grouping === "provider" && !canGroupByProvider) || (grouping === "type" && !canGroupByType)) {
-      setGrouping("flat");
-    }
-  }, [canGroupByProvider, canGroupByType, grouping]);
+    if (selectedChannelKey === "all") return;
+    const exists = channels.some((item) => item.key === selectedChannelKey)
+      || pluginChannels.some((item) => item.key === selectedChannelKey);
+    if (!exists) setSelectedChannelKey("all");
+  }, [channels, pluginChannels, selectedChannelKey]);
 
   useEffect(() => {
     if (caCommand) void api.copyCursorText(caCommand);
@@ -79,6 +86,33 @@ export function CursorSettingsPage() {
   const openNew = () => {
     const next = emptyCursorModelDraft();
     next.model.sort_order = models.length + 1;
+    setEditing(null);
+    setModelOptions([]);
+    setDraft(next);
+  };
+  const openNewInChannel = (channel: CursorModelChannel) => {
+    const template = channel.models[0];
+    if (!template) {
+      openNew();
+      return;
+    }
+    const next = emptyCursorModelDraft();
+    next.providerId = `builtin/${template.type}`;
+    next.model = {
+      ...next.model,
+      sort_order: models.length + 1,
+      group_name: template.group_name,
+      type: template.type,
+      base_url: template.base_url,
+      use_full_url: template.use_full_url,
+      api_key: template.api_key,
+      tooltip_data: template.tooltip_data || channel.label,
+      openai_endpoint: template.openai_endpoint,
+      custom_headers_enabled: template.custom_headers_enabled,
+      custom_headers: { ...template.custom_headers },
+      anthropic_thinking_effort: template.type === "anthropic" ? (template.anthropic_thinking_effort || "xhigh") : null,
+    };
+    next.customHeadersText = JSON.stringify(template.custom_headers, null, 2);
     setEditing(null);
     setModelOptions([]);
     setDraft(next);
@@ -119,7 +153,11 @@ export function CursorSettingsPage() {
     if (!draft) return null;
     const input = draftInput(draft);
     if (editing) return appStore.updateCursorModel(editing.model_hash, input);
-    return (await appStore.createModels([input]))?.[0] ?? null;
+    const created = (await appStore.createModels([input]))?.[0] ?? null;
+    if (created && selectedChannelKey !== "all") {
+      setSelectedChannelKey(channelKeyForModel(created));
+    }
+    return created;
   };
   const save = async () => {
     try {
@@ -142,8 +180,11 @@ export function CursorSettingsPage() {
       message(t("取消测试失败：{error}", { error: errorText(cause) }), { duration: 5000 });
     }
   };
+  const cancelModelTests = async (modelHashes: string[]) => {
+    await Promise.all(modelHashes.map((modelHash) => cancelModelTest(modelHash)));
+  };
   const cancelAllModelTests = async () => {
-    await Promise.all([...activeModelTests.current.keys()].map((modelHash) => cancelModelTest(modelHash)));
+    await cancelModelTests([...activeModelTests.current.keys()]);
   };
   const testModel = async (model: { model_hash: string; display_name: string }, notify = true): Promise<"success" | "failure" | "cancelled"> => {
     if (activeModelTests.current.has(model.model_hash)) {
@@ -191,23 +232,27 @@ export function CursorSettingsPage() {
     await testModel(saved);
     await appStore.refresh();
   };
-  const testAllModels = async () => {
-    if (!testTargets.length || batchTesting) return;
-    setBatchTesting(true);
+  const testBatchModels = async (targets: Array<{ model_hash: string; display_name: string }>, trackGlobal: boolean) => {
+    if (!targets.length) return;
+    if (trackGlobal) setBatchTesting(true);
     try {
-      const results = await Promise.all(testTargets.map((model) => testModel(model, false)));
+      const results = await Promise.all(targets.map((model) => testModel(model, false)));
       const successful = results.filter((result) => result === "success").length;
       const failed = results.filter((result) => result === "failure").length;
       const cancelled = results.filter((result) => result === "cancelled").length;
       message(cancelled > 0
         ? t("连通性测试已取消：成功 {successful}，失败 {failed}", { successful, failed })
         : failed === 0
-          ? t("全部 {count} 个模型连通性测试成功", { count: testTargets.length })
+          ? t("全部 {count} 个模型连通性测试成功", { count: targets.length })
           : t("连通性测试完成：成功 {successful}，失败 {failed}", { successful, failed }),
       { duration: failed === 0 && cancelled === 0 ? 2400 : 5000 });
     } finally {
-      setBatchTesting(false);
+      if (trackGlobal) setBatchTesting(false);
     }
+  };
+  const testAllModels = async () => {
+    if (!testTargets.length || batchTesting) return;
+    await testBatchModels(testTargets, true);
   };
   const duplicateModel = async (model: Model) => {
     const names = new Set(models.map((item) => item.display_name));
@@ -225,20 +270,20 @@ export function CursorSettingsPage() {
     }]);
     if (created) message(t("模型已复制"));
   };
-  const openGroupSettings = (group: CursorModelGroup) => {
-    setGroupNameDraft(group.models.find((model) => model.group_name?.trim())?.group_name?.trim() ?? "");
-    setGroupBaseUrlDraft(sharedValue(group.models.map((model) => model.base_url)) ?? "");
-    setGroupApiKeyDraft(sharedValue(group.models.map((model) => model.api_key)) ?? "");
-    setSettingsGroup(group);
+  const openChannelSettings = (channel: CursorModelChannel) => {
+    setChannelNameDraft(channel.models.find((model) => model.group_name?.trim())?.group_name?.trim() ?? "");
+    setChannelBaseUrlDraft(sharedValue(channel.models.map((model) => model.base_url)) ?? "");
+    setChannelApiKeyDraft(sharedValue(channel.models.map((model) => model.api_key)) ?? "");
+    setSettingsChannel(channel);
   };
-  const saveGroupSettings = async () => {
-    if (!settingsGroup) return;
-    const group_name = groupNameDraft.trim() || null;
-    const base_url = groupBaseUrlDraft.trim();
-    const api_key = groupApiKeyDraft.trim();
-    setGroupSettingsBusy(true);
+  const saveChannelSettings = async () => {
+    if (!settingsChannel) return;
+    const group_name = channelNameDraft.trim() || null;
+    const base_url = channelBaseUrlDraft.trim();
+    const api_key = channelApiKeyDraft.trim();
+    setChannelSettingsBusy(true);
     try {
-      for (const model of settingsGroup.models) {
+      for (const model of settingsChannel.models) {
         const input: ModelInput = {
           ...modelInput(model),
           group_name,
@@ -251,11 +296,18 @@ export function CursorSettingsPage() {
         await api.updateModel(model.model_hash, input);
       }
       await appStore.refresh();
-      setSettingsGroup(null);
+      if (selectedChannelKey === settingsChannel.key) {
+        const nextBaseUrl = base_url || settingsChannel.models[0]?.base_url || "";
+        const nextKey = group_name
+          ? `group:${group_name.toLowerCase()}`
+          : `host:${providerDomain(nextBaseUrl)}`;
+        setSelectedChannelKey(nextKey);
+      }
+      setSettingsChannel(null);
     } catch (cause) {
       message(errorText(cause));
     } finally {
-      setGroupSettingsBusy(false);
+      setChannelSettingsBusy(false);
     }
   };
   const reorderModels = useCallback(async (modelHashes: string[]) => {
@@ -263,25 +315,6 @@ export function CursorSettingsPage() {
       message(appStore.getSnapshot().error || t("排序失败"));
     }
   }, [message]);
-
-  const list = <CursorModelCards
-    models={models}
-    pluginModels={pluginModels}
-    grouping={grouping}
-    disabled={cursorBusy}
-    defaultModelId={defaultModelId}
-    testingModelHashes={testingModelHashes}
-    testResults={modelTestResults}
-    onTest={(model) => void testModel(model)}
-    onEdit={openEdit}
-    onDuplicate={(model) => void duplicateModel(model)}
-    onDelete={setDeleting}
-    onTestPluginModel={(model) => void testModel({ model_hash: model.id, display_name: model.displayName })}
-    onPluginSettings={() => navigate("/plugins")}
-    onSetDefault={(modelId) => void appStore.setDefaultModel(modelId)}
-    onReorder={reorderModels}
-    onGroupSettings={openGroupSettings}
-  />;
 
   const refreshCa = async () => {
     await appStore.refresh();
@@ -318,14 +351,43 @@ export function CursorSettingsPage() {
           <span>{takeoverMetaParts}</span>
         </div>
       </div>
-      {testTargets.length > 0 && (canGroupByProvider || canGroupByType) && (
-        <div className={styles.viewSegments} role="group" aria-label={t("视图分组")}>
-          <button type="button" aria-pressed={grouping === "flat"} onClick={() => setGrouping("flat")}>{t("默认平铺")}</button>
-          {canGroupByProvider && <button type="button" aria-pressed={grouping === "provider"} onClick={() => setGrouping("provider")}>{t("按供应商")}</button>}
-          {canGroupByType && <button type="button" aria-pressed={grouping === "type"} onClick={() => setGrouping("type")}>{t("按类型")}</button>}
-        </div>
-      )}
+      <div className={styles.takeoverSummary}>
+        <span>{t("{channels} 个渠道 · {models} 个模型", {
+          channels: channels.length + pluginChannels.length,
+          models: testTargets.length,
+        })}</span>
+      </div>
     </Card>
+  );
+
+  const workbench = (
+    <CursorModelCards
+      models={models}
+      pluginModels={pluginModels}
+      channels={channels}
+      pluginChannels={pluginChannels}
+      selectedKey={selectedChannelKey}
+      searchQuery={searchQuery}
+      disabled={cursorBusy}
+      caReady={caReady}
+      defaultModelId={defaultModelId}
+      testingModelHashes={testingModelHashes}
+      testResults={modelTestResults}
+      onSelectChannel={setSelectedChannelKey}
+      onClearSearch={() => setSearchQuery("")}
+      onAddInChannel={openNewInChannel}
+      onChannelSettings={openChannelSettings}
+      onTestChannel={(targets) => void testBatchModels(targets, false)}
+      onCancelChannelTests={(hashes) => void cancelModelTests(hashes)}
+      onTest={(model) => void testModel(model)}
+      onEdit={openEdit}
+      onDuplicate={(model) => void duplicateModel(model)}
+      onDelete={setDeleting}
+      onTestPluginModel={(model) => void testModel({ model_hash: model.id, display_name: model.displayName })}
+      onPluginSettings={() => navigate("/plugins")}
+      onSetDefault={(modelId) => void appStore.setDefaultModel(modelId)}
+      onReorder={reorderModels}
+    />
   );
 
   const content = (
@@ -334,7 +396,11 @@ export function CursorSettingsPage() {
       <CursorCaProvider>
         <CursorCaGate busy={cursorBusy} waitingForRefresh={waitingForCaRefresh} onInitialize={() => void initializeCa()} onRefresh={() => void refreshCa()}>
           <LegacyModelImport>{({ busy: importingLegacyModels, previewing, open }) =>
-            <CursorModelProvider><CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>{list}</CursorModelGate></CursorModelProvider>
+            <CursorModelProvider>
+              <CursorModelGate busy={cursorBusy || importingLegacyModels} previewingImport={previewing} onAdd={openNew} onImport={open}>
+                {workbench}
+              </CursorModelGate>
+            </CursorModelProvider>
           }</LegacyModelImport>
         </CursorCaGate>
       </CursorCaProvider>
@@ -343,23 +409,30 @@ export function CursorSettingsPage() {
 
   const editorTestState = editing ? modelTestResults.get(editing.model_hash) : undefined;
   const editorTesting = Boolean(editing && testingModelHashes.has(editing.model_hash));
-  const activeGroups = grouping === "provider" ? providerGroups : typeGroups;
-  const pluginSectionHeight = pluginModels.length > 0 ? 60 + pluginModels.length * 56 : 0;
-  const estimatedModelHeight = 96 + (grouping === "flat"
-    ? Math.max(380, Math.ceil(models.length / 3) * 204 + pluginSectionHeight)
-    : Math.max(380, activeGroups.reduce((height, group) => height + 60 + group.models.length * 56, 0) + Math.max(0, activeGroups.length - 1) * 20 + pluginSectionHeight));
 
   return <>
     <PageActions position="left">
       {testTargets.length > 0 && (
-        <button
-          type="button"
-          className={controls.secondary}
-          disabled={cursorBusy || (!batchTesting && testingModelHashes.size > 0)}
-          onClick={() => void (batchTesting ? cancelAllModelTests() : testAllModels())}
-        >
-          {batchTesting ? t("取消全部测试") : t("一键测试")}
-        </button>
+        <>
+          <label className={styles.searchField}>
+            <Icon icon={searchIcon} size="1em" className={styles.searchIcon} />
+            <input
+              type="search"
+              value={searchQuery}
+              placeholder={t("搜索模型 / 渠道…")}
+              aria-label={t("搜索模型或渠道")}
+              onChange={(event) => setSearchQuery(event.target.value)}
+            />
+          </label>
+          <button
+            type="button"
+            className={controls.secondary}
+            disabled={cursorBusy || (!batchTesting && testingModelHashes.size > 0)}
+            onClick={() => void (batchTesting ? cancelAllModelTests() : testAllModels())}
+          >
+            {batchTesting ? t("取消全部测试") : t("一键测试")}
+          </button>
+        </>
       )}
     </PageActions>
     <PageActions>
@@ -375,7 +448,7 @@ export function CursorSettingsPage() {
         </button>
       </TooltipTrigger>
     </PageActions>
-    <PageContent title={t("Cursor 模型")} sections={[{ key: "cursor-settings", estimatedHeight: estimatedModelHeight, content }]} />
+    <PageContent fixed title={t("Cursor 模型")} contentClassName={styles.pageContent} sections={[{ key: "cursor-settings", estimatedHeight: 640, content }]} />
     <ConfirmDialog
       open={confirmDisableTakeover}
       title={t("关闭接管Cursor？")}
@@ -390,23 +463,23 @@ export function CursorSettingsPage() {
       <p>{t("关闭后将移除 Cursor 本地代理配置。如果你需要登陆官方账号，通常不需要关闭操作，推荐直接登陆你的账号即可(byok模型与官方账号的模型已支持无缝衔接)，是否继续关闭并清理代理？")}</p>
     </ConfirmDialog>
     <Modal fullHeight open={draft !== null} title={editing ? t("编辑模型") : t("添加模型")} banner={draft && (editorTesting || editorTestState) ? <CursorModelTestResult state={editorTestState} testing={editorTesting} /> : undefined} busy={cursorBusy || savingAndTesting} onClose={() => { if (editing && editorTesting) void cancelModelTest(editing.model_hash); setDraft(null); setEditing(null); }} onSubmit={() => void save()} submitLabel={t("保存")} secondaryAction={<button type="button" className={controls.secondary} disabled={cursorBusy || savingAndTesting} onClick={() => void (editorTesting && editing ? cancelModelTest(editing.model_hash) : saveAndTest())}>{savingAndTesting ? t("处理中…") : editorTesting ? t("取消测试") : t("保存并测试")}</button>}>
-      {draft && <>
+      {draft && (
         <CursorModelEditor draft={draft} modelOptions={modelOptions} discovering={discovering} onChange={setDraft} onDiscover={discover} />
-      </>}
+      )}
     </Modal>
     <ConfirmDialog open={caCommand !== null} title={t("安装本地 CA")} cancelLabel={t("关闭")} confirmLabel={t("打开终端")} onCancel={() => setCaCommand(null)} onConfirm={openCaTerminal}>
       <div className={styles.editor}><strong>{t("需要授权安装证书")}</strong><span>{t("安装命令已自动复制。点击“打开终端”，将命令粘贴到终端中执行，并按提示输入密码。")}</span><pre className={styles.command}>{caCommand}</pre></div>
     </ConfirmDialog>
-    <Modal open={settingsGroup !== null} title={t("分组设置")} busy={groupSettingsBusy || cursorBusy} onClose={() => setSettingsGroup(null)} onSubmit={() => void saveGroupSettings()} submitLabel={t("保存")}>
-      {settingsGroup && <div className={styles.editor}>
-        <FormField label={t("分组名称")} hint={t("应用于该分组下的全部模型，并作为 Cursor 模型选择器中的徽章标签；清空则恢复显示服务器域名。")}>
-          <TextInput placeholder={settingsGroup.key} value={groupNameDraft} onChange={(event) => setGroupNameDraft(event.target.value)} />
+    <Modal open={settingsChannel !== null} title={t("渠道设置")} busy={channelSettingsBusy || cursorBusy} onClose={() => setSettingsChannel(null)} onSubmit={() => void saveChannelSettings()} submitLabel={t("保存")}>
+      {settingsChannel && <div className={styles.editor}>
+        <FormField label={t("渠道名称")} hint={t("应用于该渠道下的全部模型，并作为 Cursor 模型选择器中的徽章标签；清空则恢复显示服务器域名。")}>
+          <TextInput placeholder={settingsChannel.domain} value={channelNameDraft} onChange={(event) => setChannelNameDraft(event.target.value)} />
         </FormField>
-        <FormField label={t("服务器地址")} hint={t("修改后应用于该分组下的全部模型；留空保持各模型现有配置不变。")}>
-          <TextInput placeholder={t("留空保持不变")} value={groupBaseUrlDraft} onChange={(event) => setGroupBaseUrlDraft(event.target.value)} />
+        <FormField label={t("服务器地址")} hint={t("修改后应用于该渠道下的全部模型；留空保持各模型现有配置不变。")}>
+          <TextInput placeholder={t("留空保持不变")} value={channelBaseUrlDraft} onChange={(event) => setChannelBaseUrlDraft(event.target.value)} />
         </FormField>
-        <FormField label="API Key" hint={t("修改后应用于该分组下的全部模型；留空保持各模型现有配置不变。")}>
-          <SecretTextInput placeholder={t("留空保持不变")} autoComplete="off" value={groupApiKeyDraft} onChange={(event) => setGroupApiKeyDraft(event.target.value)} />
+        <FormField label="API Key" hint={t("修改后应用于该渠道下的全部模型；留空保持各模型现有配置不变。")}>
+          <SecretTextInput placeholder={t("留空保持不变")} autoComplete="off" value={channelApiKeyDraft} onChange={(event) => setChannelApiKeyDraft(event.target.value)} />
         </FormField>
       </div>}
     </Modal>
@@ -428,6 +501,7 @@ function sharedValue(values: string[]): string | null {
 function draftInput(draft: CursorModelDraft): ModelInput {
   const model = {
     ...draft.model,
+    group_name: draft.model.group_name?.trim() || null,
     display_name: draft.model.display_name.trim(),
     base_url: draft.model.base_url.trim(),
     api_key: draft.model.api_key.trim(),

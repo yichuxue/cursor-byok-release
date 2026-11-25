@@ -1,10 +1,6 @@
 import type { LlmCall } from "../../shared/api";
 import { formatCompactInteger } from "../../shared/utils/numberFormat";
-import controls from "../../shared/ui/Controls.module.scss";
 import { DataTable, type DataTableColumn } from "../../shared/ui/DataTable";
-import { Icon } from "../../shared/ui/Icon";
-import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
-import { externalLinkIcon } from "../../shared/ui/icons";
 import styles from "./CallTable.module.scss";
 
 export type CallTableDensity = "compact" | "full";
@@ -42,13 +38,11 @@ export function CallTable({
   density = "compact",
   selectedCallId,
   onSelect,
-  onOpenExternal,
 }: {
   calls: LlmCall[];
   density?: CallTableDensity;
   selectedCallId?: string | null;
   onSelect: (call: LlmCall) => void;
-  onOpenExternal: (call: LlmCall) => void;
 }) {
   const statusColumn: DataTableColumn<LlmCall> = {
     key: "status",
@@ -62,27 +56,6 @@ export function CallTable({
         </span>
       );
     },
-  };
-
-  const actionColumn: DataTableColumn<LlmCall> = {
-    key: "actions",
-    header: t("操作"),
-    sticky: "right",
-    render: (call) => (
-      <TooltipTrigger label={t("在浏览器中打开")}>
-        <button
-          type="button"
-          className={controls.iconButton}
-          aria-label={t("在浏览器中打开")}
-          onClick={(event) => {
-            event.stopPropagation();
-            onOpenExternal(call);
-          }}
-        >
-          <Icon icon={externalLinkIcon} size="1.05em" />
-        </button>
-      </TooltipTrigger>
-    ),
   };
 
   const compactColumns: DataTableColumn<LlmCall>[] = [
@@ -129,7 +102,6 @@ export function CallTable({
       render: (call) => call.total_tokens == null ? "-" : formatCompactInteger(call.total_tokens),
       title: (call) => call.total_tokens == null ? undefined : String(call.total_tokens),
     },
-    actionColumn,
   ];
 
   const fullColumns: DataTableColumn<LlmCall>[] = [
@@ -197,7 +169,6 @@ export function CallTable({
     { key: "run_id", header: "Run ID", className: styles.monoCell, render: (call) => call.run_id, title: (call) => call.run_id },
     { key: "conversation_id", header: "Conversation ID", className: styles.monoCell, render: (call) => call.conversation_id, title: (call) => call.conversation_id },
     { key: "call_index", header: "Call Index", className: styles.monoCell, render: (call) => call.provider_call_index },
-    actionColumn,
   ];
 
   return (
@@ -205,7 +176,7 @@ export function CallTable({
       rows={calls}
       columns={density === "compact" ? compactColumns : fullColumns}
       rowKey={(call) => call.call_id}
-      minWidth={density === "compact" ? 560 : 3860}
+      minWidth={density === "compact" ? 520 : 3780}
       selectedRowKey={selectedCallId}
       onRowClick={onSelect}
     />

@@ -5,13 +5,12 @@ import { formatCompactInteger } from "../../shared/utils/numberFormat";
 import { PageActions } from "../../shell/PageActions";
 import { PageContent } from "../../shell/layout/PageContent";
 import { appStore, useAppStore } from "../../shared/store/appStore";
-import { Card } from "../../shared/ui/Card";
 import controls from "../../shared/ui/Controls.module.scss";
 import { Icon } from "../../shared/ui/Icon";
+import { Modal } from "../../shared/ui/Modal";
 import { Select } from "../../shared/ui/Select";
 import { TooltipTrigger } from "../../shared/ui/TooltipTrigger";
-import { closeIcon, columnsIcon, externalLinkIcon, searchIcon } from "../../shared/ui/icons";
-import { ScrollableContent } from "../../shared/virtual/ScrollableContent";
+import { columnsIcon, searchIcon } from "../../shared/ui/icons";
 import { CallDetails } from "./CallDetails";
 import { CallTable, type CallTableDensity } from "./CallTable";
 import styles from "./CallsPage.module.scss";
@@ -31,6 +30,19 @@ function formatDuration(durationMs: number | null) {
   if (durationMs == null) return "-";
   if (durationMs >= 1000) return `${(durationMs / 1000).toFixed(2)}s`;
   return `${durationMs}ms`;
+}
+
+function statusTone(status: string) {
+  if (status === "completed" || status === "succeeded") return "completed";
+  if (status === "failed" || status === "error") return "failed";
+  return "running";
+}
+
+function statusText(status: string) {
+  if (status === "completed" || status === "succeeded") return t("成功");
+  if (status === "failed" || status === "error") return t("失败");
+  if (status === "running" || status === "pending") return t("进行中");
+  return status;
 }
 
 export function CallsPage() {
@@ -98,15 +110,6 @@ export function CallsPage() {
     return () => { cancelled = true; };
   }, [selectedCallId]);
 
-  useEffect(() => {
-    if (!selectedCallId) return;
-    const onKeyDown = (event: KeyboardEvent) => {
-      if (event.key === "Escape") setSelectedCallId(null);
-    };
-    window.addEventListener("keydown", onKeyDown);
-    return () => window.removeEventListener("keydown", onKeyDown);
-  }, [selectedCallId]);
-
   const counts = useMemo(() => {
     let completed = 0;
     let failed = 0;
@@ -159,6 +162,51 @@ export function CallsPage() {
     ...(counts.running > 0 ? [{ key: "running" as const, label: t("进行中"), count: counts.running }] : []),
   ];
 
+  const modalBanner = selectedCallId ? (
+    <div className={styles.modalBanner}>
+      <div className={styles.modalMetaRow}>
+        {selectedCallSummary && (
+          <span className={[styles.modalStatus, styles[statusTone(selectedCallSummary.status)]].filter(Boolean).join(" ")}>
+            <i className={styles.modalStatusDot} aria-hidden="true" />
+            {statusText(selectedCallSummary.status)}
+          </span>
+        )}
+        <code className={styles.modalCallId}>{selectedCallId}</code>
+        {selectedCallSummary && (
+          <>
+            <span className={styles.modalPill}>{selectedCallSummary.provider_type}</span>
+            <span className={styles.modalPill}>
+              {selectedCallSummary.route === "cursor_official" ? t("Cursor 官方") : "BYOK"}
+            </span>
+          </>
+        )}
+      </div>
+      {selectedCallSummary && (
+        <div className={styles.modalMetrics}>
+          <div className={styles.modalMetric}>
+            <span>{t("耗时 / TTFT")}</span>
+            <strong>
+              {formatDuration(selectedCallSummary.duration_ms)}
+              {selectedCallSummary.ttft_ms != null && ` / ${selectedCallSummary.ttft_ms}ms`}
+            </strong>
+          </div>
+          <div className={styles.modalMetric}>
+            <span>{t("缓存读取")}</span>
+            <strong className={styles.metricSuccess}>
+              {selectedCallSummary.cache_read_tokens != null ? formatCompactInteger(selectedCallSummary.cache_read_tokens) : "-"}
+            </strong>
+          </div>
+          <div className={styles.modalMetric}>
+            <span>{t("总 Token")}</span>
+            <strong>
+              {selectedCallSummary.total_tokens != null ? formatCompactInteger(selectedCallSummary.total_tokens) : "-"}
+            </strong>
+          </div>
+        </div>
+      )}
+    </div>
+  ) : undefined;
+
   const content = (
     <div className={styles.page}>
       <div className={styles.filterBar}>
@@ -199,91 +247,13 @@ export function CallsPage() {
         </div>
       </div>
 
-      <div className={[styles.workspace, selectedCallId ? styles.workspaceSplit : ""].filter(Boolean).join(" ")}>
-        <div className={styles.tablePane}>
-          <CallTable
-            calls={filteredCalls}
-            density={density}
-            selectedCallId={selectedCallId}
-            onSelect={(call) => setSelectedCallId((current) => current === call.call_id ? null : call.call_id)}
-            onOpenExternal={(call) => void appStore.openCallDetails(call.call_id)}
-          />
-        </div>
-
-        {selectedCallId && (
-          <>
-            <div className={styles.drawerBackdrop} onClick={() => setSelectedCallId(null)} aria-hidden="true" />
-            <Card as="aside" className={styles.inspector} aria-label={t("调用详情")}>
-              <div className={styles.inspectorHeader}>
-                <div className={styles.inspectorTitleGroup}>
-                  <strong className={styles.inspectorTitle}>
-                    {selectedCallSummary?.display_name || selectedCallSummary?.model_id || t("调用详情")}
-                  </strong>
-                  <span className={styles.inspectorSubtitle}>
-                    <code>{selectedCallId}</code>
-                    {selectedCallSummary && <> · {selectedCallSummary.provider_type}</>}
-                  </span>
-                </div>
-                <div className={styles.inspectorActions}>
-                  <button
-                    type="button"
-                    className={`${controls.secondary} ${controls.small}`}
-                    onClick={() => void appStore.openCallDetails(selectedCallId)}
-                  >
-                    <Icon icon={externalLinkIcon} size="1em" />
-                    <span>{t("浏览器打开")}</span>
-                  </button>
-                  <TooltipTrigger label={t("关闭")}>
-                    <button
-                      type="button"
-                      className={controls.iconButton}
-                      aria-label={t("关闭")}
-                      onClick={() => setSelectedCallId(null)}
-                    >
-                      <Icon icon={closeIcon} size="1.05em" />
-                    </button>
-                  </TooltipTrigger>
-                </div>
-              </div>
-
-              {selectedCallSummary && (
-                <div className={styles.inspectorMetrics}>
-                  <div className={styles.inspectorMetric}>
-                    <span>{t("耗时 / TTFT")}</span>
-                    <strong>
-                      {formatDuration(selectedCallSummary.duration_ms)}
-                      {selectedCallSummary.ttft_ms != null && ` / ${selectedCallSummary.ttft_ms}ms`}
-                    </strong>
-                  </div>
-                  <div className={styles.inspectorMetric}>
-                    <span>{t("缓存读取")}</span>
-                    <strong className={styles.metricSuccess}>
-                      {selectedCallSummary.cache_read_tokens != null ? formatCompactInteger(selectedCallSummary.cache_read_tokens) : "-"}
-                    </strong>
-                  </div>
-                  <div className={styles.inspectorMetric}>
-                    <span>{t("总 Token")}</span>
-                    <strong>
-                      {selectedCallSummary.total_tokens != null ? formatCompactInteger(selectedCallSummary.total_tokens) : "-"}
-                    </strong>
-                  </div>
-                </div>
-              )}
-
-              <div className={styles.inspectorBody}>
-                <ScrollableContent className={styles.inspectorScroller} contentClassName={styles.inspectorContent}>
-                  {detailError ? (
-                    <div className={styles.inspectorMessage}>{detailError}</div>
-                  ) : detailLoading || !detail ? (
-                    <div className={styles.inspectorMessage}>{t("正在加载调用详情…")}</div>
-                  ) : (
-                    <CallDetails detail={detail} compact />
-                  )}
-                </ScrollableContent>
-              </div>
-            </Card>
-          </>
-        )}
+      <div className={styles.tablePane}>
+        <CallTable
+          calls={filteredCalls}
+          density={density}
+          selectedCallId={selectedCallId}
+          onSelect={(call) => setSelectedCallId(call.call_id)}
+        />
       </div>
     </div>
   );
@@ -303,6 +273,23 @@ export function CallsPage() {
         </label>
       </PageActions>
       <PageContent fixed title={t("调用明细")} contentClassName={styles.pageContent} sections={[{ key: "calls", estimatedHeight: 720, content }]} />
+      <Modal
+        wide
+        fullHeight
+        open={selectedCallId !== null}
+        title={selectedCallSummary?.display_name || selectedCallSummary?.model_id || t("调用详情")}
+        banner={modalBanner}
+        closeLabel={t("关闭")}
+        onClose={() => setSelectedCallId(null)}
+      >
+        {detailError ? (
+          <div className={styles.modalMessage}>{detailError}</div>
+        ) : detailLoading || !detail ? (
+          <div className={styles.modalMessage}>{t("正在加载调用详情…")}</div>
+        ) : (
+          <CallDetails detail={detail} />
+        )}
+      </Modal>
     </>
   );
 }
