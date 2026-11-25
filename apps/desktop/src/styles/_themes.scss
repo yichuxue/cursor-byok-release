@@ -34,14 +34,14 @@
   --oa-border-strong: #32363f;
   --oa-panel-highlight: inset 0 1px 0 rgba(255, 255, 255, 0.045);
   --oa-panel-shadow: 0 1px 2px rgba(0, 0, 0, 0.28);
-  --oa-accent: #10b981;
+  --oa-accent: #0d9f6e;
   --oa-on-accent: #ffffff;
-  --oa-accent-hover: #0ea572;
-  --oa-accent-soft: rgba(16, 185, 129, 0.13);
-  --oa-accent-border: rgba(16, 185, 129, 0.42);
+  --oa-accent-hover: #10b47d;
+  --oa-accent-soft: rgba(13, 159, 110, 0.14);
+  --oa-accent-border: rgba(16, 185, 129, 0.4);
   --oa-accent-text: #34d399;
   --oa-row-default-bg: rgba(255, 255, 255, 0.042);
-  --oa-button-hover: #0ea572;
+  --oa-button-hover: #10b47d;
   --oa-success: #34d399;
   --oa-success-soft: rgba(52, 211, 153, 0.11);
   --oa-success-border: rgba(52, 211, 153, 0.28);
@@ -63,12 +63,12 @@
     foreground: #f4f4f5,
     errorForeground: #f87171,
     descriptionForeground: #8e939e,
-    focusBorder: #10b981,
+    focusBorder: #0d9f6e,
     textLink-foreground: #34d399,
     textLink-activeForeground: #6ee7b7,
     textCodeBlock-background: #191b20,
     editor-background: #09090b,
-    editor-selectionBackground: rgba(16, 185, 129, 0.28),
+    editor-selectionBackground: rgba(13, 159, 110, 0.28),
     editor-selectionForeground: #ffffff,
     editorCursor-foreground: #34d399,
     editorLineNumber-foreground: rgba(244, 244, 245, 0.28),
@@ -86,13 +86,13 @@
     input-background: #0d0e11,
     input-foreground: #f4f4f5,
     input-border: #272a32,
-    button-background: #10b981,
+    button-background: #0d9f6e,
     button-foreground: #ffffff,
     button-secondaryBackground: #191b20,
     dropdown-background: #15171c,
     dropdown-foreground: #f4f4f5,
     dropdown-border: #2c3038,
-    badge-background: #10b981,
+    badge-background: #0d9f6e,
     badge-foreground: #ffffff,
     scrollbarSlider-background: rgba(244, 244, 245, 0.16),
     scrollbarSlider-hoverBackground: rgba(244, 244, 245, 0.26),

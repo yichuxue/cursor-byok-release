@@ -16,7 +16,7 @@
 
 .searchField {
   position: relative;
-  width: 184px;
+  width: 188px;
   display: flex;
   align-items: center;
 
@@ -627,9 +627,9 @@
   }
 }
 
-@media (max-width: 860px) {
+@media (max-width: 780px) {
   .searchField {
-    width: 148px;
+    width: 152px;
   }
 
   .toolbarHint,
