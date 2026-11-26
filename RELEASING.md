@@ -117,9 +117,9 @@ http://103.117.136.182:8089/                       # 备用入口，下面两个
 
 ```
 site/                                       # 行数含空行
-├── index.html                              # 258 行：内容与结构，下载链接和"当前版本"写在这里
+├── index.html                              # 内容与结构；下载链接和"当前版本"是没有 JavaScript 时的后备
 ├── styles.css                              # 895 行：样式，浅色和深色跟随系统
-├── main.js                                 # 39 行：内容滚进视口时浮现、导航底边、标出当前系统
+├── main.js                                 # 滚动显现、导航底边、标出当前系统，并按更新清单填写当前版本和安装包地址
 ├── assets/                                 # 17 个文件，616 KB：截图（WebP，浅色和深色各一套）、图标、字体
 └── tools/                                  # 只在本机用，不部署
     └── icons.mjs                           # 60 行：从 @iconify/json 生成 assets/icons.svg
@@ -134,7 +134,7 @@ support/screenshots.mjs                     # 279 行：用桌面端的演示构
 
 每次发布后：
 
-1. 改 `site/index.html` 里两个下载链接的版本路径，以及"当前版本"。
+1. 介绍页不需要为新版本改 HTML。`site/main.js` 读取 `latest.json`（macOS）和 `portable-latest.json`（Windows）里的版本号，拼出 DMG 和 Setup 的地址。清单里的 `url` 是应用内更新包，不是给访客下载的安装包。没有 JavaScript 时，页面仍使用 `site/index.html` 里写死的上一版链接。
 2. 教程里的安装说明（系统要求、签名情况、更新方式）如果变了，中英文两版一起改。
 3. 界面有变化就重新截图：`node support/screenshots.mjs`。它需要本机装有 Google Chrome。
 4. 部署：
