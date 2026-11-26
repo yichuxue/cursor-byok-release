@@ -83,11 +83,12 @@ pub(crate) fn schedule_windows_present(window: &tauri::WebviewWindow) {
         if generation != current_generation() {
             return;
         }
+        let presented = window.clone();
         let _ = window.run_on_main_thread(move || {
             if generation != current_generation() {
                 return;
             }
-            present_on_ui_thread(&window, generation);
+            present_on_ui_thread(&presented, generation);
         });
     });
 }
@@ -129,8 +130,6 @@ pub(crate) fn restore_if_minimized(window: &tauri::WebviewWindow) {
 
 #[cfg(windows)]
 fn present_on_ui_thread(window: &tauri::WebviewWindow, generation: u64) {
-    use tauri::Manager;
-
     if PRESENTING.swap(true, Ordering::AcqRel) {
         return;
     }
@@ -138,10 +137,10 @@ fn present_on_ui_thread(window: &tauri::WebviewWindow, generation: u64) {
     if let Err(error) = restore_and_foreground(window) {
         tracing::warn!(%error, "failed to restore the main window");
     }
-    if let Some(webview) = window.get_webview(window.label()) {
-        if let Err(error) = webview.show() {
-            tracing::warn!(%error, "failed to show the main webview");
-        }
+    // WebviewWindow is the window and its single webview; Tauri 2.12 has no
+    // separate get_webview on it.
+    if let Err(error) = window.show() {
+        tracing::warn!(%error, "failed to show the main webview");
     }
     if let Err(error) = move_on_screen(window) {
         tracing::warn!(%error, "failed to move the main window back on screen");
