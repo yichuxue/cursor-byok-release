@@ -65,10 +65,10 @@ pip3 install oss2 cryptography
 3. **Windows。** 在 Windows 上构建，这一步不需要私钥：
 
    ```bat
-   cd apps/desktop
-   npm ci
-   npm run tauri:build -- --bundles nsis --config ../../support/release/windows-build.json
+   powershell -NoProfile -ExecutionPolicy Bypass -File support\release\build-windows.ps1
    ```
+
+   脚本按 `apps/desktop/package.json` 的版本构建，先清掉 `target\release\bundle\nsis` 里的旧安装包，再执行 `npm run tauri:build -- --bundles nsis --config ../../support/release/windows-build.json`，最后打印 exe 和安装包的路径与 SHA-256。依赖没装过时先在 `apps/desktop` 里执行一次 `npm ci`。
 
    把 `target\release\cursor-byok-desktop.exe` 和 `target\release\bundle\nsis\*-setup.exe` 拷回 Mac，然后执行：
 
