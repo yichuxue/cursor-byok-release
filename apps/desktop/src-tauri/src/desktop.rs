@@ -13,7 +13,6 @@ use axum::{
     routing::post,
     Router,
 };
-#[cfg(not(windows))]
 use tauri::webview::Color;
 use tauri::{
     async_runtime::JoinHandle, AppHandle, Manager, RunEvent, WebviewUrl, WebviewWindow,
@@ -30,6 +29,7 @@ use cursor_server::{App, Config, Result};
 use crate::frontend;
 use crate::startup::{self, StartupDiagnostics};
 use crate::tray;
+use crate::window_present;
 
 pub(crate) const MAIN_WINDOW_LABEL: &str = "main";
 const AUTOSTART_ARG: &str = "--autostart";
@@ -188,13 +188,10 @@ fn create_main_window(
         .decorations(cfg!(target_os = "macos"))
         .shadow(!cfg!(windows))
         .resizable(true)
-        .visible(false);
-
-    #[cfg(not(windows))]
-    let builder = builder.background_color(Color(9, 9, 11, 255));
-
-    #[cfg(windows)]
-    let builder = builder.transparent(true);
+        // 窗口先出现,页面随后画进已经显示的窗口。隐藏到首帧再显示会让
+        // Windows 上的 WebView2 只留下任务栏按钮,窗口本身没有画面。
+        .visible(true)
+        .background_color(Color(9, 9, 11, 255));
 
     #[cfg(target_os = "macos")]
     let builder = builder
@@ -202,14 +199,31 @@ fn create_main_window(
         .traffic_light_position(tauri::LogicalPosition::new(16.0, 24.0))
         .hidden_title(true);
 
-    builder.build()
+    window_present::begin_window();
+    let window = builder.build()?;
+    #[cfg(windows)]
+    {
+        window_present::apply_rounded_corners(&window);
+        let restored = window.clone();
+        window.on_window_event(move |event| {
+            if let tauri::WindowEvent::Focused(true) = event {
+                window_present::restore_if_minimized(&restored);
+            }
+        });
+    }
+    Ok(window)
 }
 
 fn reveal_main_window(window: &WebviewWindow) -> tauri::Result<()> {
+    // 最小化窗口在 Win32 里仍然算 visible。只在不可见时 show 会让任务栏里的窗口一直缩着。
+    let _ = window.unminimize();
     if !window.is_visible().unwrap_or(false) {
         window.show()?;
     }
     window.set_focus()?;
+
+    #[cfg(windows)]
+    window_present::schedule_windows_present(window);
 
     #[cfg(target_os = "macos")]
     {
@@ -222,14 +236,6 @@ fn reveal_main_window(window: &WebviewWindow) -> tauri::Result<()> {
         });
     }
 
-    Ok(())
-}
-
-#[tauri::command]
-fn show_main_window(app: AppHandle) -> tauri::Result<()> {
-    if let Some(window) = app.get_webview_window(MAIN_WINDOW_LABEL) {
-        reveal_main_window(&window)?;
-    }
     Ok(())
 }
 
@@ -250,16 +256,7 @@ pub(crate) fn open_main_window(app: &AppHandle) -> tauri::Result<()> {
 
     let address = app.state::<DesktopRuntime>().server_addr;
     let window = create_main_window(app, address)?;
-    // 等待前端首帧绘制完成后由 show_main_window 显示窗口,避免 Windows/macOS 露出空白屏。
-    // 兜底定时器确保即使前端异常未回调也不会卡在隐藏态。
-    tauri::async_runtime::spawn(async move {
-        tokio::time::sleep(Duration::from_millis(1500)).await;
-        if !window.is_visible().unwrap_or(true) {
-            let _ = reveal_main_window(&window);
-        }
-    });
-
-    Ok(())
+    reveal_main_window(&window)
 }
 
 pub fn run() -> ExitCode {
@@ -303,7 +300,6 @@ pub fn run() -> ExitCode {
             crate::update::check_portable_update,
             crate::update::install_portable_update,
             set_dock_icon_visible,
-            show_main_window,
             prepare_for_update_relaunch,
         ])
         .plugin(tauri_plugin_single_instance::init(|app, args, _| {

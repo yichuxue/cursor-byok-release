@@ -4,7 +4,6 @@ fn main() {
         "check_portable_update",
         "install_portable_update",
         "set_dock_icon_visible",
-        "show_main_window",
         "prepare_for_update_relaunch",
     ]);
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(manifest))

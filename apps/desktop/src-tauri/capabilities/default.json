@@ -20,7 +20,6 @@
     "allow-check-portable-update",
     "allow-install-portable-update",
     "allow-set-dock-icon-visible",
-    "allow-show-main-window",
     "allow-prepare-for-update-relaunch",
     "clipboard-manager:allow-write-text",
     "autostart:default",

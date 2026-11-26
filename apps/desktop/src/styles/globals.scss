@@ -44,12 +44,6 @@ body,
   background: var(--oa-bg-canvas);
 }
 
-:root[data-platform="windows"][data-native-desktop="true"],
-:root[data-platform="windows"][data-native-desktop="true"] body,
-:root[data-platform="windows"][data-native-desktop="true"] #root {
-  background: transparent;
-}
-
 button,
 input,
 select {
