@@ -2,8 +2,12 @@
 use std::{
     fs,
     net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr},
-    path::PathBuf,
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
+    time::{Duration, SystemTime},
 };
 
 use axum::Router;
@@ -14,6 +18,11 @@ use uuid::Uuid;
 use crate::{config::managed_data_dir, Error, Result};
 
 const CACHE_ROUTE: &str = "/web-cache";
+const MAX_CACHE_FILE_AGE: Duration = Duration::from_secs(24 * 60 * 60);
+/// The model is told to read fetched pages back from here, so the cache only
+/// gives way by size once it is genuinely large.
+const MAX_CACHE_BYTES: u64 = 128 * 1024 * 1024;
+const PRUNE_EVERY_WRITES: u64 = 16;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct WebCacheEntry {
@@ -31,6 +40,7 @@ pub struct WebCache {
 struct WebCacheInner {
     directory: PathBuf,
     service_addr: RwLock<Option<SocketAddr>>,
+    writes: AtomicU64,
 }
 
 impl WebCache {
@@ -40,10 +50,17 @@ impl WebCache {
 
     pub fn at(directory: PathBuf) -> Result<Self> {
         fs::create_dir_all(&directory)?;
+        let prune_dir = directory.clone();
+        if let Ok(runtime) = tokio::runtime::Handle::try_current() {
+            runtime.spawn_blocking(move || prune_directory(&prune_dir, MAX_CACHE_BYTES));
+        } else {
+            prune_directory(&prune_dir, MAX_CACHE_BYTES);
+        }
         Ok(Self {
             inner: Some(Arc::new(WebCacheInner {
                 directory,
                 service_addr: RwLock::new(None),
+                writes: AtomicU64::new(0),
             })),
         })
     }
@@ -67,9 +84,18 @@ impl WebCache {
         let size_bytes = content.len() as i64;
         let line_count = content.lines().count() as i64;
         let bytes = content.as_bytes().to_vec();
-        tokio::task::spawn_blocking(move || fs::write(path, bytes))
-            .await
-            .map_err(|error| Error::Store(format!("web cache write task failed: {error}")))??;
+        let should_prune = inner.writes.fetch_add(1, Ordering::Relaxed) % PRUNE_EVERY_WRITES
+            == PRUNE_EVERY_WRITES - 1;
+        let prune_dir = should_prune.then(|| inner.directory.clone());
+        tokio::task::spawn_blocking(move || {
+            fs::write(path, bytes)?;
+            if let Some(directory) = prune_dir {
+                prune_directory(&directory, MAX_CACHE_BYTES);
+            }
+            Ok::<(), std::io::Error>(())
+        })
+        .await
+        .map_err(|error| Error::Store(format!("web cache write task failed: {error}")))??;
         Ok(Some(WebCacheEntry {
             url: format!("http://{address}{CACHE_ROUTE}/{file_name}"),
             file_path,
@@ -91,6 +117,45 @@ impl WebCache {
     }
 }
 
+fn prune_directory(directory: &Path, max_bytes: u64) {
+    let Ok(entries) = fs::read_dir(directory) else {
+        return;
+    };
+    let cutoff = SystemTime::now().checked_sub(MAX_CACHE_FILE_AGE);
+    let mut survivors = Vec::<(SystemTime, u64, PathBuf)>::new();
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|ext| ext.to_str()) != Some("txt") {
+            continue;
+        }
+        let metadata = entry.metadata().ok();
+        let modified = metadata
+            .as_ref()
+            .and_then(|metadata| metadata.modified().ok())
+            .unwrap_or(SystemTime::UNIX_EPOCH);
+        if cutoff.is_some_and(|cutoff| modified < cutoff) {
+            let _ = fs::remove_file(&path);
+        } else {
+            survivors.push((
+                modified,
+                metadata.map_or(0, |metadata| metadata.len()),
+                path,
+            ));
+        }
+    }
+    // Oldest first, so the pages fetched most recently are the last to go.
+    survivors.sort_by_key(|(modified, _, _)| *modified);
+    let mut total: u64 = survivors.iter().map(|(_, bytes, _)| *bytes).sum();
+    for (_, bytes, path) in survivors {
+        if total <= max_bytes {
+            break;
+        }
+        if fs::remove_file(&path).is_ok() {
+            total -= bytes;
+        }
+    }
+}
+
 fn local_address(address: SocketAddr) -> SocketAddr {
     match address.ip() {
         IpAddr::V4(ip) if ip.is_unspecified() => {
@@ -105,6 +170,11 @@ fn local_address(address: SocketAddr) -> SocketAddr {
 
 #[cfg(test)]
 mod tests {
+    use std::{
+        path::PathBuf,
+        time::{Duration, SystemTime},
+    };
+
     use axum::{
         body::{to_bytes, Body},
         http::{Request, StatusCode},
@@ -113,7 +183,7 @@ mod tests {
     use tower::ServiceExt;
     use uuid::Uuid;
 
-    use super::WebCache;
+    use super::{prune_directory, WebCache, MAX_CACHE_FILE_AGE};
 
     #[tokio::test]
     async fn stores_uuid_named_content_and_serves_it_from_existing_router() {
@@ -151,5 +221,47 @@ mod tests {
             to_bytes(response.into_body(), usize::MAX).await.unwrap(),
             "complete fetched content"
         );
+    }
+
+    fn page(directory: &std::path::Path, name: &str, bytes: usize, age: Duration) -> PathBuf {
+        let path = directory.join(name);
+        std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+        std::fs::File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(SystemTime::now() - age)
+            .unwrap();
+        path
+    }
+
+    #[test]
+    fn pruning_drops_stale_pages_first_and_then_the_oldest_ones_over_budget() {
+        let directory = tempdir().unwrap();
+        let root = directory.path();
+        let stale = page(
+            root,
+            "stale.txt",
+            10,
+            MAX_CACHE_FILE_AGE + Duration::from_secs(60),
+        );
+        let oldest = page(root, "oldest.txt", 40, Duration::from_secs(120));
+        let middle = page(root, "middle.txt", 40, Duration::from_secs(60));
+        let newest = page(root, "newest.txt", 40, Duration::ZERO);
+        let unrelated = root.join("notes.json");
+        std::fs::write(&unrelated, b"{}").unwrap();
+
+        prune_directory(root, 100);
+
+        assert!(!stale.exists());
+        // 120 bytes over a budget of 100: only the oldest page has to go.
+        assert!(!oldest.exists());
+        assert!(middle.exists() && newest.exists());
+        assert!(unrelated.exists());
+
+        prune_directory(root, 50);
+
+        assert!(!middle.exists());
+        assert!(newest.exists());
     }
 }

@@ -10,9 +10,10 @@ use crate::store::{BufferedCursorTraceChunk, Store};
 
 use super::event::{TraceEvent, TRACE_ACTIVE, TRACE_DISABLED};
 
-const MAX_BUFFERED_CHUNKS: usize = 32;
+const MAX_BUFFERED_CHUNKS: usize = 64;
 const MAX_BUFFERED_BYTES: usize = 256 * 1024;
-const FLUSH_INTERVAL: Duration = Duration::from_millis(50);
+const FLUSH_INTERVAL: Duration = Duration::from_millis(200);
+const MAX_CACHED_TRACE_STATES: usize = 512;
 
 #[derive(Clone, Copy)]
 enum TraceState {
@@ -38,34 +39,50 @@ struct RequestOrder {
     pending: BTreeMap<i64, Vec<BufferedRequest>>,
 }
 
+/// What the worker keeps per request between trace events.
+#[derive(Default)]
+struct Traces {
+    /// Trace state of recently seen requests, saving a database lookup per event.
+    states: HashMap<String, TraceState>,
+    /// Response chunks that are not written yet.
+    buffers: HashMap<String, ResponseBuffer>,
+    /// Client requests that wait for their turn.
+    request_orders: HashMap<String, RequestOrder>,
+}
+
 pub(super) async fn run(store: Store, mut receiver: mpsc::Receiver<TraceEvent>) {
-    let mut states = HashMap::<String, TraceState>::new();
-    let mut buffers = HashMap::<String, ResponseBuffer>::new();
-    let mut request_orders = HashMap::<String, RequestOrder>::new();
-    let mut interval = tokio::time::interval(FLUSH_INTERVAL);
-    interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut traces = Traces::default();
+    let mut next_flush: Option<tokio::time::Instant> = None;
 
     loop {
         tokio::select! {
             event = receiver.recv() => {
                 let Some(event) = event else {
-                    flush_all(&store, &mut buffers).await;
+                    flush_all(&store, &mut traces.buffers).await;
                     return;
                 };
-                process(&store, &mut states, &mut buffers, &mut request_orders, event).await;
+                process(&store, &mut traces, event).await;
+                if traces.buffers.is_empty() {
+                    next_flush = None;
+                } else if next_flush.is_none() {
+                    next_flush = Some(tokio::time::Instant::now() + FLUSH_INTERVAL);
+                }
             }
-            _ = interval.tick() => flush_all(&store, &mut buffers).await,
+            _ = async {
+                match next_flush {
+                    Some(deadline) => tokio::time::sleep_until(deadline).await,
+                    None => std::future::pending::<()>().await,
+                }
+            } => {
+                flush_all(&store, &mut traces.buffers).await;
+                next_flush = (!traces.buffers.is_empty())
+                    .then(|| tokio::time::Instant::now() + FLUSH_INTERVAL);
+            }
         }
     }
 }
 
-async fn process(
-    store: &Store,
-    states: &mut HashMap<String, TraceState>,
-    buffers: &mut HashMap<String, ResponseBuffer>,
-    request_orders: &mut HashMap<String, RequestOrder>,
-    event: TraceEvent,
-) {
+async fn process(store: &Store, traces: &mut Traces, event: TraceEvent) {
     let request_id = event.request_id().to_owned();
     let finishes_trace = matches!(&event, TraceEvent::Finish { .. });
     match event {
@@ -99,14 +116,14 @@ async fn process(
                 },
                 Ordering::Release,
             );
-            states.insert(request_id, state);
+            insert_trace_state(traces, request_id, state);
             return;
         }
         TraceEvent::Resume {
             request_id,
             activation,
         } => {
-            let state = ensure_state(store, states, &request_id).await;
+            let state = ensure_state(store, traces, &request_id).await;
             activation.store(
                 match state {
                     TraceState::Active => TRACE_ACTIVE,
@@ -120,13 +137,13 @@ async fn process(
     }
 
     if !matches!(
-        ensure_state(store, states, &request_id).await,
+        ensure_state(store, traces, &request_id).await,
         TraceState::Active
     ) {
         if finishes_trace {
-            states.remove(&request_id);
-            buffers.remove(&request_id);
-            request_orders.remove(&request_id);
+            traces.states.remove(&request_id);
+            traces.buffers.remove(&request_id);
+            traces.request_orders.remove(&request_id);
         }
         return;
     }
@@ -140,7 +157,7 @@ async fn process(
         } => {
             append_request(
                 store,
-                request_orders,
+                &mut traces.request_orders,
                 &request_id,
                 artifact_type,
                 data,
@@ -186,19 +203,19 @@ async fn process(
             store.start_cursor_trace_response(&request_id, status).await
         }
         TraceEvent::ResponseChunk { source, data, .. } => {
-            let buffer = buffers.entry(request_id.clone()).or_default();
+            let buffer = traces.buffers.entry(request_id.clone()).or_default();
             buffer.bytes += data.len();
             buffer
                 .chunks
                 .push(BufferedCursorTraceChunk::new(&source, &data));
             if buffer.chunks.len() >= MAX_BUFFERED_CHUNKS || buffer.bytes >= MAX_BUFFERED_BYTES {
-                flush_one(store, buffers, &request_id).await;
+                flush_one(store, &mut traces.buffers, &request_id).await;
             }
             return;
         }
         TraceEvent::Finish { error, .. } => {
-            flush_request_order(store, request_orders, &request_id).await;
-            flush_one(store, buffers, &request_id).await;
+            flush_request_order(store, &mut traces.request_orders, &request_id).await;
+            flush_one(store, &mut traces.buffers, &request_id).await;
             store
                 .finish_cursor_trace(&request_id, error.as_deref())
                 .await
@@ -209,8 +226,8 @@ async fn process(
         tracing::warn!(%request_id, %error, "failed to record Cursor trace event");
     }
     if finishes_trace {
-        states.remove(&request_id);
-        buffers.remove(&request_id);
+        traces.states.remove(&request_id);
+        traces.buffers.remove(&request_id);
     }
 }
 
@@ -307,12 +324,8 @@ async fn flush_request_order(
     }
 }
 
-async fn ensure_state(
-    store: &Store,
-    states: &mut HashMap<String, TraceState>,
-    request_id: &str,
-) -> TraceState {
-    if let Some(state) = states.get(request_id).copied() {
+async fn ensure_state(store: &Store, traces: &mut Traces, request_id: &str) -> TraceState {
+    if let Some(state) = traces.states.get(request_id).copied() {
         return state;
     }
     let state = match store.cursor_trace_exists(request_id).await {
@@ -323,8 +336,24 @@ async fn ensure_state(
             TraceState::Disabled
         }
     };
-    states.insert(request_id.to_owned(), state);
+    insert_trace_state(traces, request_id.to_owned(), state);
     state
+}
+
+fn insert_trace_state(traces: &mut Traces, request_id: String, state: TraceState) {
+    let Traces {
+        states,
+        buffers,
+        request_orders,
+    } = traces;
+    if states.len() >= MAX_CACHED_TRACE_STATES && !states.contains_key(&request_id) {
+        // Requests that still hold buffered work stay; the rest are looked up again if they return.
+        states.retain(|id, _| buffers.contains_key(id) || request_orders.contains_key(id));
+        if states.len() >= MAX_CACHED_TRACE_STATES {
+            states.clear();
+        }
+    }
+    states.insert(request_id, state);
 }
 
 async fn flush_one(store: &Store, buffers: &mut HashMap<String, ResponseBuffer>, request_id: &str) {
