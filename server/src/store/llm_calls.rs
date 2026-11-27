@@ -18,8 +18,7 @@ pub(crate) struct ContextUsageAnchor {
 pub(crate) struct BufferedLlmChunk {
     pub(crate) seq: i64,
     pub(crate) elapsed_ms: i64,
-    pub(crate) data: Option<Vec<u8>>,
-    pub(crate) byte_count: usize,
+    pub(crate) data: Vec<u8>,
 }
 
 impl BufferedLlmChunk {
@@ -27,19 +26,28 @@ impl BufferedLlmChunk {
         Self {
             seq,
             elapsed_ms,
-            data: Some(data.to_vec()),
-            byte_count: data.len(),
+            data: data.to_vec(),
         }
     }
+}
 
-    pub(crate) fn metrics(seq: i64, elapsed_ms: i64, byte_count: usize) -> Self {
-        Self {
-            seq,
-            elapsed_ms,
-            data: None,
-            byte_count,
-        }
-    }
+/// What one call has measured so far. The recorder keeps it in memory and
+/// flushes it to the call row; flushing again only adds what is new.
+#[derive(Clone, Debug, Default)]
+pub(crate) struct LlmCallMetrics {
+    /// Bytes and events received since the previous flush.
+    pub(crate) response_bytes_delta: i64,
+    pub(crate) stream_event_count_delta: i64,
+    pub(crate) request_bytes: Option<i64>,
+    pub(crate) response_headers_at_ms: Option<i64>,
+    pub(crate) ttfb_ms: Option<i64>,
+    pub(crate) http_status: Option<u16>,
+    pub(crate) first_event_at_ms: Option<i64>,
+    pub(crate) first_valid_response_at_ms: Option<i64>,
+    pub(crate) ttfr_ms: Option<i64>,
+    pub(crate) first_text_at_ms: Option<i64>,
+    pub(crate) ttft_ms: Option<i64>,
+    pub(crate) usage: Option<Usage>,
 }
 
 impl Store {
@@ -98,102 +106,52 @@ impl Store {
         Ok(())
     }
 
+    /// Stores the request payload of a detailed call.
     pub async fn record_llm_request(
         &self,
         call_id: &str,
         headers: &serde_json::Value,
-        body: &serde_json::Value,
-        detailed: bool,
+        body_json: &str,
     ) -> Result<()> {
-        let body_json = serde_json::to_string(body)?;
-        let headers_json = detailed
-            .then(|| serde_json::to_string(headers))
-            .transpose()?;
+        let headers_json = serde_json::to_string(headers)?;
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
-                .bind(call_id)
-                .bind(headers_json)
-                .bind(&body_json)
-                .bind(body_json.len() as i64)
-                .bind(call_id)
-                .execute(&mut *transaction)
-                .await?;
-        }
-        sqlx::query("UPDATE llm_calls SET request_bytes = ? WHERE call_id = ?")
-            .bind(body_json.len() as i64)
+        sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
             .bind(call_id)
-            .execute(&mut *transaction)
-            .await?;
-        transaction.commit().await?;
-        Ok(())
-    }
-
-    pub async fn record_llm_response_headers(
-        &self,
-        call_id: &str,
-        elapsed_ms: i64,
-        http_status: u16,
-    ) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET response_headers_at_ms = ?, ttfb_ms = ?, http_status = ? WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(http_status as i64)
+            .bind(headers_json)
+            .bind(body_json)
+            .bind(body_json.len() as i64)
             .bind(call_id)
             .execute(&self.pool)
             .await?;
         Ok(())
     }
 
-    pub async fn record_llm_chunk(
-        &self,
-        call_id: &str,
-        seq: i64,
-        elapsed_ms: i64,
-        data: &[u8],
-        detailed: bool,
-    ) -> Result<()> {
-        let chunk = if detailed {
-            BufferedLlmChunk::new(seq, elapsed_ms, data)
-        } else {
-            BufferedLlmChunk::metrics(seq, elapsed_ms, data.len())
-        };
-        self.record_llm_chunks(call_id, &[chunk], detailed).await
-    }
-
+    /// Stores detailed response chunks and advances the byte and event counters.
     pub(crate) async fn record_llm_chunks(
         &self,
         call_id: &str,
         chunks: &[BufferedLlmChunk],
-        detailed: bool,
     ) -> Result<()> {
         if chunks.is_empty() {
             return Ok(());
         }
         let byte_count = chunks
             .iter()
-            .map(|chunk| chunk.byte_count as i64)
+            .map(|chunk| chunk.data.len() as i64)
             .sum::<i64>();
         let event_count = chunks.len() as i64;
         let _write = self.writes.lock().await;
         let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        if detailed {
-            for chunk in chunks {
-                let data = chunk.data.as_deref().ok_or_else(|| {
-                    crate::Error::Store("detailed LLM chunk is missing payload data".into())
-                })?;
-                sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
-                    .bind(call_id)
-                    .bind(chunk.seq)
-                    .bind(chunk.elapsed_ms)
-                    .bind(data)
-                    .bind(chunk.byte_count as i64)
-                    .bind(call_id)
-                    .execute(&mut *transaction)
-                    .await?;
-            }
+        for chunk in chunks {
+            sqlx::query("INSERT INTO llm_call_response_chunks(call_id, seq, received_offset_ms, data, byte_count) SELECT ?, ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ?)")
+                .bind(call_id)
+                .bind(chunk.seq)
+                .bind(chunk.elapsed_ms)
+                .bind(&chunk.data)
+                .bind(chunk.data.len() as i64)
+                .bind(call_id)
+                .execute(&mut *transaction)
+                .await?;
         }
         sqlx::query("UPDATE llm_calls SET first_event_at_ms = COALESCE(first_event_at_ms, ?), response_bytes = response_bytes + ?, stream_event_count = stream_event_count + ? WHERE call_id = ?")
             .bind(now_ms())
@@ -206,46 +164,62 @@ impl Store {
         Ok(())
     }
 
-    pub async fn record_llm_first_valid_response(
+    /// Writes the metrics measured so far. Not guarded by call status: a call
+    /// whose row a finished or replaced run already closed still keeps them.
+    pub(crate) async fn record_llm_call_metrics(
         &self,
         call_id: &str,
-        elapsed_ms: i64,
+        metrics: &LlmCallMetrics,
     ) -> Result<()> {
+        let usage_json = metrics
+            .usage
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
         let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET first_valid_response_at_ms = COALESCE(first_valid_response_at_ms, ?), ttfr_ms = COALESCE(ttfr_ms, ?) WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn record_llm_first_text(&self, call_id: &str, elapsed_ms: i64) -> Result<()> {
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET first_text_at_ms = COALESCE(first_text_at_ms, ?), ttft_ms = COALESCE(ttft_ms, ?) WHERE call_id = ?")
-            .bind(now_ms())
-            .bind(elapsed_ms)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    pub async fn record_llm_usage(&self, call_id: &str, usage: Usage) -> Result<()> {
-        let usage_json = serde_json::to_string(&usage)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("UPDATE llm_calls SET input_tokens = ?, output_tokens = ?, total_tokens = ?, cache_read_tokens = ?, cache_write_tokens = ?, reasoning_tokens = ?, usage_json = ? WHERE call_id = ?")
-            .bind(as_i64(usage.input_tokens))
-            .bind(as_i64(usage.output_tokens))
-            .bind(as_i64(usage.total_tokens))
-            .bind(as_i64(usage.cache_read_tokens))
-            .bind(as_i64(usage.cache_write_tokens))
-            .bind(as_i64(usage.reasoning_tokens))
-            .bind(usage_json)
-            .bind(call_id)
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "UPDATE llm_calls SET
+                request_bytes = COALESCE(?, request_bytes),
+                response_headers_at_ms = COALESCE(response_headers_at_ms, ?),
+                ttfb_ms = COALESCE(ttfb_ms, ?),
+                http_status = COALESCE(?, http_status),
+                first_event_at_ms = COALESCE(first_event_at_ms, ?),
+                first_valid_response_at_ms = COALESCE(first_valid_response_at_ms, ?),
+                ttfr_ms = COALESCE(ttfr_ms, ?),
+                first_text_at_ms = COALESCE(first_text_at_ms, ?),
+                ttft_ms = COALESCE(ttft_ms, ?),
+                response_bytes = response_bytes + ?,
+                stream_event_count = stream_event_count + ?,
+                input_tokens = COALESCE(?, input_tokens),
+                output_tokens = COALESCE(?, output_tokens),
+                total_tokens = COALESCE(?, total_tokens),
+                cache_read_tokens = COALESCE(?, cache_read_tokens),
+                cache_write_tokens = COALESCE(?, cache_write_tokens),
+                reasoning_tokens = COALESCE(?, reasoning_tokens),
+                usage_json = COALESCE(?, usage_json)
+             WHERE call_id = ?",
+        )
+        .bind(metrics.request_bytes)
+        .bind(metrics.response_headers_at_ms)
+        .bind(metrics.ttfb_ms)
+        .bind(metrics.http_status.map(i64::from))
+        .bind(metrics.first_event_at_ms)
+        .bind(metrics.first_valid_response_at_ms)
+        .bind(metrics.ttfr_ms)
+        .bind(metrics.first_text_at_ms)
+        .bind(metrics.ttft_ms)
+        .bind(metrics.response_bytes_delta)
+        .bind(metrics.stream_event_count_delta)
+        .bind(as_i64(metrics.usage.and_then(|u| u.input_tokens)))
+        .bind(as_i64(metrics.usage.and_then(|u| u.output_tokens)))
+        .bind(as_i64(metrics.usage.and_then(|u| u.total_tokens)))
+        .bind(as_i64(metrics.usage.and_then(|u| u.cache_read_tokens)))
+        .bind(as_i64(metrics.usage.and_then(|u| u.cache_write_tokens)))
+        .bind(as_i64(metrics.usage.and_then(|u| u.reasoning_tokens)))
+        .bind(usage_json)
+        .bind(call_id)
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -496,13 +470,16 @@ mod tests {
                 .await
                 .unwrap();
             store
-                .record_llm_usage(
+                .record_llm_call_metrics(
                     call_id,
-                    Usage {
-                        input_tokens: Some(context_input_tokens),
-                        context_input_tokens: Some(context_input_tokens),
-                        output_tokens: Some(10),
-                        total_tokens: Some(context_input_tokens + 10),
+                    &LlmCallMetrics {
+                        usage: Some(Usage {
+                            input_tokens: Some(context_input_tokens),
+                            context_input_tokens: Some(context_input_tokens),
+                            output_tokens: Some(10),
+                            total_tokens: Some(context_input_tokens + 10),
+                            ..Default::default()
+                        }),
                         ..Default::default()
                     },
                 )

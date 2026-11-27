@@ -10,7 +10,7 @@ use crate::{
         CanonicalMessage, ConversationId, NewLlmCall, Origin, ProviderType, Role,
         OPENAI_CHAT_ENDPOINT,
     },
-    store::{BlobEdge, BlobId},
+    store::{BlobEdge, BlobId, BufferedLlmChunk, LlmCallMetrics},
 };
 
 const LARGE_BYTES: usize = 4 * 1024 * 1024;
@@ -53,17 +53,26 @@ async fn fixture(path: &Path) -> Store {
         })
         .await
         .unwrap();
+    let request = serde_json::json!({"prompt": "q".repeat(LARGE_BYTES)}).to_string();
     store
-        .record_llm_request(
+        .record_llm_call_metrics(
             "call",
-            &serde_json::json!({}),
-            &serde_json::json!({"prompt": "q".repeat(LARGE_BYTES)}),
-            true,
+            &LlmCallMetrics {
+                request_bytes: Some(request.len() as i64),
+                ..Default::default()
+            },
         )
         .await
         .unwrap();
     store
-        .record_llm_chunk("call", 0, 10, &vec![b'r'; LARGE_BYTES], true)
+        .record_llm_request("call", &serde_json::json!({}), &request)
+        .await
+        .unwrap();
+    store
+        .record_llm_chunks(
+            "call",
+            &[BufferedLlmChunk::new(0, 10, &vec![b'r'; LARGE_BYTES])],
+        )
         .await
         .unwrap();
     store
