@@ -140,7 +140,7 @@ impl CursorHarness {
             .map(|(_, port)| *port)
     }
 
-    pub async fn cleanup_stale_settings(&self) -> Result<()> {
+    async fn clear_stale_settings(&self) -> Result<()> {
         if self.inner.store.cursor_takeover_enabled().await? {
             return Ok(());
         }
@@ -179,7 +179,7 @@ impl CursorHarness {
             return Ok(());
         }
         if !self.inner.store.cursor_takeover_enabled().await? {
-            return Ok(());
+            return self.clear_stale_settings().await;
         }
         if !matches!(self.ca_state().await?, CaState::Ready) {
             // Takeover cannot start without a trusted CA; clear any stale proxy
