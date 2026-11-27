@@ -1,26 +1,24 @@
-import { useEffect, useRef } from "react";
-import type * as Monaco from "monaco-editor/editor/editor.api";
-import EditorWorker from "monaco-editor/editor/editor.worker?worker";
-import JsonWorker from "monaco-editor/language/json/json.worker?worker";
+import { useEffect, useMemo, useRef, useState, type KeyboardEvent, type ReactNode } from "react";
+import { api, packagedDesktop } from "../../shared/api";
+import { VirtualList } from "../virtual/VirtualList";
 import styles from "./JsonEditor.module.scss";
 
-type MonacoApi = typeof Monaco;
+const AUTO_FORMAT_MAX_BYTES = 512 * 1024;
+const TOKENIZE_LINE_MAX_CHARS = 4096;
+const INDENT = "  ";
 
-let monacoPromise: Promise<MonacoApi> | null = null;
+// The desktop app owns the system clipboard through Tauri; a page opened in a
+// browser only has the web clipboard.
+const copyText: (text: string) => Promise<void> = packagedDesktop
+  ? api.copyCursorText
+  : (text) => navigator.clipboard.writeText(text);
 
-function loadMonaco() {
-  if (!monacoPromise) {
-    self.MonacoEnvironment = {
-      getWorker: (_moduleId, label) => label === "json" ? new JsonWorker() : new EditorWorker(),
-    };
-    monacoPromise = Promise.all([
-      import("monaco-editor/editor/editor.api"),
-      import("monaco-editor/language/json/monaco.contribution"),
-      import("../../../node_modules/monaco-editor/min/vs/editor/editor.main.css"),
-    ]).then(([monaco]) => monaco);
-  }
-  return monacoPromise;
-}
+type CodeLine = {
+  index: number;
+  text: string;
+};
+
+const JSON_TOKEN_RE = /("(?:\\u[\da-fA-F]{4}|\\[^u]|[^\\"])*")(\s*:)?|\b(true|false|null)\b|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[{}[\],:]/g;
 
 function json(value: string) {
   try {
@@ -46,65 +44,105 @@ export function formatStructuredText(value: string) {
   return changed ? formatted : value;
 }
 
-function hexByte(value: number) {
-  return Math.round(Math.min(255, Math.max(0, value))).toString(16).padStart(2, "0");
+/** What saving accepts: an empty field means `{}`, and anything else must be an object. */
+function isJsonObjectOrEmpty(text: string) {
+  if (!text.trim()) return true;
+  const parsed = json(text);
+  return parsed !== null && typeof parsed === "object" && !Array.isArray(parsed);
 }
 
-function monacoColor(value: string, fallback: string) {
-  const color = value.trim() || fallback;
-  const hex = /^#([\da-f]{3,4}|[\da-f]{6}|[\da-f]{8})$/i.exec(color);
-  if (hex) {
-    const digits = hex[1];
-    return digits.length <= 4
-      ? `#${[...digits].map((digit) => digit.repeat(2)).join("")}`
-      : `#${digits}`;
-  }
-
-  const rgb = /^rgba?\((.*)\)$/i.exec(color);
-  if (rgb) {
-    const parts = rgb[1].replace(/\s*[,/]\s*/g, " ").trim().split(/\s+/);
-    if (parts.length === 3 || parts.length === 4) {
-      const channels = parts.slice(0, 3).map((part) => {
-        const number = Number.parseFloat(part);
-        return part.endsWith("%") ? number * 2.55 : number;
-      });
-      const alphaPart = parts[3];
-      const alpha = alphaPart == null
-        ? 255
-        : (alphaPart.endsWith("%") ? Number.parseFloat(alphaPart) / 100 : Number.parseFloat(alphaPart)) * 255;
-      if ([...channels, alpha].every(Number.isFinite)) {
-        return `#${channels.map(hexByte).join("")}${alpha === 255 ? "" : hexByte(alpha)}`;
-      }
-    }
-  }
-
-  return fallback;
-}
-
-function themeColor(styles: CSSStyleDeclaration, name: string, fallback: string) {
-  return monacoColor(styles.getPropertyValue(name), fallback);
-}
-
-function applyEditorTheme(monaco: MonacoApi) {
-  const rootStyles = getComputedStyle(document.documentElement);
-  const light = document.documentElement.dataset.theme === "default-light";
-  monaco.editor.defineTheme("cursor-byok", {
-    base: light ? "vs" : "vs-dark",
-    inherit: true,
-    rules: [],
-    colors: {
-      "editor.background": themeColor(rootStyles, "--vscode-input-background", light ? "#ffffff" : "#222222"),
-      "editor.foreground": themeColor(rootStyles, "--vscode-input-foreground", light ? "#202020" : "#ffffffe6"),
-      "editorCursor.foreground": themeColor(rootStyles, "--vscode-editorCursor-foreground", light ? "#202020" : "#ffffff"),
-      "editorLineNumber.foreground": themeColor(rootStyles, "--vscode-editorLineNumber-foreground", light ? "#999999" : "#ffffff40"),
-      "editorLineNumber.activeForeground": themeColor(rootStyles, "--vscode-editorLineNumber-activeForeground", light ? "#202020" : "#ffffffe6"),
-      "editor.selectionBackground": themeColor(rootStyles, "--vscode-editor-selectionBackground", light ? "#0069cc33" : "#49b0ff33"),
-    },
+/**
+ * Indents or outdents every line the selection touches and reports where the
+ * selection ends up.
+ */
+function reindentSelectedLines(text: string, start: number, end: number, outdent: boolean) {
+  const blockStart = start === 0 ? 0 : text.lastIndexOf("\n", start - 1) + 1;
+  // A selection that ends right after a line break does not reach the next line.
+  const blockEnd = text[end - 1] === "\n" ? end - 1 : end;
+  let firstShift = 0;
+  let totalShift = 0;
+  const lines = text.slice(blockStart, blockEnd).split("\n").map((line, index) => {
+    const removed = outdent && line.startsWith(INDENT)
+      ? INDENT.length
+      : outdent && line.startsWith("\t") ? 1 : 0;
+    // Indenting leaves empty lines empty.
+    const shift = outdent ? -removed : line ? INDENT.length : 0;
+    if (index === 0) firstShift = shift;
+    totalShift += shift;
+    return shift > 0 ? INDENT + line : line.slice(removed);
   });
-  monaco.editor.setTheme("cursor-byok");
+  const nextStart = Math.max(blockStart, start + firstShift);
+  return {
+    text: text.slice(0, blockStart) + lines.join("\n") + text.slice(blockEnd),
+    start: nextStart,
+    end: Math.max(nextStart, end + totalShift),
+  };
 }
 
-export function JsonEditor({ value, onChange, readOnly = false, autoFormat = true, detail = false, ariaLabel }: {
+function renderHighlightedLine(line: string): ReactNode {
+  if (!line || line.length > TOKENIZE_LINE_MAX_CHARS) {
+    return line || " ";
+  }
+  const nodes: ReactNode[] = [];
+  let cursor = 0;
+  let tokenIndex = 0;
+
+  let prefix = "";
+  const sseMatch = /^(\s*data:\s*)/.exec(line);
+  if (sseMatch) {
+    prefix = sseMatch[1];
+    nodes.push(<span key="sse" className={styles.tokPunct}>{prefix}</span>);
+    cursor = prefix.length;
+  }
+
+  JSON_TOKEN_RE.lastIndex = cursor;
+  let match: RegExpExecArray | null;
+  while ((match = JSON_TOKEN_RE.exec(line)) !== null) {
+    if (match.index > cursor) {
+      nodes.push(line.slice(cursor, match.index));
+    }
+    const [raw, strLiteral, keyColon, keyword] = match;
+    if (strLiteral !== undefined) {
+      if (keyColon !== undefined) {
+        nodes.push(
+          <span key={tokenIndex++} className={styles.tokKey}>{strLiteral}</span>,
+          <span key={tokenIndex++} className={styles.tokPunct}>{keyColon}</span>,
+        );
+      } else {
+        nodes.push(<span key={tokenIndex++} className={styles.tokString}>{raw}</span>);
+      }
+    } else if (keyword !== undefined) {
+      nodes.push(
+        <span
+          key={tokenIndex++}
+          className={keyword === "null" ? styles.tokNull : styles.tokBool}
+        >
+          {raw}
+        </span>,
+      );
+    } else if (raw.length === 1 && "{}[],:".includes(raw)) {
+      nodes.push(<span key={tokenIndex++} className={styles.tokPunct}>{raw}</span>);
+    } else {
+      nodes.push(<span key={tokenIndex++} className={styles.tokNumber}>{raw}</span>);
+    }
+    cursor = match.index + raw.length;
+  }
+
+  if (cursor === 0) return line;
+  if (cursor < line.length) {
+    nodes.push(line.slice(cursor));
+  }
+  return nodes;
+}
+
+export function JsonEditor({
+  value,
+  onChange,
+  readOnly = false,
+  autoFormat = true,
+  detail = false,
+  ariaLabel,
+}: {
   value: string;
   onChange?: (value: string) => void;
   readOnly?: boolean;
@@ -112,122 +150,198 @@ export function JsonEditor({ value, onChange, readOnly = false, autoFormat = tru
   detail?: boolean;
   ariaLabel: string;
 }) {
-  const rootRef = useRef<HTMLDivElement>(null);
-  const hostRef = useRef<HTMLDivElement>(null);
-  const editorRef = useRef<Monaco.editor.IStandaloneCodeEditor | null>(null);
-  const modelRef = useRef<Monaco.editor.ITextModel | null>(null);
-  const onChangeRef = useRef(onChange);
-  const valueRef = useRef(value);
-  const readOnlyRef = useRef(readOnly);
-  const autoFormatRef = useRef(autoFormat);
-  const ariaLabelRef = useRef(ariaLabel);
-  const changingRef = useRef(false);
-  onChangeRef.current = onChange;
-  valueRef.current = value;
-  readOnlyRef.current = readOnly;
-  autoFormatRef.current = autoFormat;
-  ariaLabelRef.current = ariaLabel;
+  if (readOnly) {
+    return (
+      <ReadOnlyJsonViewer
+        value={value}
+        autoFormat={autoFormat}
+        detail={detail}
+        ariaLabel={ariaLabel}
+      />
+    );
+  }
 
-  const format = () => {
-    const model = modelRef.current;
-    if (!model) return;
-    const formatted = formatStructuredText(model.getValue());
-    if (formatted === model.getValue()) return;
-    changingRef.current = true;
-    model.setValue(formatted);
-    changingRef.current = false;
-    onChangeRef.current?.(formatted);
+  return (
+    <EditableJsonInput
+      value={value}
+      onChange={onChange}
+      autoFormat={autoFormat}
+      detail={detail}
+      ariaLabel={ariaLabel}
+    />
+  );
+}
+
+function ReadOnlyJsonViewer({
+  value,
+  autoFormat,
+  detail,
+  ariaLabel,
+}: {
+  value: string;
+  autoFormat: boolean;
+  detail: boolean;
+  ariaLabel: string;
+}) {
+  const [forceFormatted, setForceFormatted] = useState(false);
+
+  useEffect(() => {
+    setForceFormatted(false);
+  }, [value]);
+
+  const shouldFormat = forceFormatted || (autoFormat && value.length <= AUTO_FORMAT_MAX_BYTES);
+  const displayText = useMemo(
+    () => (shouldFormat ? formatStructuredText(value) : value),
+    [shouldFormat, value],
+  );
+
+  const lines = useMemo<CodeLine[]>(
+    () => displayText.split("\n").map((text, index) => ({ index, text })),
+    [displayText],
+  );
+  const gutterChars = Math.max(3, String(lines.length).length);
+
+  return (
+    <div
+      className={[styles.root, detail && styles.detail].filter(Boolean).join(" ")}
+      style={{ "--json-gutter-chars": gutterChars } as React.CSSProperties}
+    >
+      <div className={styles.toolbar}>
+        {!shouldFormat && (
+          <button
+            type="button"
+            className={styles.toolbarButton}
+            onClick={() => setForceFormatted(true)}
+          >
+            {t("格式化")}
+          </button>
+        )}
+        {/* A virtual list only mounts the visible rows, so select-all cannot reach the whole body. */}
+        <button
+          type="button"
+          className={styles.toolbarButton}
+          onClick={() => void copyText(displayText).catch(() => undefined)}
+        >
+          {t("复制")}
+        </button>
+      </div>
+      <div className={styles.viewerWrap} role="region" aria-label={ariaLabel} tabIndex={0}>
+        <VirtualList
+          items={lines}
+          itemKey="index"
+          estimatedItemHeight={19}
+          overscan={12}
+          className={styles.viewerList}
+          contentClassName={styles.viewerContent}
+        >
+          {(line) => (
+            <div className={styles.lineRow}>
+              <span className={styles.lineNumber} aria-hidden="true">{line.index + 1}</span>
+              <span className={styles.lineCode}>{renderHighlightedLine(line.text)}</span>
+            </div>
+          )}
+        </VirtualList>
+      </div>
+    </div>
+  );
+}
+
+function EditableJsonInput({
+  value,
+  onChange,
+  autoFormat,
+  detail,
+  ariaLabel,
+}: {
+  value: string;
+  onChange?: (value: string) => void;
+  autoFormat: boolean;
+  detail: boolean;
+  ariaLabel: string;
+}) {
+  const textareaRef = useRef<HTMLTextAreaElement>(null);
+  const gutterRef = useRef<HTMLDivElement>(null);
+  const [draft, setDraft] = useState(() => (autoFormat ? formatStructuredText(value) : value));
+  const lastEmittedRef = useRef(value);
+
+  useEffect(() => {
+    if (value === lastEmittedRef.current) return;
+    lastEmittedRef.current = value;
+    setDraft(autoFormat ? formatStructuredText(value) : value);
+  }, [autoFormat, value]);
+
+  const commitText = (next: string) => {
+    setDraft(next);
+    lastEmittedRef.current = next;
+    onChange?.(next);
   };
 
-  useEffect(() => {
-    const host = hostRef.current;
-    const root = rootRef.current;
-    if (!host || !root) return;
-    let disposed = false;
-    let contentSubscription: Monaco.IDisposable | null = null;
-    let blurSubscription: Monaco.IDisposable | null = null;
-    let themeObserver: MutationObserver | null = null;
-    void loadMonaco().then((monaco) => {
-      if (disposed) return;
-      applyEditorTheme(monaco);
-      const rootStyles = getComputedStyle(root);
-      const fontSize = Number.parseFloat(rootStyles.getPropertyValue("--json-editor-font-size"));
-      const fontFamily = rootStyles.getPropertyValue("--oa-code-font").trim();
-      const initialValue = autoFormatRef.current ? formatStructuredText(valueRef.current) : valueRef.current;
-      const model = monaco.editor.createModel(initialValue, "json");
-      const editor = monaco.editor.create(host, {
-        model,
-        theme: "cursor-byok",
-        ariaLabel: ariaLabelRef.current,
-        readOnly: readOnlyRef.current,
-        domReadOnly: readOnlyRef.current,
-        automaticLayout: true,
-        fontFamily: fontFamily || undefined,
-        fontSize: Number.isFinite(fontSize) ? fontSize : undefined,
-        minimap: { enabled: false },
-        glyphMargin: false,
-        folding: true,
-        lineNumbersMinChars: 3,
-        overviewRulerLanes: 0,
-        overviewRulerBorder: false,
-        renderLineHighlight: "none",
-        scrollBeyondLastLine: false,
-        smoothScrolling: true,
-        wordWrap: "off",
-        padding: { top: 8, bottom: 16 },
-        stickyScroll: { enabled: false },
-        contextmenu: true,
-        formatOnPaste: !readOnlyRef.current,
-        formatOnType: !readOnlyRef.current,
-        scrollbar: { alwaysConsumeMouseWheel: false },
-      });
-      editorRef.current = editor;
-      modelRef.current = model;
-      const remeasure = () => {
-        if (disposed) return;
-        monaco.editor.remeasureFonts();
-        editor.layout();
-      };
-      requestAnimationFrame(remeasure);
-      void document.fonts?.ready.then(remeasure);
-      contentSubscription = model.onDidChangeContent(() => {
-        if (!changingRef.current) onChangeRef.current?.(model.getValue());
-      });
-      blurSubscription = editor.onDidBlurEditorWidget(() => {
-        if (!readOnlyRef.current && autoFormatRef.current) format();
-      });
-      themeObserver = new MutationObserver(() => applyEditorTheme(monaco));
-      themeObserver.observe(document.documentElement, { attributes: true, attributeFilter: ["data-theme"] });
+  const format = () => {
+    const formatted = formatStructuredText(draft);
+    if (formatted === draft) return;
+    commitText(formatted);
+  };
+
+  const handleKeyDown = (event: KeyboardEvent<HTMLTextAreaElement>) => {
+    const { selectionStart: start, selectionEnd: end } = event.currentTarget;
+    // Tab and Shift+Tab reindent a selection that spans lines. In every other case
+    // the key keeps its meaning, so the keyboard can always leave the field.
+    if (start === end || !draft.slice(start, end).includes("\n")) return;
+    event.preventDefault();
+    const next = reindentSelectedLines(draft, start, end, event.shiftKey);
+    commitText(next.text);
+    requestAnimationFrame(() => {
+      const node = textareaRef.current;
+      if (!node) return;
+      node.selectionStart = next.start;
+      node.selectionEnd = next.end;
     });
-    return () => {
-      disposed = true;
-      themeObserver?.disconnect();
-      blurSubscription?.dispose();
-      contentSubscription?.dispose();
-      editorRef.current?.dispose();
-      modelRef.current?.dispose();
-      editorRef.current = null;
-      modelRef.current = null;
-    };
-  }, []);
+  };
 
-  useEffect(() => {
-    const model = modelRef.current;
-    const next = readOnly && autoFormat ? formatStructuredText(value) : value;
-    if (!model || model.getValue() === next) return;
-    changingRef.current = true;
-    model.setValue(next);
-    changingRef.current = false;
-  }, [autoFormat, readOnly, value]);
+  const lineCount = useMemo(() => Math.max(1, draft.split("\n").length), [draft]);
+  const valid = useMemo(() => isJsonObjectOrEmpty(draft), [draft]);
+  const gutterChars = Math.max(3, String(lineCount).length);
 
-  useEffect(() => {
-    editorRef.current?.updateOptions({ readOnly, domReadOnly: readOnly, ariaLabel });
-  }, [ariaLabel, readOnly]);
-
-  return <div ref={rootRef} className={[styles.root, detail && styles.detail].filter(Boolean).join(" ")}>
-    <div className={styles.toolbar}>
-      <button type="button" className={styles.formatButton} onClick={format}>{t("格式化")}</button>
+  return (
+    <div
+      className={[styles.root, detail && styles.detail].filter(Boolean).join(" ")}
+      style={{ "--json-gutter-chars": gutterChars } as React.CSSProperties}
+    >
+      <div className={styles.toolbar}>
+        {!valid && (
+          <span className={styles.invalid} role="status">{t("JSON 格式无效")}</span>
+        )}
+        <button type="button" className={styles.toolbarButton} onClick={format}>
+          {t("格式化")}
+        </button>
+      </div>
+      <div className={styles.editorWrap}>
+        <div ref={gutterRef} className={styles.editorGutter} aria-hidden="true">
+          {Array.from({ length: lineCount }, (_, index) => (
+            <div key={index} className={styles.gutterNumber}>{index + 1}</div>
+          ))}
+        </div>
+        <textarea
+          ref={textareaRef}
+          aria-label={ariaLabel}
+          className={styles.textarea}
+          value={draft}
+          spellCheck={false}
+          autoCapitalize="off"
+          autoCorrect="off"
+          wrap="off"
+          onScroll={(event) => {
+            if (gutterRef.current) {
+              gutterRef.current.scrollTop = event.currentTarget.scrollTop;
+            }
+          }}
+          onChange={(event) => commitText(event.target.value)}
+          onKeyDown={handleKeyDown}
+          onBlur={() => {
+            if (autoFormat) format();
+          }}
+        />
+      </div>
     </div>
-    <div ref={hostRef} className={styles.host} />
-  </div>;
+  );
 }

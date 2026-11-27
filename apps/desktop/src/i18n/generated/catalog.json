@@ -33,7 +33,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 132,
+          "line": 142,
           "column": 30
         }
       ]
@@ -179,12 +179,12 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 42,
+          "line": 43,
           "column": 64
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 160,
+          "line": 170,
           "column": 32
         },
         {
@@ -554,7 +554,7 @@
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 280,
+          "line": 290,
           "column": 86
         }
       ]
@@ -972,7 +972,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 269,
+          "line": 279,
           "column": 26
         }
       ]
@@ -1068,7 +1068,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 194,
+          "line": 204,
           "column": 20
         }
       ]
@@ -1313,12 +1313,12 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 43,
+          "line": 44,
           "column": 57
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 161,
+          "line": 171,
           "column": 29
         },
         {
@@ -2043,7 +2043,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 244,
+          "line": 254,
           "column": 46
         }
       ]
@@ -2122,7 +2122,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 282,
+          "line": 292,
           "column": 21
         },
         {
@@ -2528,7 +2528,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 187,
+          "line": 197,
           "column": 20
         }
       ]
@@ -2897,7 +2897,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 270,
+          "line": 280,
           "column": 25
         }
       ]
@@ -2998,7 +2998,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 159,
+          "line": 169,
           "column": 26
         },
         {
@@ -3218,6 +3218,11 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 211,
           "column": 30
+        },
+        {
+          "file": "shared/ui/JsonEditor.tsx",
+          "line": 225,
+          "column": 12
         }
       ]
     },
@@ -3242,7 +3247,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 544,
+          "line": 545,
           "column": 43
         }
       ]
@@ -3492,12 +3497,12 @@
       "refs": [
         {
           "file": "shared/store/appStore.ts",
-          "line": 290,
+          "line": 302,
           "column": 23
         },
         {
           "file": "shared/store/appStore.ts",
-          "line": 297,
+          "line": 309,
           "column": 25
         }
       ]
@@ -3545,7 +3550,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 236,
+          "line": 246,
           "column": 71
         }
       ]
@@ -3581,7 +3586,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 539,
+          "line": 540,
           "column": 43
         }
       ]
@@ -3778,7 +3783,7 @@
       "refs": [
         {
           "file": "shared/api.ts",
-          "line": 480,
+          "line": 481,
           "column": 21
         }
       ]
@@ -3983,7 +3988,7 @@
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 179,
+          "line": 189,
           "column": 66
         },
         {
@@ -4315,7 +4320,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 200,
+          "line": 210,
           "column": 20
         }
       ]
@@ -4444,6 +4449,18 @@
           "file": "features/home/metrics/HomeMetrics.tsx",
           "line": 188,
           "column": 15
+        }
+      ]
+    },
+    "9a2a4a8c3cdd59c5": {
+      "source": "JSON 格式无效",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shared/ui/JsonEditor.tsx",
+          "line": 312,
+          "column": 59
         }
       ]
     },
@@ -5108,7 +5125,7 @@
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 288,
+          "line": 298,
           "column": 49
         }
       ]
@@ -5163,12 +5180,12 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 30,
+          "line": 31,
           "column": 38
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 34,
+          "line": 35,
           "column": 31
         }
       ]
@@ -5936,7 +5953,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 275,
+          "line": 285,
           "column": 33
         },
         {
@@ -6268,7 +6285,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 244,
+          "line": 254,
           "column": 57
         }
       ]
@@ -6292,12 +6309,12 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 44,
+          "line": 45,
           "column": 60
         },
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 162,
+          "line": 172,
           "column": 65
         },
         {
@@ -6444,7 +6461,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 213,
+          "line": 223,
           "column": 73
         }
       ]
@@ -6790,7 +6807,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 236,
+          "line": 246,
           "column": 58
         }
       ]
@@ -7008,7 +7025,7 @@
       "refs": [
         {
           "file": "features/calls/CallsPage.tsx",
-          "line": 231,
+          "line": 241,
           "column": 26
         }
       ]
@@ -7109,8 +7126,13 @@
       "refs": [
         {
           "file": "shared/ui/JsonEditor.tsx",
-          "line": 229,
-          "column": 79
+          "line": 216,
+          "column": 14
+        },
+        {
+          "file": "shared/ui/JsonEditor.tsx",
+          "line": 315,
+          "column": 12
         }
       ]
     },
