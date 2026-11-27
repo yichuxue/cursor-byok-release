@@ -15,7 +15,8 @@ import { CallDetails } from "./CallDetails";
 import { CallTable, type CallTableDensity } from "./CallTable";
 import styles from "./CallsPage.module.scss";
 
-const CALL_REFRESH_INTERVAL_MS = 2_000;
+const CALL_ACTIVE_REFRESH_INTERVAL_MS = 2_000;
+const CALL_IDLE_REFRESH_INTERVAL_MS = 10_000;
 
 type StatusFilter = "all" | "completed" | "failed" | "running";
 
@@ -69,6 +70,19 @@ export function CallsPage() {
     }
   }, [searchParams, setSearchParams]);
 
+  const counts = useMemo(() => {
+    let completed = 0;
+    let failed = 0;
+    let running = 0;
+    for (const call of calls) {
+      if (matchesStatus(call, "completed")) completed += 1;
+      else if (matchesStatus(call, "failed")) failed += 1;
+      else running += 1;
+    }
+    return { all: calls.length, completed, failed, running };
+  }, [calls]);
+  const hasRunningCalls = counts.running > 0;
+
   useEffect(() => {
     let disposed = false;
     const refreshCalls = () => {
@@ -78,16 +92,24 @@ export function CallsPage() {
     };
 
     refreshCalls();
-    const interval = window.setInterval(refreshCalls, CALL_REFRESH_INTERVAL_MS);
     window.addEventListener("focus", refreshCalls);
     document.addEventListener("visibilitychange", refreshCalls);
     return () => {
       disposed = true;
-      window.clearInterval(interval);
       window.removeEventListener("focus", refreshCalls);
       document.removeEventListener("visibilitychange", refreshCalls);
     };
   }, []);
+
+  useEffect(() => {
+    const intervalMs = hasRunningCalls ? CALL_ACTIVE_REFRESH_INTERVAL_MS : CALL_IDLE_REFRESH_INTERVAL_MS;
+    const interval = window.setInterval(() => {
+      if (document.visibilityState === "visible") {
+        void appStore.refreshCalls();
+      }
+    }, intervalMs);
+    return () => window.clearInterval(interval);
+  }, [hasRunningCalls]);
 
   useEffect(() => {
     if (!selectedCallId) {
@@ -109,18 +131,6 @@ export function CallsPage() {
     });
     return () => { cancelled = true; };
   }, [selectedCallId]);
-
-  const counts = useMemo(() => {
-    let completed = 0;
-    let failed = 0;
-    let running = 0;
-    for (const call of calls) {
-      if (matchesStatus(call, "completed")) completed += 1;
-      else if (matchesStatus(call, "failed")) failed += 1;
-      else running += 1;
-    }
-    return { all: calls.length, completed, failed, running };
-  }, [calls]);
 
   const modelOptions = useMemo(() => {
     const names = new Map<string, string>();
