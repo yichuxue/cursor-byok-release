@@ -11,6 +11,7 @@ import { appStore, useAppStore } from "../shared/store/appStore";
 import { AppStatusBar } from "./AppStatusBar";
 import styles from "./AppLayout.module.scss";
 import { PageActionsTarget } from "./PageActions";
+import { PageErrorBoundary } from "./PageErrorBoundary";
 import { UpdateDialog } from "./UpdateDialog";
 
 const keptAlivePages = ["/", "/calls", "/settings", "/harness/cursor", "/plugins"];
@@ -45,16 +46,18 @@ export function AppLayout() {
           <UpdateDialog />
         </div>
         <PageActionsTarget.Provider value={{ left: leftActionTarget, right: rightActionTarget }}>
-          <Suspense fallback={<div className={styles.pageSkeleton} aria-hidden="true" />}>
-            <KeepAliveRouteOutlet
-              activeCacheKey={location.pathname}
-              include={keptAlivePages}
-              max={keptAlivePages.length}
-              enableActivity
-              containerClassName={styles.keepAliveContainer}
-              cacheNodeClassName={styles.keepAlivePage}
-            />
-          </Suspense>
+          <PageErrorBoundary className={styles.pageError} resetKey={location.pathname}>
+            <Suspense fallback={<div className={styles.pageSkeleton} aria-hidden="true" />}>
+              <KeepAliveRouteOutlet
+                activeCacheKey={location.pathname}
+                include={keptAlivePages}
+                max={keptAlivePages.length}
+                enableActivity
+                containerClassName={styles.keepAliveContainer}
+                cacheNodeClassName={styles.keepAlivePage}
+              />
+            </Suspense>
+          </PageErrorBoundary>
         </PageActionsTarget.Provider>
       </main>
     </PageLayout>

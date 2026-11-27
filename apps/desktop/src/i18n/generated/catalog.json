@@ -846,7 +846,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 284,
+          "line": 285,
           "column": 18
         }
       ]
@@ -2069,7 +2069,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 146,
+          "line": 147,
           "column": 16
         }
       ]
@@ -2199,7 +2199,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 278,
+          "line": 279,
           "column": 41
         }
       ]
@@ -3170,7 +3170,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 280,
+          "line": 281,
           "column": 18
         }
       ]
@@ -3612,6 +3612,18 @@
           "file": "features/settings/SettingsPage.tsx",
           "line": 358,
           "column": 23
+        }
+      ]
+    },
+    "7bdd5ce1e298a972": {
+      "source": "重新加载",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/PageErrorBoundary.tsx",
+          "line": 41,
+          "column": 12
         }
       ]
     },
@@ -5180,12 +5192,12 @@
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 31,
+          "line": 32,
           "column": 38
         },
         {
           "file": "shell/AppLayout.tsx",
-          "line": 35,
+          "line": 36,
           "column": 31
         }
       ]
@@ -5743,6 +5755,18 @@
           "file": "features/plugins/PluginResourcePanels.tsx",
           "line": 447,
           "column": 66
+        }
+      ]
+    },
+    "c760207ca6efb0b3": {
+      "source": "这个页面没有渲染出来。",
+      "kind": "text",
+      "placeholders": [],
+      "refs": [
+        {
+          "file": "shell/PageErrorBoundary.tsx",
+          "line": 38,
+          "column": 13
         }
       ]
     },
@@ -6523,7 +6547,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 276,
+          "line": 277,
           "column": 60
         }
       ]
@@ -7076,7 +7100,7 @@
       "refs": [
         {
           "file": "features/home/charts/ContributionCalendarChart.tsx",
-          "line": 292,
+          "line": 293,
           "column": 23
         }
       ]

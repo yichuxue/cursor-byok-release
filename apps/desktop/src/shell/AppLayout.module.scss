@@ -56,7 +56,8 @@
   }
 }
 
-.pageSkeleton {
+.pageSkeleton,
+.pageError {
   width: calc(100% - var(--app-page-padding) * 2);
   max-width: var(--app-page-max-width);
   height: calc(100% - var(--app-content-top) - 14px);
@@ -64,4 +65,25 @@
   border-radius: var(--oa-card-radius);
   border: 1px solid var(--oa-border-hairline);
   background: var(--oa-bg-surface);
+}
+
+.pageError {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  justify-content: center;
+  gap: 10px;
+  padding: 20px;
+
+  p {
+    margin: 0;
+    color: var(--oa-danger);
+  }
+
+  code {
+    max-width: 100%;
+    font-family: var(--oa-code-font);
+    font-size: type.$font-size-2xs;
+    overflow-wrap: anywhere;
+  }
 }
