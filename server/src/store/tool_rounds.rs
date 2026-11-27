@@ -208,14 +208,15 @@ impl Store {
             }),
             runtime_event_id: None,
         };
-        let checkpoint = Self::append_checkpoint_tx(
-            &mut tx,
-            conversation_id,
-            run_id,
-            CheckpointId(head),
-            &[assistant_message, result_message],
-        )
-        .await?;
+        let (checkpoint, next_cached) = self
+            .append_checkpoint_cached_tx(
+                &mut tx,
+                conversation_id,
+                run_id,
+                CheckpointId(head),
+                &[assistant_message, result_message],
+            )
+            .await?;
 
         sqlx::query(
             "UPDATE tool_round_calls SET status = 'completed', completion_seq = ?,
@@ -250,6 +251,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
+        self.checkpoints.insert(checkpoint, next_cached);
         Ok(ToolCommit {
             checkpoint_id: checkpoint,
             tool_round_version: (version + 1) as u64,

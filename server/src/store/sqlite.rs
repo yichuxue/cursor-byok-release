@@ -1,5 +1,5 @@
 //! Initializes and configures SQLite storage.
-use std::{str::FromStr, time::Duration};
+use std::{str::FromStr, sync::Arc, time::Duration};
 
 use sqlx::{
     sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions, SqliteSynchronous},
@@ -8,12 +8,13 @@ use sqlx::{
 
 use crate::Result;
 
-use super::{migrations, writer::WriteCoordinator};
+use super::{checkpoints::CheckpointCache, migrations, writer::WriteCoordinator};
 
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
     pub(crate) writes: WriteCoordinator,
+    pub(crate) checkpoints: Arc<CheckpointCache>,
 }
 
 impl Store {
@@ -33,6 +34,7 @@ impl Store {
         Ok(Self {
             pool,
             writes: WriteCoordinator::default(),
+            checkpoints: Arc::new(CheckpointCache::default()),
         })
     }
 
