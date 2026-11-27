@@ -23,7 +23,9 @@ impl Store {
             .create_if_missing(true)
             .foreign_keys(true)
             .journal_mode(SqliteJournalMode::Wal)
-            .synchronous(SqliteSynchronous::Full)
+            // In WAL mode NORMAL keeps every committed transaction across an app
+            // crash. Only an OS crash or a power loss can roll back the last commits.
+            .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5));
         let database_path = options.get_filename().to_owned();
         let pool = SqlitePoolOptions::new()
