@@ -193,6 +193,15 @@ fn create_main_window(
         .visible(true)
         .background_color(Color(9, 9, 11, 255));
 
+    #[cfg(windows)]
+    let builder = builder
+        // 禁用本地控制窗口用不到的 SmartScreen、WebOOUI 并阻止本地回环被系统代理劫持,
+        // 缩短 Windows 11 上 WebView2 冷启动到首帧渲染的耗时。wry 一旦收到自定义参数就会
+        // 整体替换它自己的默认值,所以前半段的默认禁用项要原样写回。
+        .additional_browser_args(
+            "--disable-features=msWebOOUI,msPdfOOUI,msSmartScreenProtection --no-proxy-server",
+        );
+
     #[cfg(target_os = "macos")]
     let builder = builder
         .title_bar_style(tauri::TitleBarStyle::Overlay)
