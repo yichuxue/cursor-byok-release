@@ -1,14 +1,42 @@
 //! Implements the configured external search provider adapter.
-use std::sync::Arc;
+use std::{
+    sync::{
+        atomic::{AtomicU64, AtomicUsize, Ordering},
+        Arc,
+    },
+    time::Duration,
+};
 
 use semble_core::{ContentType, FindRelatedRequest, SearchEngine, SearchRequest, SembleConfig};
 use serde::Deserialize;
 use serde_json::Value;
-use tokio::sync::OnceCell;
+use tokio::sync::Mutex;
 
 use crate::{store::Store, Error, Result};
 
-static ENGINE: OnceCell<Arc<SearchEngine>> = OnceCell::const_new();
+const ENGINE_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
+
+static ENGINE: Mutex<Option<Arc<SearchEngine>>> = Mutex::const_new(None);
+static ACTIVE_QUERIES: AtomicUsize = AtomicUsize::new(0);
+static ENGINE_GENERATION: AtomicU64 = AtomicU64::new(0);
+
+struct ActiveQueryGuard;
+
+impl ActiveQueryGuard {
+    fn acquire() -> Self {
+        ACTIVE_QUERIES.fetch_add(1, Ordering::AcqRel);
+        ENGINE_GENERATION.fetch_add(1, Ordering::AcqRel);
+        Self
+    }
+}
+
+impl Drop for ActiveQueryGuard {
+    fn drop(&mut self) {
+        if ACTIVE_QUERIES.fetch_sub(1, Ordering::AcqRel) == 1 {
+            schedule_engine_reap();
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -64,6 +92,7 @@ pub(crate) async fn execute(
         ),
         _ => return Err(format!("unsupported Semble tool: {tool_name}")),
     };
+    let _active = ActiveQueryGuard::acquire();
     let engine = engine(store).await.map_err(|error| error.to_string())?;
     tokio::task::spawn_blocking(move || match operation {
         Operation::Search(arguments) => engine
@@ -92,23 +121,47 @@ pub(crate) async fn execute(
 }
 
 async fn engine(store: Option<Store>) -> Result<Arc<SearchEngine>> {
-    ENGINE
-        .get_or_try_init(|| async move {
-            let builder = match store {
-                Some(store) => crate::network::blocking_client_builder(&store).await?,
-                None => reqwest::blocking::Client::builder().use_native_tls(),
-            };
-            tokio::task::spawn_blocking(move || {
-                let client = builder.build()?;
-                SearchEngine::load_default_with_client(SembleConfig::default(), &client)
-                    .map(Arc::new)
-                    .map_err(|error| Error::Config(format!("load Semble search engine: {error}")))
-            })
-            .await
-            .map_err(|error| Error::Config(format!("load Semble search engine: {error}")))?
-        })
-        .await
-        .cloned()
+    let mut cached = ENGINE.lock().await;
+    if let Some(engine) = cached.as_ref() {
+        return Ok(engine.clone());
+    }
+    let builder = match store {
+        Some(store) => crate::network::blocking_client_builder(&store).await?,
+        None => reqwest::blocking::Client::builder().use_native_tls(),
+    };
+    let loaded = tokio::task::spawn_blocking(move || {
+        let client = builder.build()?;
+        SearchEngine::load_default_with_client(SembleConfig::default(), &client)
+            .map(Arc::new)
+            .map_err(|error| Error::Config(format!("load Semble search engine: {error}")))
+    })
+    .await
+    .map_err(|error| Error::Config(format!("load Semble search engine: {error}")))??;
+    *cached = Some(loaded.clone());
+    Ok(loaded)
+}
+
+fn schedule_engine_reap() {
+    let generation = ENGINE_GENERATION
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    let Ok(runtime) = tokio::runtime::Handle::try_current() else {
+        return;
+    };
+    runtime.spawn(async move {
+        tokio::time::sleep(ENGINE_IDLE_TIMEOUT).await;
+        if ENGINE_GENERATION.load(Ordering::Acquire) != generation
+            || ACTIVE_QUERIES.load(Ordering::Acquire) != 0
+        {
+            return;
+        }
+        let mut cached = ENGINE.lock().await;
+        if ENGINE_GENERATION.load(Ordering::Acquire) == generation
+            && ACTIVE_QUERIES.load(Ordering::Acquire) == 0
+        {
+            cached.take();
+        }
+    });
 }
 
 fn json_value(response: semble_core::SearchResponse) -> semble_core::Result<Value> {

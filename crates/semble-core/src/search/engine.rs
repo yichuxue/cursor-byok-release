@@ -3,7 +3,7 @@
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Weak},
 };
 
 use parking_lot::Mutex;
@@ -30,7 +30,7 @@ pub struct SearchEngine {
     repository: IndexRepository,
 }
 
-static EMBEDDERS: LazyLock<Mutex<HashMap<PathBuf, Arc<StaticEmbedder>>>> =
+static EMBEDDERS: LazyLock<Mutex<HashMap<PathBuf, Weak<StaticEmbedder>>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
 impl SearchEngine {
@@ -46,15 +46,15 @@ impl SearchEngine {
         client: &reqwest::blocking::Client,
     ) -> Result<Self> {
         let model_path = ModelAssets::model_path(&config.cache_dir);
-        let cached = { EMBEDDERS.lock().get(&model_path).cloned() };
+        let cached = { EMBEDDERS.lock().get(&model_path).and_then(Weak::upgrade) };
         let embedder = if let Some(embedder) = cached {
             embedder
         } else {
             let assets = ModelAssets::ensure_with_client(&config.cache_dir, client)?;
             let embedder = Arc::new(StaticEmbedder::load(&assets.model, &assets.tokenizer)?);
-            EMBEDDERS
-                .lock()
-                .insert(assets.model.clone(), embedder.clone());
+            let mut embedders = EMBEDDERS.lock();
+            embedders.retain(|_, value| value.strong_count() > 0);
+            embedders.insert(assets.model.clone(), Arc::downgrade(&embedder));
             embedder
         };
         Ok(Self::with_embedder(config, embedder))

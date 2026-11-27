@@ -4,14 +4,14 @@ use std::{
     path::PathBuf,
     process::Stdio,
     sync::{
-        atomic::{AtomicBool, Ordering},
+        atomic::{AtomicBool, AtomicU64, Ordering},
         Arc,
     },
     time::Duration,
 };
 
 use tokio::{
-    io::{AsyncBufReadExt, AsyncWriteExt, BufReader},
+    io::{AsyncBufReadExt, AsyncRead, AsyncWriteExt, BufReader},
     process::{Child, ChildStdin},
     sync::{mpsc, Mutex},
 };
@@ -26,6 +26,7 @@ use super::{
 use crate::{provider::CallRecorder, store::Store, Error, Result};
 
 const INVOCATION_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+const WORKER_IDLE_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 const MAX_NETWORK_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_STREAM_BYTES: u64 = 256 * 1024 * 1024;
 
@@ -53,11 +54,16 @@ struct PluginWorkerInner {
     host: HostContext,
     process: Mutex<Option<WorkerProcess>>,
     pending: Pending,
+    activity_generation: AtomicU64,
 }
 
 struct WorkerProcess {
     child: Child,
     stdin: Arc<Mutex<ChildStdin>>,
+    /// Set when the host stops this process on purpose. Its reader then leaves
+    /// the pending map alone: by the time the process exits, the entries in it
+    /// may belong to a worker started in its place.
+    retired: Arc<AtomicBool>,
 }
 
 struct InvocationState {
@@ -121,6 +127,7 @@ impl PluginWorker {
                 loader,
                 process: Mutex::new(None),
                 pending: Arc::new(Mutex::new(HashMap::new())),
+                activity_generation: AtomicU64::new(0),
             }),
         }
     }
@@ -178,6 +185,9 @@ impl PluginWorker {
         allowed_origins: HashSet<String>,
     ) -> Result<mpsc::UnboundedReceiver<WorkerStreamItem>> {
         let id = uuid::Uuid::new_v4().to_string();
+        self.inner
+            .activity_generation
+            .fetch_add(1, Ordering::AcqRel);
         let request_cancellation = CancellationToken::new();
         self.inner.host.invocations.lock().await.insert(
             id.clone(),
@@ -225,9 +235,11 @@ impl PluginWorker {
                     let _ = sender.send(WorkerStreamItem::Result(Err(Error::Cancelled)));
                     inner.pending.lock().await.remove(&request_id);
                     inner.host.invocations.lock().await.remove(&request_id);
+                    schedule_idle_reap(inner);
                 }
                 _ = sender.closed() => {
                     inner.host.invocations.lock().await.remove(&request_id);
+                    schedule_idle_reap(inner);
                 }
             }
         });
@@ -235,7 +247,11 @@ impl PluginWorker {
     }
 
     pub async fn stop(&self) {
+        self.inner
+            .activity_generation
+            .fetch_add(1, Ordering::AcqRel);
         if let Some(mut process) = self.inner.process.lock().await.take() {
+            process.retired.store(true, Ordering::Release);
             let _ = process.child.kill().await;
         }
         fail_pending(&self.inner.pending, "plugin worker stopped").await;
@@ -244,6 +260,7 @@ impl PluginWorker {
     async fn cleanup(&self, id: &str) {
         self.inner.pending.lock().await.remove(id);
         self.inner.host.invocations.lock().await.remove(id);
+        schedule_idle_reap(self.inner.clone());
     }
 
     async fn stdin(&self) -> Result<Arc<Mutex<ChildStdin>>> {
@@ -316,24 +333,66 @@ impl PluginWorker {
             .stderr
             .take()
             .ok_or_else(|| Error::Config("cannot open plugin worker stderr".into()))?;
+        let retired = Arc::new(AtomicBool::new(false));
         spawn_stdout_reader(
             self.inner.plugin_id.clone(),
             stdout,
             stdin.clone(),
             self.inner.pending.clone(),
             self.inner.host.clone(),
+            retired.clone(),
         );
         spawn_stderr_reader(self.inner.plugin_id.clone(), stderr);
-        Ok(WorkerProcess { child, stdin })
+        schedule_idle_reap(self.inner.clone());
+        Ok(WorkerProcess {
+            child,
+            stdin,
+            retired,
+        })
     }
+}
+
+/// Reaps the worker once it has seen no activity for [`WORKER_IDLE_TIMEOUT`].
+fn schedule_idle_reap(inner: Arc<PluginWorkerInner>) {
+    let generation = inner
+        .activity_generation
+        .fetch_add(1, Ordering::AcqRel)
+        .wrapping_add(1);
+    tokio::spawn(async move {
+        tokio::time::sleep(WORKER_IDLE_TIMEOUT).await;
+        // Any newer activity schedules its own check.
+        if inner.activity_generation.load(Ordering::Acquire) != generation {
+            return;
+        }
+        let mut process = inner.process.lock().await;
+        if inner.activity_generation.load(Ordering::Acquire) != generation || process.is_none() {
+            return;
+        }
+        if !inner.pending.lock().await.is_empty()
+            || !inner.host.invocations.lock().await.is_empty()
+            || !inner.host.streams.lock().await.is_empty()
+        {
+            drop(process);
+            // Work is still in flight. Its completion may go unnoticed: a caller that
+            // gave up drops its receiver, so no later event would schedule a reap.
+            schedule_idle_reap(inner);
+            return;
+        }
+        if let Some(mut running) = process.take() {
+            running.retired.store(true, Ordering::Release);
+            tracing::debug!(plugin = %inner.plugin_id, "stopping idle plugin worker");
+            let _ = running.child.kill().await;
+        }
+    });
 }
 
 fn spawn_stdout_reader(
     plugin_id: String,
-    stdout: tokio::process::ChildStdout,
+    stdout: impl AsyncRead + Unpin + Send + 'static,
     stdin: Arc<Mutex<ChildStdin>>,
     pending: Pending,
     host: HostContext,
+    retired: Arc<AtomicBool>,
 ) {
     tokio::spawn(async move {
         let mut lines = BufReader::new(stdout).lines();
@@ -399,7 +458,9 @@ fn spawn_stdout_reader(
                 }
             }
         }
-        fail_pending(&pending, &format!("plugin '{plugin_id}' worker exited")).await;
+        if !retired.load(Ordering::Acquire) {
+            fail_pending(&pending, &format!("plugin '{plugin_id}' worker exited")).await;
+        }
     });
 }
 
@@ -976,6 +1037,180 @@ mod tests {
             Err(error) => error,
         };
         assert!(error.to_string().contains("cannot access host"));
+    }
+
+    fn test_host(store: Store) -> HostContext {
+        HostContext {
+            plugin_id: "test".into(),
+            network_hosts: Arc::new(HashSet::new()),
+            resource_origin: false,
+            store,
+            invocations: Arc::new(Mutex::new(HashMap::new())),
+            streams: Arc::new(Mutex::new(HashMap::new())),
+        }
+    }
+
+    /// Connects a store and then pauses the clock, so the five-minute idle
+    /// timeout passes without waiting. Pausing has to come after connecting:
+    /// sqlx acquires connections under a wall-clock timeout.
+    #[cfg(unix)]
+    async fn paused_store(root: &std::path::Path) -> Store {
+        let store = Store::connect(&format!("sqlite://{}", root.join("test.db").display()))
+            .await
+            .unwrap();
+        tokio::time::pause();
+        store
+    }
+
+    /// A worker whose process is a plain `sleep`: the reaper only looks at the
+    /// process slot and the request maps, never at what the process runs.
+    #[cfg(unix)]
+    async fn worker_with_process(
+        root: &std::path::Path,
+    ) -> (Arc<PluginWorkerInner>, Arc<AtomicBool>) {
+        let store = paused_store(root).await;
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        let retired = Arc::new(AtomicBool::new(false));
+        let inner = Arc::new(PluginWorkerInner {
+            host: test_host(store),
+            plugin_id: "test".into(),
+            executable: PathBuf::new(),
+            directory: root.to_path_buf(),
+            entry: PathBuf::new(),
+            loader: PluginDefinitionLoader::for_test(root).unwrap(),
+            process: Mutex::new(Some(WorkerProcess {
+                stdin: Arc::new(Mutex::new(child.stdin.take().unwrap())),
+                child,
+                retired: retired.clone(),
+            })),
+            pending: Arc::new(Mutex::new(HashMap::new())),
+            activity_generation: AtomicU64::new(0),
+        });
+        schedule_idle_reap(inner.clone());
+        (inner, retired)
+    }
+
+    /// The stdin half a reader needs for host replies; nothing is ever written.
+    #[cfg(unix)]
+    fn parked_stdin() -> Arc<Mutex<ChildStdin>> {
+        let mut child = tokio::process::Command::new("sleep")
+            .arg("30")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .unwrap();
+        Arc::new(Mutex::new(child.stdin.take().unwrap()))
+    }
+
+    /// Reads a worker's stdout until it closes. The pending entry stands in for a
+    /// request that arrived while the process was being stopped.
+    #[cfg(unix)]
+    async fn reader_until_exit(
+        retired: bool,
+    ) -> (Pending, mpsc::UnboundedReceiver<WorkerStreamItem>) {
+        let directory = tempfile::tempdir().unwrap();
+        let store = paused_store(directory.path()).await;
+        let (worker_output, stdout) = tokio::io::duplex(64);
+        let pending: Pending = Arc::new(Mutex::new(HashMap::new()));
+        let (sender, receiver) = mpsc::unbounded_channel();
+        pending.lock().await.insert("newer".into(), sender);
+        spawn_stdout_reader(
+            "test".into(),
+            stdout,
+            parked_stdin(),
+            pending.clone(),
+            test_host(store),
+            Arc::new(AtomicBool::new(retired)),
+        );
+        drop(worker_output);
+        (pending, receiver)
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn an_idle_worker_is_stopped_after_the_timeout() {
+        let directory = tempfile::tempdir().unwrap();
+        let (inner, retired) = worker_with_process(directory.path()).await;
+        assert!(!retired.load(Ordering::Acquire));
+
+        tokio::time::sleep(WORKER_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+
+        assert!(retired.load(Ordering::Acquire));
+        assert!(inner.process.lock().await.is_none());
+    }
+
+    /// A caller that gave up on a request is not there to report when the request
+    /// completes, so the reaper has to look again on its own.
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn a_worker_with_work_in_flight_is_stopped_once_it_goes_idle() {
+        let directory = tempfile::tempdir().unwrap();
+        let (inner, retired) = worker_with_process(directory.path()).await;
+        let (sender, _receiver) = mpsc::unbounded_channel();
+        inner
+            .pending
+            .lock()
+            .await
+            .insert("abandoned".into(), sender);
+
+        tokio::time::sleep(2 * WORKER_IDLE_TIMEOUT + Duration::from_secs(1)).await;
+        assert!(!retired.load(Ordering::Acquire));
+
+        inner.pending.lock().await.remove("abandoned");
+        tokio::time::sleep(2 * WORKER_IDLE_TIMEOUT).await;
+
+        assert!(retired.load(Ordering::Acquire));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn newer_activity_cancels_a_scheduled_reap() {
+        let directory = tempfile::tempdir().unwrap();
+        let (inner, retired) = worker_with_process(directory.path()).await;
+
+        tokio::time::sleep(WORKER_IDLE_TIMEOUT - Duration::from_secs(1)).await;
+        inner.activity_generation.fetch_add(1, Ordering::AcqRel);
+        tokio::time::sleep(2 * WORKER_IDLE_TIMEOUT).await;
+
+        assert!(!retired.load(Ordering::Acquire));
+        assert!(inner.process.lock().await.is_some());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_reader_of_a_stopped_worker_leaves_newer_requests_pending() {
+        let (pending, mut receiver) = reader_until_exit(true).await;
+        // The paused clock only moves once the reader has nothing left to do.
+        tokio::time::sleep(Duration::from_secs(1)).await;
+
+        assert!(pending.lock().await.contains_key("newer"));
+        assert!(matches!(
+            receiver.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty)
+        ));
+    }
+
+    #[cfg(unix)]
+    #[tokio::test(flavor = "current_thread")]
+    async fn the_reader_of_a_crashed_worker_fails_its_requests() {
+        let (pending, mut receiver) = reader_until_exit(false).await;
+
+        match receiver.recv().await {
+            Some(WorkerStreamItem::Result(Err(error))) => {
+                assert!(error.to_string().contains("worker exited"))
+            }
+            other => panic!("expected the request to fail, got {other:?}"),
+        }
+        assert!(pending.lock().await.is_empty());
     }
 
     #[tokio::test]

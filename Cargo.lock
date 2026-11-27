@@ -1241,6 +1241,7 @@ dependencies = [
  "image",
  "include_dir",
  "json5",
+ "lru",
  "parking_lot",
  "pem 3.0.6",
  "prost",

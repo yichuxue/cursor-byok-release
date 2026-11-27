@@ -1,13 +1,25 @@
 //! Safetensors-backed mean-pooled and L2-normalized static embedding inference.
 
-use std::{fs, path::Path};
+use std::{fs, path::Path, sync::LazyLock};
 
 use half::f16;
-use rayon::prelude::*;
+use rayon::{prelude::*, ThreadPool, ThreadPoolBuilder};
 use safetensors::{tensor::Dtype, SafeTensors};
 use tokenizers::Tokenizer;
 
 use crate::{Error, Result};
+
+/// Encoding a couple of texts in parallel costs more than it saves.
+const SERIAL_ENCODE_MAX_TEXTS: usize = 2;
+const MAX_ENCODE_THREADS: usize = 4;
+const DEFAULT_ENCODE_THREADS: usize = 2;
+
+static ENCODE_POOL: LazyLock<Option<ThreadPool>> = LazyLock::new(|| {
+    let threads = std::thread::available_parallelism()
+        .map(|count| count.get().clamp(1, MAX_ENCODE_THREADS))
+        .unwrap_or(DEFAULT_ENCODE_THREADS);
+    ThreadPoolBuilder::new().num_threads(threads).build().ok()
+});
 
 pub trait Embedder: Send + Sync {
     fn id(&self) -> &str;
@@ -100,7 +112,14 @@ impl Embedder for StaticEmbedder {
         self.dimensions
     }
     fn encode(&self, texts: &[String]) -> Result<Vec<Vec<f32>>> {
-        texts.par_iter().map(|text| self.encode_one(text)).collect()
+        if texts.len() <= SERIAL_ENCODE_MAX_TEXTS {
+            return texts.iter().map(|text| self.encode_one(text)).collect();
+        }
+        let encode_in_parallel = || texts.par_iter().map(|text| self.encode_one(text)).collect();
+        match ENCODE_POOL.as_ref() {
+            Some(pool) => pool.install(encode_in_parallel),
+            None => encode_in_parallel(),
+        }
     }
 }
 
