@@ -1,3 +1,4 @@
+import { Suspense } from "react";
 import { useState } from "react";
 import KeepAliveRouteOutlet from "keepalive-for-react-router";
 import { useLocation } from "react-router-dom";
@@ -44,14 +45,16 @@ export function AppLayout() {
           <UpdateDialog />
         </div>
         <PageActionsTarget.Provider value={{ left: leftActionTarget, right: rightActionTarget }}>
-          <KeepAliveRouteOutlet
-            activeCacheKey={location.pathname}
-            include={keptAlivePages}
-            max={keptAlivePages.length}
-            enableActivity
-            containerClassName={styles.keepAliveContainer}
-            cacheNodeClassName={styles.keepAlivePage}
-          />
+          <Suspense fallback={<div className={styles.pageSkeleton} aria-hidden="true" />}>
+            <KeepAliveRouteOutlet
+              activeCacheKey={location.pathname}
+              include={keptAlivePages}
+              max={keptAlivePages.length}
+              enableActivity
+              containerClassName={styles.keepAliveContainer}
+              cacheNodeClassName={styles.keepAlivePage}
+            />
+          </Suspense>
         </PageActionsTarget.Provider>
       </main>
     </PageLayout>

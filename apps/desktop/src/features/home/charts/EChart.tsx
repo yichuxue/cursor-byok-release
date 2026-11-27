@@ -31,16 +31,19 @@ export function EChart({ option, className = styles.root, onMouseEnter, onMouseL
     if (!node) return;
     let disposed = false;
     let observer: ResizeObserver | null = null;
-    void loadECharts().then(({ init }) => {
-      if (disposed || !element.current) return;
-      const chart = init(element.current, undefined, { renderer: "canvas" });
-      chartRef.current = chart;
-      chart.setOption(optionRef.current, { notMerge: true });
-      observer = new ResizeObserver(() => chart.resize());
-      observer.observe(element.current);
+    const frame = requestAnimationFrame(() => {
+      void loadECharts().then(({ init }) => {
+        if (disposed || !element.current) return;
+        const chart = init(element.current, undefined, { renderer: "canvas" });
+        chartRef.current = chart;
+        chart.setOption(optionRef.current, { notMerge: true });
+        observer = new ResizeObserver(() => chart.resize());
+        observer.observe(element.current);
+      });
     });
     return () => {
       disposed = true;
+      cancelAnimationFrame(frame);
       observer?.disconnect();
       chartRef.current?.dispose();
       chartRef.current = null;

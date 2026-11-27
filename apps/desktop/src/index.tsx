@@ -8,9 +8,12 @@ import "./styles/globals.scss";
 
 initializeI18n();
 applyTheme(appStore.getSnapshot().theme);
-void appStore.refresh();
 
 const root = ReactDOM.createRoot(document.getElementById("root")!);
 flushSync(() => {
   root.render(<I18nRoot />);
+});
+
+requestAnimationFrame(() => {
+  void appStore.refresh();
 });

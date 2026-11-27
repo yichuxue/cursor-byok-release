@@ -55,3 +55,13 @@
     display: none;
   }
 }
+
+.pageSkeleton {
+  width: calc(100% - var(--app-page-padding) * 2);
+  max-width: var(--app-page-max-width);
+  height: calc(100% - var(--app-content-top) - 14px);
+  margin: var(--app-content-top) auto 14px;
+  border-radius: var(--oa-card-radius);
+  border: 1px solid var(--oa-border-hairline);
+  background: var(--oa-bg-surface);
+}
