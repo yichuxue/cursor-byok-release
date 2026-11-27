@@ -1,10 +1,11 @@
 import { useLayoutEffect, useMemo, useRef, useState } from "react";
-import { init, Rect, type ElementEvent } from "zrender";
+import { Rect, type ElementEvent } from "zrender";
 import type { Locale } from "../../../i18n/runtime";
 import { useI18n } from "../../../i18n/store";
 import { useAppStore } from "../../../shared/store/appStore";
 import { Card } from "../../../shared/ui/Card";
 import { useTooltip, type TooltipAnchor } from "../../../shared/ui/Tooltip";
+import { initZRender as init } from "./echartsRuntime";
 import styles from "./ContributionCalendarChart.module.scss";
 
 export type ContributionDay = {
