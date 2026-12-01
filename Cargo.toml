@@ -1,7 +1,7 @@
 [workspace]
 members = [
     "server",
-    "apps/desktop/src-tauri",
+    "apps/desktop",
     "crates/semble-core",
     "support/benchmarks/semble",
 ]

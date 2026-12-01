@@ -207,13 +207,17 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
             ));
         }
     };
+    decode_payload(request_id, request.append_seqno, payload)
+}
+
+pub fn decode_payload(request_id: &str, seqno: i64, payload: &[u8]) -> Result<DecodedAppend> {
     let message = match agent::AgentClientMessage::decode(payload) {
         Ok(message) => message,
         Err(error) => {
-            match capture_decode_failure(request_id, request.append_seqno, payload) {
+            match capture_decode_failure(request_id, seqno, payload) {
                 Ok(path) => tracing::warn!(
                     request_id,
-                    seqno = request.append_seqno,
+                    seqno,
                     bytes = payload.len(),
                     path = %path.display(),
                     %error,
@@ -221,7 +225,7 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
                 ),
                 Err(capture_error) => tracing::warn!(
                     request_id,
-                    seqno = request.append_seqno,
+                    seqno,
                     bytes = payload.len(),
                     %capture_error,
                     %error,
@@ -235,7 +239,7 @@ pub fn decode(request: &ai::BidiAppendRequest) -> Result<DecodedAppend> {
     };
     Ok(DecodedAppend {
         request_id: request_id.into(),
-        seqno: request.append_seqno,
+        seqno,
         payload_len: payload.len(),
         message,
     })

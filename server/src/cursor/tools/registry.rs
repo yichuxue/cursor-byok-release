@@ -1,6 +1,6 @@
 //! Owns the static Cursor Tool schema catalog and mode-specific selections.
 
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -83,9 +83,27 @@ fn parse_tool(tool: &Value) -> Result<ToolDefinition> {
             .and_then(Value::as_str)
             .ok_or_else(|| Error::Config("tool is missing description".into()))?
             .into(),
-        parameters: function
-            .get("parameters")
-            .cloned()
-            .ok_or_else(|| Error::Config("tool is missing parameters".into()))?,
+        parameters: canonicalize_json(
+            function
+                .get("parameters")
+                .cloned()
+                .ok_or_else(|| Error::Config("tool is missing parameters".into()))?,
+        ),
     })
+}
+
+/// Ensures deterministic lexicographical JSON object key order even when workspace
+/// crates enable `serde_json/preserve_order`, preserving byte-stable tool schema prefixes.
+fn canonicalize_json(value: Value) -> Value {
+    match value {
+        Value::Object(map) => {
+            let sorted: BTreeMap<String, Value> = map
+                .into_iter()
+                .map(|(k, v)| (k, canonicalize_json(v)))
+                .collect();
+            Value::Object(sorted.into_iter().collect())
+        }
+        Value::Array(items) => Value::Array(items.into_iter().map(canonicalize_json).collect()),
+        other => other,
+    }
 }

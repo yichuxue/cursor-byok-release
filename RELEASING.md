@@ -17,11 +17,11 @@ Mac（持有私钥）                                     Windows（不接触私
 
 ```bash
 mkdir -p ~/.config/cursor-byok && chmod 700 ~/.config/cursor-byok
-npm --prefix apps/desktop exec tauri -- signer generate -w ~/.config/cursor-byok/updater-private.key
+python3 support/release/release.py keygen --key ~/.config/cursor-byok/updater-private.key
 ```
 
 - 私钥文件全文和口令存一份到密码管理器。丢了它们，就再也无法给已安装的客户端发更新。
-- 公钥写在 `apps/desktop/src-tauri/tauri.conf.json` 的 `plugins.updater.pubkey`。运行 `python3 support/release/release.py keycheck`，不一致时它会直接打印应该填的值。
+- 公钥写在 `apps/desktop/Cargo.toml` 的 `[package.metadata.cursor_byok]` `updater_pubkey`。运行 `python3 support/release/release.py keycheck`，不一致时它会直接打印应该填的值。
 - 不想要口令的话，在命令里加 `--ci`，生成不带口令的密钥，之后构建时不需要再输入任何东西。
 - 私钥不要放进仓库目录、聊天记录或阿里云。这个目录里有 AI 代理在读写文件。
 
@@ -44,7 +44,7 @@ signing/                        # 已被 .gitignore 忽略，绝不提交
 
 1. 新建 bucket `cursor-byok`（华南1 广州）。新 bucket 默认开启"阻止公共访问"，它优先于读写权限：先在 bucket 的"权限控制"里把它关掉，再把读写权限设为**公共读**。只改读写权限的话，匿名访问仍然返回 403。bucket 里只有公开的安装包。
 2. 建一个 RAM 用户，只授予这个 bucket 的读写权限，为它创建 AccessKey。
-3. bucket 名和地域决定了应用里的更新地址：`tauri.conf.json` 的 `plugins.updater.endpoints` 和 `apps/desktop/src-tauri/src/update/mod.rs` 里的 `PORTABLE_UPDATE_ENDPOINT`。换 bucket 或地域时两处一起改。
+3. bucket 名和地域决定了应用里的更新地址：`apps/desktop/Cargo.toml` 的 `updater_endpoints` 和 `apps/desktop/src/update/mod.rs` 里的 `MACOS_UPDATE_ENDPOINT` / `PORTABLE_UPDATE_ENDPOINT`。换 bucket 或地域时两处一起改。
 
 ### 上传用的凭据和依赖
 
@@ -60,15 +60,15 @@ pip3 install oss2 cryptography
 
 ## 每次发布
 
-1. **改版本号并写发布说明。** `apps/desktop/package.json`、`package-lock.json`（两处）、`src-tauri/Cargo.toml`、`tauri.conf.json`、`Cargo.lock` 里的桌面版本保持一致，并新建 `.github/release-notes/<版本>.md`，首行是 `# Cursor BYOK v<版本>`。这份文件的内容会作为更新说明写进清单。版本号只能递增。
-2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `tauri.conf.json` 里的公钥是同一对，再构建、签名（有开发者证书时还会公证，要等 Apple 审核，通常几分钟），最后检查产物的签名，结果暂存到 `target/publish/<版本>/`。
+1. **改版本号并写发布说明。** `apps/desktop/Cargo.toml` 与 `Cargo.lock` 里的桌面版本保持一致，并新建 `.github/release-notes/<版本>.md`，首行是 `# Cursor BYOK v<版本>`。这份文件的内容会作为更新说明写进清单。版本号只能递增。
+2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `apps/desktop/Cargo.toml` 里的公钥是同一对，再通过 Cargo 构建 GPUI 应用包、签名（有开发者证书时还会公证，要等 Apple 审核，通常几分钟），最后检查产物的签名，结果暂存到 `target/publish/<版本>/`。
 3. **Windows。** 在 Windows 上构建，这一步不需要私钥：
 
    ```bat
    powershell -NoProfile -ExecutionPolicy Bypass -File support\release\build-windows.ps1
    ```
 
-   脚本按 `apps/desktop/package.json` 的版本构建，先清掉 `target\release\bundle\nsis` 里的旧安装包，再执行 `npm run tauri:build -- --bundles nsis --config ../../support/release/windows-build.json`，最后打印 exe 和安装包的路径与 SHA-256。依赖没装过时先在 `apps/desktop` 里执行一次 `npm ci`。
+   脚本按 `apps/desktop/Cargo.toml` 的版本执行 `cargo build --release --locked --package cursor-byok-desktop`，最后打印 exe 的路径与 SHA-256。
 
    把 `target\release\cursor-byok-desktop.exe` 和 `target\release\bundle\nsis\*-setup.exe` 拷回 Mac，然后执行：
 
@@ -113,7 +113,7 @@ https://agent.yichuxue.com/cursor-byok/docs/       # 使用教程，按浏览器
 http://103.117.136.182:8089/                       # 备用入口，下面两个路径相同
 ```
 
-应用侧栏的"使用教程"打开的就是教程地址，它写在 `apps/desktop/src/shell/AppLayout.tsx` 里，换域名时两处一起改。
+应用状态栏的"使用教程"打开的就是教程地址，它写在 `apps/desktop/src/shell/status_bar.rs`（`TUTORIAL_URL`）里，换域名时两处一起改。
 
 ```
 site/                                       # 行数含空行

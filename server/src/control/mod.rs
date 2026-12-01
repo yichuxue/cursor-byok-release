@@ -1,4 +1,4 @@
-//! Exposes the local control API.
+//! Exposes the local control API and in-process ControlService.
 mod calls;
 mod harness;
 mod models;
@@ -8,105 +8,18 @@ mod service;
 mod settings;
 
 use axum::{
-    body::{to_bytes, Body},
-    extract::State,
-    http::{header, header::CONTENT_TYPE, HeaderValue, Method, Request, Response, StatusCode},
-    routing::{any, get, post, put},
+    http::{header, header::CONTENT_TYPE, HeaderValue, Method},
+    routing::{get, post, put},
     Router,
 };
-use tower_http::{
-    cors::{AllowOrigin, CorsLayer},
-    services::ServeDir,
-};
+use tower_http::cors::{AllowOrigin, CorsLayer};
 use url::{Host, Url};
 
 pub use service::{
-    CallDetail, CallSummary, ControlService, DiscoveredModels, LegacyModelImportPreview,
+    CallDetail, CallSummary, ControlService, CursorTraceArtifactDetail, CursorTraceDetail,
+    DiscoveredModels, LegacyModelImportPreview, LegacyModelImportPreviewItem,
     LegacyModelImportResult, ModelConnectivityResult, ModelDiscoveryInput, ObservabilitySettings,
 };
-
-pub fn web_router(service: ControlService, assets: impl AsRef<std::path::Path>) -> Router {
-    Router::new()
-        .nest_service(
-            "/__byok-api__",
-            ServeDir::new(assets).append_index_html_on_directories(true),
-        )
-        .merge(api_router(service))
-}
-
-pub fn proxy_web_router(service: ControlService, target: Url) -> Router {
-    frontend_proxy_router(target).merge(api_router(service))
-}
-
-fn frontend_proxy_router(target: Url) -> Router {
-    let state = FrontendProxy {
-        client: reqwest::Client::new(),
-        target: target.as_str().trim_end_matches('/').to_string(),
-    };
-    Router::new()
-        .route("/__byok-api__/", any(proxy_frontend))
-        .route("/__byok-api__/{*path}", any(proxy_frontend))
-        .with_state(state)
-}
-
-#[derive(Clone)]
-struct FrontendProxy {
-    client: reqwest::Client,
-    target: String,
-}
-
-async fn proxy_frontend(
-    State(proxy): State<FrontendProxy>,
-    request: Request<Body>,
-) -> Response<Body> {
-    let (parts, body) = request.into_parts();
-    let path = parts
-        .uri
-        .path_and_query()
-        .map(|value| value.as_str())
-        .unwrap_or("/__byok-api__/");
-    let mut upstream = proxy
-        .client
-        .request(parts.method, format!("{}{path}", proxy.target));
-    for (name, value) in &parts.headers {
-        if name != header::HOST && name != header::CONNECTION {
-            upstream = upstream.header(name, value);
-        }
-    }
-    let body = match to_bytes(body, 64 * 1024 * 1024).await {
-        Ok(body) => body,
-        Err(error) => return proxy_error(error),
-    };
-    let upstream = match upstream.body(body).send().await {
-        Ok(response) => response,
-        Err(error) => return proxy_error(error),
-    };
-    let status = upstream.status();
-    let headers = upstream.headers().clone();
-    let body = match upstream.bytes().await {
-        Ok(body) => body,
-        Err(error) => return proxy_error(error),
-    };
-    let mut response = Response::new(Body::from(body));
-    *response.status_mut() = status;
-    for (name, value) in &headers {
-        if name != header::CONNECTION
-            && name != header::TRANSFER_ENCODING
-            && name != header::CONTENT_LENGTH
-        {
-            response.headers_mut().insert(name, value.clone());
-        }
-    }
-    response
-}
-
-fn proxy_error(error: impl std::fmt::Display) -> Response<Body> {
-    tracing::warn!(%error, "frontend development proxy failed");
-    Response::builder()
-        .status(StatusCode::BAD_GATEWAY)
-        .body(Body::from("frontend development server is unavailable"))
-        .expect("static proxy error response")
-}
 
 pub fn api_router(service: ControlService) -> Router {
     Router::new()
@@ -235,10 +148,10 @@ pub fn api_router(service: ControlService) -> Router {
             put(harness::set_enabled),
         )
         .with_state(service)
-        .layer(desktop_cors())
+        .layer(local_cors())
 }
 
-fn desktop_cors() -> CorsLayer {
+fn local_cors() -> CorsLayer {
     CorsLayer::new()
         .allow_origin(AllowOrigin::predicate(|origin, _| local_origin(origin)))
         .allow_methods([Method::GET, Method::POST, Method::PUT, Method::DELETE])
@@ -249,9 +162,6 @@ fn local_origin(origin: &HeaderValue) -> bool {
     let Ok(origin) = origin.to_str() else {
         return false;
     };
-    if origin.eq_ignore_ascii_case("tauri://localhost") {
-        return true;
-    }
     let Ok(origin) = Url::parse(origin) else {
         return false;
     };
@@ -265,9 +175,7 @@ fn local_origin(origin: &HeaderValue) -> bool {
         return false;
     }
     match origin.host() {
-        Some(Host::Domain(host)) => {
-            host.eq_ignore_ascii_case("localhost") || host.eq_ignore_ascii_case("tauri.localhost")
-        }
+        Some(Host::Domain(host)) => host.eq_ignore_ascii_case("localhost"),
         Some(Host::Ipv4(address)) => {
             address.is_loopback() || address.is_private() || address.is_link_local()
         }

@@ -233,11 +233,16 @@ impl CursorHarness {
         } else {
             self.inner.restoring.load(Ordering::Acquire)
         };
-        let settings_applied = proxy_url
-            .as_deref()
-            .map(settings::settings_match)
-            .transpose()?
-            .unwrap_or(false);
+        let settings_applied = refresh_settings_match(
+            takeover_enabled,
+            running,
+            proxy_url.as_deref(),
+            proxy_url
+                .as_deref()
+                .map(settings::settings_match)
+                .transpose()?
+                .unwrap_or(false),
+        )?;
         let integration = match (running, settings_applied) {
             (false, false) => IntegrationState::Disabled,
             (true, true) => IntegrationState::Enabled,
@@ -364,4 +369,37 @@ async fn apply_cursor_configuration(proxy_url: &str) -> Result<()> {
         settings::write_proxy_settings(proxy_url)?;
     }
     Ok(())
+}
+
+fn refresh_settings_match(
+    takeover_enabled: bool,
+    proxy_running: bool,
+    proxy_url: Option<&str>,
+    settings_applied: bool,
+) -> Result<bool> {
+    if !takeover_enabled || !proxy_running || settings_applied {
+        return Ok(settings_applied);
+    }
+    let Some(url) = proxy_url else {
+        return Ok(false);
+    };
+    match settings::write_proxy_settings(url) {
+        Ok(()) => settings::settings_match(url),
+        Err(error) => {
+            tracing::warn!(%error, "failed to rewrite Cursor proxy settings during status check");
+            Ok(false)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn refresh_settings_match_skips_without_takeover_or_running_proxy() {
+        assert!(!refresh_settings_match(false, true, Some("http://127.0.0.1:1"), false).unwrap());
+        assert!(!refresh_settings_match(true, false, Some("http://127.0.0.1:1"), false).unwrap());
+        assert!(refresh_settings_match(true, true, Some("http://127.0.0.1:1"), true).unwrap());
+    }
 }

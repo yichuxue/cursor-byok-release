@@ -36,6 +36,8 @@ jobs:
         run: node .github/scripts/check-release.mjs
       - name: Test release scripts
         run: node --test .github/scripts/*.test.mjs
+      - name: Test Python OSS release tool
+        run: python3 -B -m unittest discover -s support/release -p "test_*.py"
 
   rust:
     name: Rust (Linux)
@@ -46,12 +48,10 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      # The workspace includes apps/desktop/src-tauri, so even `cargo check`
-      # needs the same system libraries the release workflow installs.
-      - name: Install Linux system dependencies
+      - name: Install Linux system dependencies for GPUI & tray
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
@@ -70,9 +70,9 @@ jobs:
       - name: Run tests
         run: cargo test --locked --workspace --all-targets
 
-  frontend:
-    name: Frontend
-    timeout-minutes: 15
+  docs:
+    name: Docs
+    timeout-minutes: 10
     runs-on: ubuntu-24.04
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -83,18 +83,14 @@ jobs:
         with:
           node-version: 22
           cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+          cache-dependency-path: apps/docs/package-lock.json
 
-      - name: Install dependencies
-        working-directory: apps/desktop
+      - name: Install docs dependencies
+        working-directory: apps/docs
         run: npm ci
 
-      - name: Audit frontend dependencies
-        working-directory: apps/desktop
-        run: npm audit --audit-level=high
-
-      - name: Check types and production build
-        working-directory: apps/desktop
+      - name: Check docs build
+        working-directory: apps/docs
         run: npm run check
 
   desktop-rust:

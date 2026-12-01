@@ -17,13 +17,16 @@ mod wire;
 mod worker;
 
 pub use descriptor::{
-    parse_model_id, PluginDescriptor, PluginModelDescriptor, PluginProviderDescriptor,
-    PluginResourceDescriptor, PluginResourceView, ADAPTER_ID_PREFIX,
+    parse_model_id, AddMethodDefinition, FormFieldDefinition, ImportDefinition, PluginDescriptor,
+    PluginModelDescriptor, PluginProviderDescriptor, PluginResourceDescriptor, PluginResourceView,
+    ResourceActionDefinition, ADAPTER_ID_PREFIX, FORM_ADD_METHOD, FORM_FIELD_SECRET,
+    SNAPSHOT_CATALOG,
 };
 pub use registry::{
     FormSubmitResponse, ImportResponse, OAuthBeginResponse, OAuthPollResponse, PluginRegistry,
 };
 pub use runtime::{PluginRuntime, PluginRuntimePhase, PluginRuntimeState, PluginRuntimeStatus};
+pub use state::ResourceState;
 
 /// Windows 下阻止 Deno 子进程弹出控制台窗口(CREATE_NO_WINDOW)。
 #[cfg(windows)]

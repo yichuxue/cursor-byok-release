@@ -15,7 +15,7 @@ updates:
         update-types: [minor, patch]
     open-pull-requests-limit: 3
   - package-ecosystem: npm
-    directory: /apps/desktop
+    directory: /apps/docs
     schedule:
       interval: weekly
       day: monday
@@ -24,26 +24,10 @@ updates:
     commit-message:
       prefix: chore(deps)
     groups:
-      # Keep related runtime, tooling, and type packages in the same review.
-      react:
-        patterns: ["react", "react-dom", "@types/react", "@types/react-dom"]
-      babel:
-        patterns: ["@babel/*", "@types/babel__*"]
-      tauri:
-        patterns: ["@tauri-apps/*"]
       patches:
         patterns: ["*"]
         update-types: [patch]
-        # Keep family groups disjoint from the general patch group.
-        exclude-patterns:
-          - react
-          - react-dom
-          - "@types/react"
-          - "@types/react-dom"
-          - "@babel/*"
-          - "@types/babel__*"
-          - "@tauri-apps/*"
-    open-pull-requests-limit: 5
+    open-pull-requests-limit: 3
   - package-ecosystem: cargo
     directory: /
     schedule:
@@ -57,8 +41,8 @@ updates:
       # Code generation and runtime crates must be reviewed together.
       protobuf:
         patterns: ["prost", "prost-*", "protoc-bin-vendored*"]
-      tauri:
-        patterns: ["tauri", "tauri-*"]
+      gpui:
+        patterns: ["gpui-kit", "gpui-*"]
       patches:
         patterns: ["*"]
         update-types: [patch]
@@ -66,8 +50,8 @@ updates:
           - prost
           - "prost-*"
           - "protoc-bin-vendored*"
-          - tauri
-          - "tauri-*"
+          - gpui-kit
+          - "gpui-*"
           - "sqlx*"
           - similar
           - json5

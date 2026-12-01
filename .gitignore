@@ -17,8 +17,6 @@ node_modules
 cursor-server.tar
 /target/
 /server/target/
-/apps/desktop/src-tauri/gen/
-/.tauri/
 /server/*.db
 /server/*.db-shm
 /server/*.db-wal
@@ -35,5 +33,6 @@ cursor-tab-server/cursor-tab-server-linux-amd64.tar
 /scripts/cursor-proto/proto/*
 !/scripts/cursor-proto/proto/agent_v1.proto
 !/scripts/cursor-proto/proto/aiserver_v1.proto
-# Screenshots written by design review tooling; local state, never committed.
-/apps/desktop/.impeccable/verify/
+# Local AI / design review scratch state, never committed.
+.zcode/
+/apps/desktop/.impeccable/

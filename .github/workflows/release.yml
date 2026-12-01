@@ -60,7 +60,7 @@ jobs:
         shell: bash
         run: |
           node .github/scripts/check-release.mjs --tag "${RELEASE_TAG}"
-          version=$(node -p "require('./apps/desktop/package.json').version")
+          version=$(node -e 'const fs = require("node:fs"); console.log(fs.readFileSync("apps/desktop/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)[1])')
           commit=$(git rev-parse HEAD)
           test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "${commit}"
           git fetch origin main:refs/remotes/origin/main
@@ -95,7 +95,7 @@ jobs:
       ref: ${{ needs.prepare.outputs.commit }}
 
   publish:
-    name: Publish (${{ matrix.platform }})
+    name: Build (${{ matrix.platform }})
     needs: [prepare, checks]
     permissions:
       contents: write
@@ -107,19 +107,15 @@ jobs:
         include:
           - platform: linux-x86_64
             os: ubuntu-24.04
-            args: ""
-            target: ""
+            target: x86_64-unknown-linux-gnu
           - platform: windows-x86_64
             os: windows-latest
-            args: "--bundles nsis"
-            target: ""
+            target: x86_64-pc-windows-msvc
           - platform: macos-aarch64
             os: macos-15
-            args: "--target aarch64-apple-darwin --bundles app,dmg"
             target: aarch64-apple-darwin
           - platform: macos-x86_64
             os: macos-15-intel
-            args: "--target x86_64-apple-darwin --bundles app,dmg"
             target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.os }}
@@ -133,222 +129,76 @@ jobs:
         if: matrix.platform == 'linux-x86_64'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libayatana-appindicator3-dev librsvg2-dev patchelf
+          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Install Rust target
-        if: matrix.target != ''
         run: rustup target add ${{ matrix.target }}
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
           workspaces: ". -> target"
 
-      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        with:
-          node-version: 22
-          cache: npm
-          cache-dependency-path: apps/desktop/package-lock.json
+      - name: Install Python cryptography for signing
+        run: python3 -m pip install --upgrade cryptography
 
-      - name: Install frontend dependencies
-        working-directory: apps/desktop
-        run: npm ci
-
-      - uses: tauri-apps/tauri-action@1deb371b0cd8bd54025b384f1cd735e725c4060f # v1
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          APPLE_SIGNING_IDENTITY: ${{ contains(matrix.platform, 'macos') && '-' || '' }}
-        with:
-          projectPath: apps/desktop
-          tagName: v__VERSION__
-          releaseName: Cursor BYOK v__VERSION__
-          releaseBody: Download the installer for your platform from the assets below.
-          releaseDraft: true
-          prerelease: false
-          generateReleaseNotes: true
-          uploadUpdaterJson: true
-          args: ${{ matrix.args }}
-
-      # Tauri builds macOS DMGs, but tauri-action uploads only updater bundles.
-      # Publish readable installers separately without renaming signed updater assets.
-      - name: Upload macOS DMG installers
+      - name: Stage macOS GPUI app & DMG
         if: startsWith(matrix.platform, 'macos-')
         shell: bash
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-          PLATFORM: ${{ matrix.platform }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          shopt -s nullglob
+          mkdir -p .ci-keys
+          printf '%s\n' "${TAURI_SIGNING_PRIVATE_KEY}" > .ci-keys/updater.key
+          python3 -c '
+          import re, pathlib
+          txt = pathlib.Path("apps/desktop/Cargo.toml").read_text()
+          pub = re.search(r"^updater_pubkey\s*=\s*\"([^\"]+)\"", txt, re.M).group(1)
+          pathlib.Path(".ci-keys/updater.key.pub").write_text(pub + "\n")
+          '
+          chmod 600 .ci-keys/updater.key .ci-keys/updater.key.pub
+          APPLE_SIGNING_IDENTITY="-" python3 -B support/release/release.py build-macos --key .ci-keys/updater.key --target "${TARGET}"
+          rm -rf .ci-keys
 
-          case "${PLATFORM}" in
-            macos-aarch64) arch=arm64 ;;
-            macos-x86_64) arch=x64 ;;
-            *) echo "Unsupported macOS platform: ${PLATFORM}" >&2; exit 1 ;;
-          esac
-
-          dmgs=(target/"${TARGET}"/release/bundle/dmg/*.dmg)
-          if [[ "${#dmgs[@]}" -ne 1 ]]; then
-            echo "Expected exactly one macOS DMG; found ${#dmgs[@]}" >&2
-            exit 1
-          fi
-
-          installer="cursor-byok-${VERSION}-macos-${arch}.dmg"
-          cp "${dmgs[0]}" "${installer}"
-          gh release upload "v${VERSION}" "${installer}" --clobber
-
-      - name: Package and sign Windows portable update
+      - name: Stage Windows GPUI portable archive
         if: matrix.platform == 'windows-x86_64'
         shell: pwsh
         env:
-          VERSION: ${{ needs.prepare.outputs.version }}
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          TARGET: ${{ matrix.target }}
         run: |
-          New-Item -ItemType Directory -Force portable-update | Out-Null
-          $asset = "portable-update/cursor-byok-$env:VERSION-windows-amd64.zip"
-          Compress-Archive -LiteralPath target/release/cursor-byok-desktop.exe,LICENSE,THIRD-PARTY-LICENSES.md -DestinationPath $asset
-          Push-Location apps/desktop
-          npm exec tauri signer sign -- "../../$asset"
-          Pop-Location
-          if (!(Test-Path "$asset.sig")) {
-            throw "Windows portable update signature was not generated"
-          }
+          cargo build --release --locked --package cursor-byok-desktop --target $env:TARGET
+          New-Item -ItemType Directory -Force .ci-keys | Out-Null
+          Set-Content -Path .ci-keys/updater.key -Value $env:TAURI_SIGNING_PRIVATE_KEY -NoNewline
+          $toml = Get-Content apps/desktop/Cargo.toml -Raw
+          $pub = ([regex]::Match($toml, '(?m)^updater_pubkey\s*=\s*"([^"]+)"')).Groups[1].Value
+          Set-Content -Path .ci-keys/updater.key.pub -Value "$pub`n" -NoNewline
+          python3 -B support/release/release.py build-windows --key .ci-keys/updater.key --exe "target/$env:TARGET/release/cursor-byok-desktop.exe"
+          Remove-Item -Recurse -Force .ci-keys
 
-      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
-        if: matrix.platform == 'windows-x86_64'
-        with:
-          name: windows-portable-update
-          path: portable-update/*
-          if-no-files-found: error
-
-  finalize:
-    name: Publish GitHub Release
-    needs: [prepare, publish]
-    if: needs.prepare.outputs.should_publish == 'true' && needs.publish.result == 'success'
-    runs-on: ubuntu-24.04
-    permissions:
-      contents: write
-    timeout-minutes: 10
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          ref: ${{ needs.prepare.outputs.commit }}
-
-      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
-        with:
-          name: windows-portable-update
-          path: portable-update
-
-      - name: Generate signed Windows portable update manifest
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          asset="cursor-byok-${VERSION}-windows-amd64.zip"
-          test -f "portable-update/${asset}"
-          test -f "portable-update/${asset}.sig"
-          node .github/scripts/generate-portable-update.mjs \
-            --version "${VERSION}" \
-            --repository "${GITHUB_REPOSITORY}" \
-            --asset "${asset}" \
-            --signature "portable-update/${asset}.sig" \
-            --output portable-update/portable-latest.json
-
-      - name: Normalize Tauri updater download URLs
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: |
-          mkdir -p tauri-update
-          release_id=$(
-            gh api "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq ".[] | select(.tag_name == \"v${VERSION}\") | .id"
-          )
-          test -n "${release_id}"
-          gh api "repos/${GITHUB_REPOSITORY}/releases/${release_id}" > tauri-update/release.json
-          asset_id=$(node -p 'require("./tauri-update/release.json").assets.find(({ name }) => name === "latest.json")?.id ?? ""')
-          test -n "${asset_id}"
-          gh api \
-            -H "Accept: application/octet-stream" \
-            "repos/${GITHUB_REPOSITORY}/releases/assets/${asset_id}" \
-            > tauri-update/latest.json
-          node .github/scripts/normalize-tauri-update.mjs \
-            --manifest tauri-update/latest.json \
-            --release tauri-update/release.json \
-            --repository "${GITHUB_REPOSITORY}" \
-            --version "${VERSION}"
-
-      - name: Upload normalized Tauri updater manifest
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release upload "v${VERSION}" tauri-update/latest.json --clobber
-
-      - name: Upload Windows portable update and license notices
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release upload "v${VERSION}" portable-update/* LICENSE THIRD-PARTY-LICENSES.md --clobber
-
-      - name: Verify installers exist on the draft release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+      - name: Stage Linux GPUI tarball
+        if: matrix.platform == 'linux-x86_64'
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          assets=$(gh release view "v${VERSION}" --json assets --jq '[.assets[].name]')
-          for installer in \
-            "cursor-byok-${VERSION}-macos-arm64.dmg" \
-            "cursor-byok-${VERSION}-macos-x64.dmg" \
-            "Cursor.BYOK_${VERSION}_x64-setup.exe" \
-            "cursor-byok-${VERSION}-windows-amd64.zip" \
-            "Cursor.BYOK_${VERSION}_amd64.AppImage" \
-            "Cursor.BYOK_${VERSION}_amd64.deb" \
-            "Cursor.BYOK-${VERSION}-1.x86_64.rpm" ; do
-            echo "${assets}" | jq -e --arg name "${installer}" 'index($name) != null' >/dev/null
-          done
+          cargo build --release --locked --package cursor-byok-desktop --target "${TARGET}"
+          mkdir -p "target/publish/${VERSION}"
+          tar -czf "target/publish/${VERSION}/cursor-byok-${VERSION}-linux-x86_64.tar.gz" \
+            -C "target/${TARGET}/release" cursor-byok-desktop \
+            -C "${GITHUB_WORKSPACE}" LICENSE THIRD-PARTY-LICENSES.md
 
-      - name: Write release notes and download guide
-        env:
-          VERSION: ${{ needs.prepare.outputs.version }}
-        shell: bash
-        run: |
-          cat ".github/release-notes/${VERSION}.md" > RELEASE_NOTES.md
-          cat >> RELEASE_NOTES.md <<EOF
-
-          ## Download / 下载安装
-
-          | Platform | Package |
-          | --- | --- |
-          | macOS Apple Silicon (arm64) | [Download DMG](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/cursor-byok-${VERSION}-macos-arm64.dmg) |
-          | macOS Intel | [Download DMG](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/cursor-byok-${VERSION}-macos-x64.dmg) |
-          | Windows x64 (Installer) | [Download EXE](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Cursor.BYOK_${VERSION}_x64-setup.exe) |
-          | Windows x64 (Portable) | [Download ZIP](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/cursor-byok-${VERSION}-windows-amd64.zip) |
-          | Linux x64 (AppImage) | [Download AppImage](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Cursor.BYOK_${VERSION}_amd64.AppImage) |
-          | Linux x64 (Debian/Ubuntu) | [Download DEB](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Cursor.BYOK_${VERSION}_amd64.deb) |
-          | Linux x64 (Fedora/RHEL) | [Download RPM](https://github.com/${GITHUB_REPOSITORY}/releases/download/v${VERSION}/Cursor.BYOK-${VERSION}-1.x86_64.rpm) |
-
-          The other files in Assets, including signature files (.sig), latest.json and portable-latest.json, are used by automatic updates. macOS packages are ad-hoc signed and are not Apple-notarized.
-
-          **Changes:** https://github.com/${GITHUB_REPOSITORY}/commits/v${VERSION}
-
-          This is an unofficial project and is not affiliated with Cursor.
-          EOF
-
-      - name: Update draft release description
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release edit "v${VERSION}" --notes-file RELEASE_NOTES.md
-
-      - name: Publish the completed release
-        env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
-          VERSION: ${{ needs.prepare.outputs.version }}
-        run: gh release edit "v${VERSION}" --draft=false --latest
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-${{ matrix.platform }}
+          path: target/publish/${{ needs.prepare.outputs.version }}/*
+          if-no-files-found: error

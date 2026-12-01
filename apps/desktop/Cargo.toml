@@ -1,0 +1,65 @@
+# Pure-Rust GPUI desktop management application for Cursor BYOK.
+[package]
+name = "cursor-byok-desktop"
+version = "1.5.2"
+edition = "2024"
+publish = false
+default-run = "cursor-byok-desktop"
+
+[[bin]]
+name = "cursor-byok-desktop"
+path = "src/main.rs"
+
+[package.metadata.cursor_byok]
+product_name = "Cursor BYOK"
+identifier = "dev.cursorbyok.desktop"
+updater_endpoints = ["https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json"]
+updater_pubkey = "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI3MDc3MjlERDc3QzJGMTcKUldRWEwzelhuWElISjVEOVoxdTk3T25QNWJQeHg0QnNpcnltYTRnZ0pJM20rb0FGbzBXNXVGTHIK"
+bundle_resources = ["LICENSE", "THIRD-PARTY-LICENSES.md"]
+
+[dependencies]
+auto-launch = "0.6"
+base64 = "0.22"
+chrono = "0.4"
+cursor-server = { path = "../../server" }
+dirs = "6"
+flate2 = "1"
+futures-util = "0.3"
+gpui-kit = "0.11.0"
+hex = "0.4"
+image = { version = "0.25", default-features = false, features = ["ico", "png"] }
+include_dir = "0.7"
+json5 = "1.3"
+libc = "0.2"
+mimalloc = "0.1"
+minisign-verify = "0.3"
+muda = "0.22"
+open = "5"
+parking_lot = "0.12"
+reqwest = { version = "0.12", default-features = false, features = ["json", "native-tls", "stream"] }
+rfd = "0.15"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+sys-locale = "0.3"
+tar = "0.4"
+tempfile = "3"
+tokio = { version = "1", features = ["io-util", "net", "rt-multi-thread", "sync", "time"] }
+tokio-util = "0.7"
+tracing = "0.1"
+tracing-appender = "0.2"
+tracing-subscriber = { version = "0.3", features = ["env-filter"] }
+tray-icon = "0.27"
+url = "2"
+uuid = { version = "1", features = ["v4"] }
+zip = { version = "9.0.5", default-features = false, features = ["deflate"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2 = "0.6"
+objc2-app-kit = { version = "0.3", features = ["NSApplication", "NSRunningApplication"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_System_Threading",
+] }

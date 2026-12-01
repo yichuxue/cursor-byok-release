@@ -1,14 +1,13 @@
 #!/usr/bin/env python3
-"""Builds and publishes desktop releases for the OSS update channel.
+"""Builds and publishes pure-Rust GPUI desktop releases for the OSS update channel.
 
-The channel (bucket, endpoint, base URL) is read from
-apps/desktop/src-tauri/tauri.conf.json, so the app and the publisher always agree
-on it. Credentials come from OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET; nothing
-secret is kept in this repository. Publishing needs the oss2 package and every
-manifest is checked with the cryptography package. RELEASING.md describes the
-full procedure.
+The channel (bucket, endpoint, base URL) and updater public key are read from
+apps/desktop/Cargo.toml ([package.metadata.cursor_byok]), so the app and the
+publisher always agree on them. Credentials come from OSS_ACCESS_KEY_ID and
+OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repository. Publishing needs
+the oss2 package and signatures are created/checked with the cryptography package.
 
-Commands: keycheck, build-macos, build-windows, plan, publish.
+Commands: keycheck, keygen, build-macos, build-windows, plan, publish.
 """
 from __future__ import annotations
 
@@ -19,12 +18,17 @@ import hashlib
 import json
 import mimetypes
 import os
+import plistlib
 import re
 import shlex
 import shutil
+import stat
+import struct
 import subprocess
 import sys
+import tarfile
 import tempfile
+import time
 import urllib.error
 import urllib.request
 import warnings
@@ -36,8 +40,7 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "apps/desktop"
-TAURI_CONFIG = DESKTOP / "src-tauri/tauri.conf.json"
-DESKTOP_PACKAGE = DESKTOP / "package.json"
+DESKTOP_MANIFEST = DESKTOP / "Cargo.toml"
 RELEASE_NOTES = ROOT / ".github/release-notes"
 STAGE = ROOT / "target/publish"
 # Developer ID material for macOS, kept out of Git: build.keychain-db with its
@@ -47,9 +50,10 @@ NOTARIZATION = {"APPLE_ID", "APPLE_PASSWORD", "APPLE_TEAM_ID"}
 DEFAULT_KEY = Path("~/.config/cursor-byok/updater-private.key").expanduser()
 MACOS_TARGET = "aarch64-apple-darwin"
 MACOS_INSTALLER = "dmg"
-# Manifest file -> the Tauri platform keys it lists (matched by prefix).
+BINARY_NAME = "cursor-byok-desktop"
+# Manifest file -> the platform keys it lists (matched by prefix).
 MANIFESTS = {"latest.json": ("darwin-",), "portable-latest.json": ("windows-x86_64",)}
-# Tauri platform key -> suffix of the staged artifact built for it.
+# Platform key -> suffix of the staged artifact built for it.
 ARTIFACT_SUFFIXES = {
     "darwin-aarch64": "-macos-aarch64.app.tar.gz",
     "darwin-x86_64": "-macos-x86_64.app.tar.gz",
@@ -86,15 +90,45 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def app_version(path: Path | None = None) -> str:
-    version = read_json(path or DESKTOP_PACKAGE)["version"]
+def read_desktop_metadata(manifest_path: Path | None = None) -> dict:
+    """Parse [package] version and [package.metadata.cursor_byok] from Cargo.toml
+    using stdlib only (compatible with Python 3.9+ without tomllib)."""
+    path = manifest_path or DESKTOP_MANIFEST
+    text = path.read_text(encoding="utf-8")
+    section = ""
+    pkg_version = None
+    meta: dict = {}
+    for raw_line in text.splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#"):
+            continue
+        if line.startswith("[") and line.endswith("]"):
+            section = line[1:-1].strip()
+            continue
+        if "=" not in line:
+            continue
+        key, _, val = line.partition("=")
+        key = key.strip()
+        val = val.strip()
+        if section == "package" and key == "version":
+            pkg_version = json.loads(val)
+        elif section == "package.metadata.cursor_byok":
+            meta[key] = json.loads(val)
+    if pkg_version is None:
+        raise ReleaseError(f"missing [package] version in {path}")
+    meta["version"] = pkg_version
+    return meta
+
+
+def app_version(manifest_path: Path | None = None) -> str:
+    version = read_desktop_metadata(manifest_path)["version"]
     if not VERSION_PATTERN.match(version):
         raise ReleaseError(f"desktop version must be stable SemVer, found {version!r}")
     return version
 
 
-def load_channel(config_path: Path | None = None) -> Channel:
-    endpoints = read_json(config_path or TAURI_CONFIG)["plugins"]["updater"]["endpoints"]
+def load_channel(manifest_path: Path | None = None) -> Channel:
+    endpoints = read_desktop_metadata(manifest_path).get("updater_endpoints", [])
     if len(endpoints) != 1:
         raise ReleaseError(f"expected exactly one updater endpoint, found {endpoints!r}")
     url = urlsplit(endpoints[0])
@@ -105,7 +139,7 @@ def load_channel(config_path: Path | None = None) -> Channel:
     )
     if not plain_latest_json:
         raise ReleaseError(f"unexpected updater endpoint: {endpoints[0]}")
-    if not url.hostname.endswith(".aliyuncs.com"):
+    if not (url.hostname and url.hostname.endswith(".aliyuncs.com")):
         raise ReleaseError(f"updater endpoint is not an OSS default domain: {url.hostname}")
     bucket, _, endpoint = url.hostname.partition(".")
     return Channel(
@@ -113,33 +147,173 @@ def load_channel(config_path: Path | None = None) -> Channel:
     )
 
 
-def updater_public_key(config_path: Path | None = None) -> str:
+def updater_public_key(manifest_path: Path | None = None) -> str:
     """The base64 minisign public key baked into the app."""
-    return read_json(config_path or TAURI_CONFIG)["plugins"]["updater"]["pubkey"].strip()
+    return read_desktop_metadata(manifest_path)["updater_pubkey"].strip()
 
 
-def keycheck(key_path: Path, config_path: Path | None = None) -> None:
+def keycheck(key_path: Path, manifest_path: Path | None = None) -> None:
     """Fail unless the public half of ``key_path`` is the one shipped in the app."""
-    config_path = config_path or TAURI_CONFIG
+    manifest_path = manifest_path or DESKTOP_MANIFEST
     public_path = key_path.with_name(key_path.name + ".pub")
     for path in (key_path, public_path):
         if not path.is_file():
             raise ReleaseError(
                 f"missing {path}; create one with "
-                f"npm --prefix apps/desktop exec tauri -- signer generate -w {key_path}"
+                f"python3 support/release/release.py keygen --key {key_path}"
             )
     actual = public_path.read_text(encoding="utf-8").strip()
-    expected = updater_public_key(config_path)
+    expected = updater_public_key(manifest_path)
     if actual != expected:
         raise ReleaseError(
-            f"the updater public key in {config_path} does not belong to {key_path}; "
-            f"set plugins.updater.pubkey to:\n{actual}"
+            f"the updater public key in {manifest_path} does not belong to {key_path}; "
+            f"set updater_pubkey to:\n{actual}"
         )
-    print(f"{key_path} matches the updater public key in tauri.conf.json")
+    print(f"{key_path} matches the updater public key in Cargo.toml")
+
+
+def generate_keypair(key_path: Path) -> tuple[str, str]:
+    """Generate an unencrypted minisign keypair encoded in base64 (compatible with
+    bothminisign-verify and this release tool)."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError as error:
+        raise ReleaseError(
+            "cryptography is required to generate keys: pip3 install cryptography"
+        ) from error
+
+    key_id = os.urandom(8)
+    priv = Ed25519PrivateKey.generate()
+    seed = priv.private_bytes(
+        serialization.Encoding.Raw,
+        serialization.PrivateFormat.Raw,
+        serialization.NoEncryption(),
+    )
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    sk_64 = seed + pub
+    checksum = hashlib.blake2b(b"Ed" + key_id + sk_64, digest_size=32).digest()
+    secret_blob = (
+        b"Ed"
+        + b"\x00\x00"  # kdf_alg: unencrypted
+        + b"B2"
+        + (b"\x00" * 32)  # salt
+        + struct.pack("<QQ", 0, 0)
+        + key_id
+        + sk_64
+        + checksum
+    )
+    secret_text = (
+        "untrusted comment: minisign encrypted secret key\n"
+        + base64.b64encode(secret_blob).decode("ascii")
+        + "\n"
+    )
+    public_text = (
+        f"untrusted comment: minisign public key: {key_id.hex().upper()}\n"
+        + base64.b64encode(b"Ed" + key_id + pub).decode("ascii")
+        + "\n"
+    )
+    sec_b64 = base64.b64encode(secret_text.encode("utf-8")).decode("ascii")
+    pub_b64 = base64.b64encode(public_text.encode("utf-8")).decode("ascii")
+
+    key_path.parent.mkdir(parents=True, exist_ok=True)
+    pub_path = key_path.with_name(key_path.name + ".pub")
+    key_path.write_text(sec_b64 + "\n", encoding="utf-8")
+    pub_path.write_text(pub_b64 + "\n", encoding="utf-8")
+    os.chmod(key_path, 0o600)
+    os.chmod(pub_path, 0o600)
+    return sec_b64, pub_b64
+
+
+def decode_minisign_secret_key(key_path: Path, password: str = "") -> tuple[bytes, object]:
+    """Load (key_id, Ed25519PrivateKey) from a raw or base64-wrapped minisign secret key."""
+    try:
+        from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+    except ImportError as error:
+        raise ReleaseError(
+            "cryptography is required to sign artifacts: pip3 install cryptography"
+        ) from error
+
+    raw = key_path.read_text(encoding="utf-8").strip()
+    if not raw.startswith("untrusted comment:"):
+        try:
+            raw = base64.b64decode(raw).decode("utf-8").strip()
+        except (ValueError, UnicodeDecodeError) as error:
+            raise ReleaseError(f"{key_path} is not a valid minisign secret key") from error
+    lines = raw.splitlines()
+    if len(lines) < 2:
+        raise ReleaseError(f"{key_path} is not a valid minisign secret key")
+    try:
+        blob = base64.b64decode(lines[1].strip())
+    except ValueError as error:
+        raise ReleaseError(f"{key_path} has invalid base64 payload") from error
+    if len(blob) != 158 or blob[:2] != b"Ed" or blob[4:6] != b"B2":
+        raise ReleaseError(f"{key_path} has unsupported minisign key header")
+
+    kdf_alg = blob[2:4]
+    salt = blob[6:38]
+    opslimit, _memlimit = struct.unpack("<QQ", blob[38:54])
+    keynum_sk = blob[54:158]
+
+    if kdf_alg == b"\x00\x00":
+        decrypted = keynum_sk
+    elif kdf_alg == b"Sc":
+        n_param = max(1, opslimit // 32)
+        stream = hashlib.scrypt(
+            password.encode("utf-8"),
+            salt=salt,
+            n=n_param,
+            r=8,
+            p=1,
+            maxmem=0x7FFFFFFF,
+            dklen=104,
+        )
+        decrypted = bytes(a ^ b for a, b in zip(keynum_sk, stream))
+    else:
+        raise ReleaseError(f"unsupported minisign KDF {kdf_alg!r}")
+
+    key_id = decrypted[:8]
+    sk_64 = decrypted[8:72]
+    checksum = decrypted[72:104]
+    expected = hashlib.blake2b(b"Ed" + key_id + sk_64, digest_size=32).digest()
+    if checksum != expected:
+        raise ReleaseError(
+            f"cannot decrypt {key_path} (check TAURI_SIGNING_PRIVATE_KEY_PASSWORD)"
+        )
+    return key_id, Ed25519PrivateKey.from_private_bytes(sk_64[:32])
+
+
+def sign_artifact(artifact: Path, key_path: Path, version: str) -> Path:
+    """Create a pre-hashed minisign `.sig` file (base64-encoded) next to ``artifact``."""
+    password = os.environ.get("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+    key_id, priv = decode_minisign_secret_key(key_path, password)
+
+    digest = hashlib.blake2b(digest_size=64)
+    with artifact.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+
+    signature = priv.sign(digest.digest())
+    comment = f"timestamp:{int(time.time())}\tfile:{artifact.name}\tversion:{version}"
+    trusted = priv.sign(signature + comment.encode("utf-8"))
+    sig_text = (
+        "untrusted comment: signature from cursor-byok secret key\n"
+        + base64.b64encode(b"ED" + key_id + signature).decode("ascii")
+        + f"\ntrusted comment: {comment}\n"
+        + base64.b64encode(trusted).decode("ascii")
+        + "\n"
+    )
+    sig_b64 = base64.b64encode(sig_text.encode("utf-8")).decode("ascii")
+    sig_path = artifact.with_name(artifact.name + ".sig")
+    sig_path.write_text(sig_b64, encoding="utf-8")
+    return sig_path
 
 
 def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> None:
-    """Check a Tauri updater signature the way the app does (minisign, pre-hashed):
+    """Check an updater signature the way the app does (minisign, pre-hashed):
     Ed25519 over the BLAKE2b-512 digest of the file, plus Ed25519 over the signature
     and trusted comment together. Raises ReleaseError unless the app would accept it."""
     try:
@@ -160,12 +334,12 @@ def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> N
         trusted = base64.b64decode(signature_lines[3])
         comment = signature_lines[2].encode("utf-8")[len("trusted comment: ") :]
     except (ValueError, IndexError, UnicodeDecodeError) as error:
-        raise ReleaseError(f"{signature_path} is not a Tauri updater signature") from error
+        raise ReleaseError(f"{signature_path} is not a valid updater signature") from error
     if len(key_bytes) != 42 or len(signed) != 74 or len(trusted) != 64:
-        raise ReleaseError(f"{signature_path} is not a Tauri updater signature")
+        raise ReleaseError(f"{signature_path} is not a valid updater signature")
     if signed[2:10] != key_bytes[2:10]:
         raise ReleaseError(
-            f"{signature_path} was made with a different key than plugins.updater.pubkey"
+            f"{signature_path} was made with a different key than updater_pubkey"
         )
     digest = hashlib.blake2b(digest_size=64)
     with artifact.open("rb") as handle:
@@ -191,15 +365,6 @@ def run(title: str, command: list[str], cwd: Path = ROOT, env: dict | None = Non
         raise ReleaseError(f"{title.lower()} failed with exit status {error.returncode}")
 
 
-def copy_one(pattern: Path, destination: Path) -> None:
-    """Copy the single file matching ``pattern`` to its staged, versioned name."""
-    matches = sorted(pattern.parent.glob(pattern.name))
-    if len(matches) != 1:
-        raise ReleaseError(f"expected exactly one file matching {pattern}, found {len(matches)}")
-    shutil.copyfile(matches[0], destination)
-    print(f"staged {destination.name}")
-
-
 def macos_platform(target: str) -> str:
     """aarch64-apple-darwin -> darwin-aarch64"""
     return f"darwin-{target.partition('-')[0]}"
@@ -217,9 +382,7 @@ def security(*arguments: str) -> str:
 
 
 def notarization_env(path: Path) -> dict[str, str]:
-    """Tauri's notarization variables from a notary.env file. Tauri calls the app
-    specific password APPLE_PASSWORD; the file, like electron-builder, calls it
-    APPLE_APP_SPECIFIC_PASSWORD."""
+    """Apple notarization variables from a notary.env file."""
     values = {}
     for line in path.read_text(encoding="utf-8").splitlines():
         line = line.strip()
@@ -233,7 +396,6 @@ def notarization_env(path: Path) -> dict[str, str]:
         "APPLE_TEAM_ID": "APPLE_TEAM_ID",
     }
     env = {renamed: values[name] for name, renamed in names.items() if values.get(name)}
-    # Name what is missing the way the file spells it.
     missing = sorted(
         "APPLE_APP_SPECIFIC_PASSWORD" if name == "APPLE_PASSWORD" else name
         for name in NOTARIZATION - env.keys()
@@ -245,14 +407,8 @@ def notarization_env(path: Path) -> dict[str, str]:
 
 @contextlib.contextmanager
 def apple_signing(directory: Path | None = None):
-    """Yield the signing variables for Tauri's macOS build and restore the keychain
-    search list afterwards.
-
-    signing/build.keychain-db with its password unlocks a keychain holding the
-    Developer ID Application identity; Tauri is pointed at it and, when
-    signing/notary.env exists, notarizes and staples. Without the keychain the
-    bundle is signed ad hoc. APPLE_SIGNING_IDENTITY already in the environment is
-    used as it is, with whatever notarization variables the environment holds."""
+    """Yield the signing variables for macOS code signing and restore the keychain
+    search list afterwards."""
     directory = directory or SIGNING_DIR
     if os.environ.get("APPLE_SIGNING_IDENTITY"):
         yield {
@@ -298,28 +454,37 @@ def checked(command: list[str]) -> tuple[int, str]:
 
 
 def notarize(path: Path, signing: dict) -> None:
-    """Submit a file to Apple's notarization service and staple its ticket.
-
-    Tauri does this for the app bundle but only signs the DMG, so the DMG is
-    done here. A file that already carries a ticket is left alone."""
+    """Submit a file or zipped app bundle to Apple's notarization service and staple its ticket."""
     if checked(["xcrun", "stapler", "validate", str(path)])[0] == 0:
         return
     print(f"==> Notarizing {path.name} with Apple, which can take several minutes", flush=True)
-    code, output = checked(
-        [
-            "xcrun", "notarytool", "submit", str(path), "--wait", "--output-format", "json",
-            "--apple-id", signing["APPLE_ID"],
-            "--password", signing["APPLE_PASSWORD"],
-            "--team-id", signing["APPLE_TEAM_ID"],
-        ]
-    )
+    submit_target = path
+    temp_zip = None
+    if path.is_dir() and path.suffix == ".app":
+        temp_zip = path.with_name(path.name + ".notarize.zip")
+        run(
+            f"Archiving {path.name} for notarization",
+            ["ditto", "-c", "-k", "--keepParent", str(path), str(temp_zip)],
+        )
+        submit_target = temp_zip
+    try:
+        code, output = checked(
+            [
+                "xcrun", "notarytool", "submit", str(submit_target), "--wait", "--output-format", "json",
+                "--apple-id", signing["APPLE_ID"],
+                "--password", signing["APPLE_PASSWORD"],
+                "--team-id", signing["APPLE_TEAM_ID"],
+            ]
+        )
+    finally:
+        if temp_zip is not None:
+            temp_zip.unlink(missing_ok=True)
     try:
         verdict = json.loads(output)
     except ValueError:
         verdict = {}
-    status = verdict.get("status") or (output.strip().splitlines() or "no output")[-1][:200]
+    status = verdict.get("status") or (output.strip().splitlines() or ["no output"])[-1][:200]
     if code or status != "Accepted":
-        # The output names an id, a status and a message; it never echoes the credentials.
         raise ReleaseError(
             f"Apple did not notarize {path.name} (status: {status})"
             + (f": {verdict['message']}" if verdict.get("message") else "")
@@ -330,9 +495,8 @@ def notarize(path: Path, signing: dict) -> None:
 
 
 def verify_macos_signature(archive: Path, dmg: Path | None, notarized: bool) -> None:
-    """Fail unless the staged app is correctly signed and, when it was built with
-    a Developer ID, notarized with its ticket stapled; likewise the DMG. This is
-    what Gatekeeper on another Mac judges the release by."""
+    """Fail unless the staged app is correctly signed and, when built with a Developer ID,
+    notarized with its ticket stapled; likewise the DMG."""
     with tempfile.TemporaryDirectory() as directory:
         try:
             subprocess.run(["tar", "-xzf", str(archive), "-C", directory], check=True)
@@ -365,56 +529,145 @@ def verify_macos_signature(archive: Path, dmg: Path | None, notarized: bool) -> 
     )
 
 
+def assemble_macos_app_bundle(binary_path: Path, app_dir: Path, meta: dict) -> None:
+    """Construct `Cursor BYOK.app` layout from the compiled GPUI binary, icon, and licenses."""
+    if not binary_path.is_file():
+        raise ReleaseError(f"missing compiled binary {binary_path}")
+    if app_dir.exists():
+        shutil.rmtree(app_dir)
+
+    contents = app_dir / "Contents"
+    macos_dir = contents / "MacOS"
+    resources_dir = contents / "Resources"
+    licenses_dir = resources_dir / "licenses"
+    macos_dir.mkdir(parents=True)
+    licenses_dir.mkdir(parents=True)
+
+    dest_bin = macos_dir / BINARY_NAME
+    shutil.copyfile(binary_path, dest_bin)
+    dest_bin.chmod(dest_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+
+    icon_src = DESKTOP / "icons/icon.icns"
+    if icon_src.is_file():
+        shutil.copyfile(icon_src, resources_dir / "icon.icns")
+
+    for name in meta.get("bundle_resources", ["LICENSE", "THIRD-PARTY-LICENSES.md"]):
+        src = ROOT / name
+        if src.is_file():
+            shutil.copyfile(src, licenses_dir / Path(name).name)
+
+    product_name = meta.get("product_name", "Cursor BYOK")
+    version = meta["version"]
+    plist_data = {
+        "CFBundleDevelopmentRegion": "zh_CN",
+        "CFBundleDisplayName": product_name,
+        "CFBundleExecutable": BINARY_NAME,
+        "CFBundleIconFile": "icon.icns",
+        "CFBundleIdentifier": meta.get("identifier", "dev.cursorbyok.desktop"),
+        "CFBundleInfoDictionaryVersion": "6.0",
+        "CFBundleName": product_name,
+        "CFBundlePackageType": "APPL",
+        "CFBundleShortVersionString": version,
+        "CFBundleVersion": version,
+        "LSMinimumSystemVersion": "11.0",
+        "NSHighResolutionCapable": True,
+    }
+    with (contents / "Info.plist").open("wb") as fp:
+        plistlib.dump(plist_data, fp)
+
+
+def codesign_path(path: Path, identity: str) -> None:
+    args = ["codesign", "--force", "--deep"]
+    if identity != "-":
+        args += ["--options", "runtime", "--timestamp"]
+    args += ["--sign", identity, str(path)]
+    run(f"Signing {path.name}", args)
+
+
 def build_macos(
     key: Path = DEFAULT_KEY,
     target: str = MACOS_TARGET,
     installer: str | None = MACOS_INSTALLER,
     stage: Path | None = None,
 ) -> None:
-    """Build, sign, and where material allows notarize the macOS updater bundle
+    """Build, sign, and where material allows notarize the macOS GPUI app bundle
     and optionally the DMG, then stage and verify them."""
     stage = stage or STAGE
     if installer not in (None, MACOS_INSTALLER):
         raise ReleaseError(f"unsupported macOS installer {installer!r}")
+    arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
+    if arch is None:
+        raise ReleaseError(f"unsupported macOS target {target!r}")
     keycheck(key)
+    meta = read_desktop_metadata()
     version = app_version()
-    # Tauri signs the bundle only when told to: with a Developer ID when the
-    # signing material is available, otherwise "-" (ad hoc).
+    product_name = meta.get("product_name", "Cursor BYOK")
+
     with apple_signing() as signing:
         notarized = NOTARIZATION <= signing.keys()
+        identity = signing["APPLE_SIGNING_IDENTITY"]
         print(
             "==> Signing with the Developer ID and notarizing with Apple, "
             "which can take several minutes"
             if notarized
-            else f"==> Signing ad hoc with {signing['APPLE_SIGNING_IDENTITY']}"
+            else f"==> Signing ad hoc with {identity}"
         )
-        env = {**signing, "TAURI_SIGNING_PRIVATE_KEY": str(key.expanduser().resolve())}
-        steps = [("Building and signing the macOS updater bundle", "app")]
-        if installer:
-            steps.append(("Building the macOS DMG, which needs a desktop session", installer))
-        for title, bundles in steps:
-            run(
-                f"{title} ({target})",
-                ["npm", "run", "tauri:build", "--", "--target", target, "--bundles", bundles],
-                DESKTOP,
-                env,
-            )
-    bundle = ROOT / "target" / target / "release" / "bundle"
-    out = stage / version
-    out.mkdir(parents=True, exist_ok=True)
-    artifact = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[macos_platform(target)]}"
-    copy_one(bundle / "macos" / "*.app.tar.gz", out / artifact)
-    copy_one(bundle / "macos" / "*.app.tar.gz.sig", out / f"{artifact}.sig")
-    dmg = None
-    if installer:
-        arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
-        if arch is None:
-            raise ReleaseError(f"unsupported macOS target {target!r}")
-        dmg = out / f"cursor-byok-{version}-macos-{arch}.{installer}"
-        copy_one(bundle / installer / "Cursor*.dmg", dmg)
+        run(
+            f"Building GPUI desktop binary ({target})",
+            [
+                "cargo", "build", "--release", "--locked",
+                "--package", "cursor-byok-desktop", "--target", target,
+            ],
+            ROOT,
+            signing,
+        )
+
+        release_dir = ROOT / "target" / target / "release"
+        bundle_dir = release_dir / "bundle/macos"
+        bundle_dir.mkdir(parents=True, exist_ok=True)
+        app_dir = bundle_dir / f"{product_name}.app"
+        assemble_macos_app_bundle(release_dir / BINARY_NAME, app_dir, meta)
+        codesign_path(app_dir, identity)
         if notarized:
-            notarize(dmg, signing)
-    verify_macos_signature(out / artifact, dmg, notarized)
+            notarize(app_dir, signing)
+
+        out = stage / version
+        out.mkdir(parents=True, exist_ok=True)
+        artifact_name = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[macos_platform(target)]}"
+        archive_path = out / artifact_name
+        with tarfile.open(archive_path, "w:gz") as tar:
+            tar.add(app_dir, arcname=app_dir.name)
+        print(f"staged {archive_path.name}")
+        sign_artifact(archive_path, key.expanduser().resolve(), version)
+        print(f"signed {archive_path.name}.sig")
+
+        dmg = None
+        if installer:
+            dmg = out / f"cursor-byok-{version}-macos-{arch}.dmg"
+            dmg.unlink(missing_ok=True)
+            with tempfile.TemporaryDirectory() as dmg_src:
+                dmg_root = Path(dmg_src)
+                shutil.copytree(app_dir, dmg_root / app_dir.name, symlinks=True)
+                (dmg_root / "Applications").symlink_to("/Applications")
+                run(
+                    f"Building macOS DMG ({target})",
+                    [
+                        "hdiutil", "create",
+                        "-volname", product_name,
+                        "-srcfolder", str(dmg_root),
+                        "-ov", "-format", "UDZO",
+                        str(dmg),
+                    ],
+                    ROOT,
+                    signing,
+                )
+            if identity != "-":
+                codesign_path(dmg, identity)
+            if notarized:
+                notarize(dmg, signing)
+            print(f"staged {dmg.name}")
+
+    verify_macos_signature(archive_path, dmg, notarized)
 
 
 def build_windows(
@@ -424,7 +677,7 @@ def build_windows(
     stage: Path | None = None,
 ) -> None:
     """Package an executable built on Windows and sign it here, so the private key
-    never leaves this machine. See RELEASING.md for the Windows build step."""
+    never leaves this machine."""
     stage = stage or STAGE
     for option, path in (("--exe", exe), ("--setup", setup)):
         if path is not None and not path.is_file():
@@ -439,18 +692,7 @@ def build_windows(
         for name in WINDOWS_PAYLOAD[1:]:
             archive.write(ROOT / name, name)
     print(f"packaged {artifact.name}")
-    signature = artifact.with_name(artifact.name + ".sig")
-    signature.unlink(missing_ok=True)
-    run(
-        "Signing the Windows update",
-        [
-            "npm", "run", "tauri", "--", "signer", "sign",
-            "--app-version", version,
-            "--private-key-path", str(key.expanduser().resolve()),
-            str(artifact.resolve()),
-        ],
-        DESKTOP,
-    )
+    signature = sign_artifact(artifact, key.expanduser().resolve(), version)
     if not signature.is_file():
         raise ReleaseError(f"signing did not produce {signature}")
     if setup is not None:
@@ -467,7 +709,7 @@ def build_manifest(
     public_key: str,
 ) -> dict:
     if version != app_version():
-        raise ReleaseError(f"version {version} does not match apps/desktop/package.json")
+        raise ReleaseError(f"version {version} does not match apps/desktop/Cargo.toml")
     if not notes_path.is_file():
         raise ReleaseError(f"missing release notes {notes_path}")
     entries = {}
@@ -509,12 +751,7 @@ def write_manifests(
     public_key: str | None = None,
     version: str | None = None,
 ) -> list[Path]:
-    """Regenerate the update manifests from whatever signed artifacts are staged.
-
-    ``latest.json`` lists the macOS bundles the app's updater reads;
-    ``portable-latest.json`` lists the Windows archive its updater reads. A manifest
-    is written only once its platform is staged, and every signature is checked
-    against the public key shipped in the app."""
+    """Regenerate the update manifests from whatever signed artifacts are staged."""
     stage = stage or STAGE
     version = version or app_version()
     base_url = base_url if base_url is not None else load_channel().base_url
@@ -548,9 +785,7 @@ def write_manifests(
 
 def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
     """What publish uploads for ``version``: its staged artifacts and the manifests of
-    the platforms staged for it. A manifest that an earlier version left in the staging
-    directory belongs to a platform not staged for this one yet (macOS and Windows may
-    be published separately), so it is left as it is on OSS."""
+    the platforms staged for it."""
     platforms = staged_platforms(stage / version, version)
     uploads = []
     for manifest, prefixes in MANIFESTS.items():
@@ -602,7 +837,6 @@ def open_bucket(channel: Channel):
             "that may write to this bucket"
         )
     token = os.environ.get("OSS_SESSION_TOKEN")
-    # StsAuth is the only one of the two that carries a session token.
     auth = oss2.StsAuth(key_id, secret, token) if token else oss2.Auth(key_id, secret)
     return oss2.Bucket(auth, channel.endpoint, channel.bucket)
 
@@ -630,7 +864,6 @@ def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) ->
             with open_url(request, timeout=30) as response:
                 body = response.read()
         except urllib.error.HTTPError as error:
-            # A fresh bucket has "block public access" on, which overrides a public-read ACL.
             hint = (
                 "; check that the bucket is public-read and that block public access is off"
                 if error.code in (403, 404)
@@ -651,10 +884,7 @@ def publish(
     bucket=None,
     open_url=urllib.request.urlopen,
 ) -> None:
-    """Upload a staged release. It may be uploaded in parts: an artifact already on
-    OSS with the same content is skipped, so macOS and Windows can be published
-    separately. An artifact that differs is never replaced, because clients cache
-    a version's artifacts forever; ``force`` overrides that."""
+    """Upload a staged release and verify public readability."""
     stage = stage or STAGE
     channel = channel or load_channel()
     version = app_version()
@@ -666,7 +896,6 @@ def publish(
         for upload in uploads:
             if upload.key in MANIFESTS or not bucket.object_exists(upload.key):
                 continue
-            # OSS reports the ETag in upper case; the MD5 of the file is lower case.
             remote = bucket.head_object(upload.key).etag.strip('"').lower()
             if remote == file_md5(upload.path):
                 unchanged.append(upload.key)
@@ -693,7 +922,6 @@ def publish(
             )
             print(f"uploaded {url}")
     except Exception as error:
-        # oss2 raises its own exception hierarchy; surface it without a traceback.
         if error.__class__.__module__.startswith("oss2"):
             raise ReleaseError(
                 f"OSS rejected the request "
@@ -710,8 +938,11 @@ def main(argv=None) -> int:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    check = commands.add_parser("keycheck", help="fail unless a signing key matches tauri.conf.json")
+    check = commands.add_parser("keycheck", help="fail unless a signing key matches Cargo.toml")
     check.add_argument("--key", type=Path, default=DEFAULT_KEY)
+
+    gen = commands.add_parser("keygen", help="generate a new minisign updater keypair")
+    gen.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
     macos = commands.add_parser("build-macos", help="build, sign and stage the macOS update")
     macos.add_argument("--key", type=Path, default=DEFAULT_KEY)
@@ -719,7 +950,7 @@ def main(argv=None) -> int:
     macos.add_argument(
         "--no-installer",
         action="store_true",
-        help="skip the DMG, which needs a desktop session (Finder positions its icons)",
+        help="skip the DMG, which needs hdiutil",
     )
 
     windows = commands.add_parser(
@@ -744,6 +975,9 @@ def main(argv=None) -> int:
     try:
         if args.command == "keycheck":
             keycheck(args.key.expanduser())
+        elif args.command == "keygen":
+            _, pub = generate_keypair(args.key.expanduser())
+            print(f"wrote {args.key} and {args.key}.pub\nupdater_pubkey = {json.dumps(pub)}")
         elif args.command == "build-macos":
             build_macos(args.key.expanduser(), args.target, None if args.no_installer else MACOS_INSTALLER)
         elif args.command == "build-windows":

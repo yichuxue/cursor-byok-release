@@ -55,16 +55,9 @@ pub struct Config {
     pub database_url: String,
     pub provider_request_timeout: Duration,
     pub provider_stream_idle_timeout: Duration,
-    pub console: Option<ConsoleSource>,
     pub use_persisted_ports: bool,
     /// 面向用户的应用版本;桌面壳会覆盖为自身版本,用于插件 minAppVersion 门控。
     pub app_version: String,
-}
-
-#[derive(Clone)]
-pub enum ConsoleSource {
-    Directory(PathBuf),
-    Proxy(url::Url),
 }
 
 impl Config {
@@ -84,31 +77,11 @@ impl Config {
                 )))
             }
         };
-        let console_dir = env::var_os("CURSOR_CONSOLE_DIR").map(PathBuf::from);
-        let console_proxy = env::var("CURSOR_CONSOLE_PROXY")
-            .ok()
-            .map(|value| {
-                value.parse().map_err(|error| {
-                    Error::Config(format!("invalid CURSOR_CONSOLE_PROXY: {error}"))
-                })
-            })
-            .transpose()?;
-        let console = match (console_dir, console_proxy) {
-            (Some(_), Some(_)) => {
-                return Err(Error::Config(
-                    "CURSOR_CONSOLE_DIR and CURSOR_CONSOLE_PROXY cannot both be set".into(),
-                ))
-            }
-            (Some(directory), None) => Some(ConsoleSource::Directory(directory)),
-            (None, Some(proxy)) => Some(ConsoleSource::Proxy(proxy)),
-            (None, None) => None,
-        };
         Ok(Self {
             listen_addr,
             database_url: database_url_from_env()?,
             provider_request_timeout: request_timeout,
             provider_stream_idle_timeout: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT,
-            console,
             use_persisted_ports: false,
             app_version: env!("CARGO_PKG_VERSION").into(),
         })
@@ -122,7 +95,6 @@ impl Config {
             database_url: default_database_url()?,
             provider_request_timeout: DEFAULT_PROVIDER_REQUEST_TIMEOUT,
             provider_stream_idle_timeout: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT,
-            console: None,
             use_persisted_ports: true,
             app_version: env!("CARGO_PKG_VERSION").into(),
         })

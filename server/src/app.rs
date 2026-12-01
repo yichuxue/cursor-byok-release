@@ -6,13 +6,14 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     api,
-    config::{Config, ConsoleSource},
+    config::Config,
     control,
     cursor::{
         prompting::{PromptAssets, PromptCompiler},
         transport::TransportRegistry,
     },
     local_app::CursorHarness,
+    network::NetworkClients,
     plugin::{PluginRegistry, PluginRuntime},
     provider::ProviderRouter,
     search::WebCache,
@@ -24,6 +25,8 @@ pub struct App {
     config: Config,
     router: axum::Router,
     registry: TransportRegistry,
+    control: control::ControlService,
+    clients: NetworkClients,
     harness: CursorHarness,
     store: Store,
 }
@@ -84,19 +87,14 @@ impl App {
             clients.clone(),
         )?;
         let harness = control.cursor_harness().clone();
-        let mut router = api::router(registry.clone(), clients)?.merge(byok);
-        router = match &config.console {
-            Some(ConsoleSource::Directory(directory)) => {
-                router.merge(control::web_router(control.clone(), directory))
-            }
-            Some(ConsoleSource::Proxy(target)) => {
-                router.merge(control::proxy_web_router(control.clone(), target.clone()))
-            }
-            None => router.merge(control::api_router(control.clone())),
-        };
+        let router = api::router(registry.clone(), clients.clone())?
+            .merge(byok)
+            .merge(control::api_router(control.clone()));
         Ok(Self {
             router,
             registry,
+            control,
+            clients,
             harness,
             store,
             config,
@@ -117,6 +115,14 @@ impl App {
                 .await?;
         }
         Ok(listener)
+    }
+
+    pub fn control(&self) -> control::ControlService {
+        self.control.clone()
+    }
+
+    pub fn clients(&self) -> NetworkClients {
+        self.clients.clone()
     }
 
     pub fn harness(&self) -> CursorHarness {
