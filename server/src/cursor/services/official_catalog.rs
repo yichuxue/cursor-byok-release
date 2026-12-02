@@ -2,7 +2,11 @@
 
 use std::{
     collections::{HashMap, HashSet},
-    sync::Arc,
+    path::{Path, PathBuf},
+    sync::{
+        atomic::{AtomicU64, Ordering},
+        Arc,
+    },
     time::{Duration, Instant},
 };
 
@@ -24,6 +28,7 @@ pub type TokenKey = [u8; 32];
 
 const CATALOG_TTL: Duration = Duration::from_secs(30 * 60);
 const FETCH_TIMEOUT: Duration = Duration::from_millis(2_500);
+static CATALOG_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct OfficialSlug {
@@ -50,12 +55,60 @@ struct Bucket {
 #[derive(Clone)]
 pub struct OfficialCatalog {
     buckets: Arc<Mutex<HashMap<TokenKey, Bucket>>>,
+    cached_available_models: Arc<Mutex<Option<Bytes>>>,
+    cache_path: Option<PathBuf>,
 }
 
 impl OfficialCatalog {
     pub fn new() -> Self {
+        Self::with_cache_path(None)
+    }
+
+    pub fn with_cache_path(cache_path: Option<PathBuf>) -> Self {
         Self {
             buckets: Arc::new(Mutex::new(HashMap::new())),
+            cached_available_models: Arc::new(Mutex::new(None)),
+            cache_path,
+        }
+    }
+
+    /// Persists the last non-empty official `AvailableModels` unary payload so
+    /// restarts and transient upstream failures can still merge live BYOK models
+    /// onto a complete official catalog instead of pruning hidden official IDs.
+    pub fn remember_available_models_payload(&self, payload: &[u8]) {
+        let bytes = Bytes::copy_from_slice(payload);
+        *self.cached_available_models.lock() = Some(bytes.clone());
+        let Some(path) = &self.cache_path else {
+            return;
+        };
+        if let Err(error) = write_catalog(path, &bytes) {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "failed to persist the official Cursor AvailableModels catalog"
+            );
+        }
+    }
+
+    pub fn cached_available_models_payload(&self) -> Option<Bytes> {
+        if let Some(cached) = self.cached_available_models.lock().clone() {
+            return Some(cached);
+        }
+        let path = self.cache_path.as_ref()?;
+        match read_catalog(path) {
+            Ok(Some(body)) => {
+                *self.cached_available_models.lock() = Some(body.clone());
+                Some(body)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to read the persisted official Cursor AvailableModels catalog"
+                );
+                None
+            }
         }
     }
 
@@ -245,6 +298,42 @@ struct FeatureModelConfigView {
 
 fn decode_available_models(payload: &[u8]) -> Result<AvailableModelsView> {
     AvailableModelsView::decode(payload).map_err(Error::from)
+}
+
+pub fn has_official_models(payload: &[u8]) -> bool {
+    decode_available_models(payload).is_ok_and(|view| !view.models.is_empty())
+}
+
+fn read_catalog(path: &Path) -> std::io::Result<Option<Bytes>> {
+    match std::fs::read(path) {
+        Ok(bytes) if bytes.is_empty() => Ok(None),
+        Ok(bytes) => Ok(Some(Bytes::from(bytes))),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+fn write_catalog(path: &Path, body: &Bytes) -> std::io::Result<()> {
+    let parent = path.parent().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "Cursor catalog cache path has no parent directory",
+        )
+    })?;
+    std::fs::create_dir_all(parent)?;
+    let temporary = temporary_catalog_path(path);
+    std::fs::write(&temporary, body)?;
+    std::fs::rename(&temporary, path)
+}
+
+/// Concurrent catalog refreshes each need their own temporary file; a shared
+/// `.tmp` name lets one writer publish another writer's half-written body.
+fn temporary_catalog_path(path: &Path) -> PathBuf {
+    path.with_extension(format!(
+        "tmp.{}.{}",
+        std::process::id(),
+        CATALOG_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+    ))
 }
 
 pub fn slugs_from_available_models_payload(
@@ -496,5 +585,48 @@ mod tests {
             }],
         );
         assert!(catalog.get([2u8; 32]).is_empty());
+    }
+
+    #[test]
+    fn persisted_official_catalog_round_trips_across_restarts() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let payload = sample_view().encode_to_vec();
+
+        let writer = OfficialCatalog::with_cache_path(Some(path.clone()));
+        writer.remember_available_models_payload(&payload);
+
+        let reader = OfficialCatalog::with_cache_path(Some(path));
+        assert_eq!(
+            reader.cached_available_models_payload().as_deref(),
+            Some(payload.as_slice())
+        );
+    }
+
+    #[test]
+    fn catalog_temporary_paths_are_unique() {
+        let path = Path::new("/tmp/catalog.pb");
+        let first = temporary_catalog_path(path);
+        let second = temporary_catalog_path(path);
+        assert_ne!(first, second);
+        assert!(first
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.contains(&std::process::id().to_string())));
+    }
+
+    #[test]
+    fn missing_or_empty_persisted_catalog_is_absent() {
+        let directory = tempfile::tempdir().unwrap();
+        assert_eq!(
+            read_catalog(&directory.path().join("missing.pb")).unwrap(),
+            None
+        );
+        let empty = directory.path().join("empty.pb");
+        std::fs::write(&empty, b"").unwrap();
+        assert_eq!(read_catalog(&empty).unwrap(), None);
     }
 }

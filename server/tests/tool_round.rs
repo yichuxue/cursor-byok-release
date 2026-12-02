@@ -48,7 +48,7 @@ fn exec_context() -> ExecContext {
         conversation_id: "conversation".into(),
         root_conversation_id: "conversation".into(),
         default_subagent_model: "model".into(),
-        subagent_model: None,
+        subagent_overrides: Vec::new(),
         subagent_models: Default::default(),
         byok_models: Vec::new(),
         terminals_folder: "/tmp/terminals".into(),

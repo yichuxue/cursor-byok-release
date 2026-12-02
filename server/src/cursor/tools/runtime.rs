@@ -11,7 +11,7 @@ use tokio::sync::Mutex;
 
 use crate::{
     cursor::protocol::proto::agent::v1 as pb,
-    model::{ModelSpec, ToolCall},
+    model::{ModelSpec, SubagentKind, ToolCall},
     Error, Result,
 };
 
@@ -50,7 +50,7 @@ pub struct ExecContext {
     pub conversation_id: String,
     pub root_conversation_id: String,
     pub default_subagent_model: String,
-    pub subagent_model: Option<SubagentModel>,
+    pub subagent_overrides: Vec<(SubagentKind, SubagentModel)>,
     pub subagent_models: SubagentModelRegistry,
     pub byok_models: Vec<ByokModel>,
     pub allow_subagents: bool,
@@ -75,11 +75,21 @@ pub enum SubagentModel {
 }
 
 impl ExecContext {
+    fn subagent_override(&self, kind: &SubagentKind) -> Option<&SubagentModel> {
+        self.subagent_overrides
+            .iter()
+            .find_map(|(candidate, selection)| (candidate == kind).then_some(selection))
+    }
+
     pub fn task_disabled(&self, call: &ToolCall) -> bool {
         if !call.name.eq_ignore_ascii_case("Task") {
             return false;
         }
-        self.subagents_disabled || matches!(self.subagent_model, Some(SubagentModel::Disabled))
+        if self.subagents_disabled {
+            return true;
+        }
+        let kind = task_subagent_kind(call);
+        matches!(self.subagent_override(&kind), Some(SubagentModel::Disabled))
     }
 
     pub fn prepare_call(&self, call: &ToolCall) -> Result<ToolCall> {
@@ -102,7 +112,8 @@ impl ExecContext {
             .and_then(serde_json::Value::as_str)
             .map(str::trim)
             .filter(|model| !model.is_empty() && *model != "inherit");
-        let (model, remembered_variant) = match (explicit, &self.subagent_model) {
+        let selection = self.subagent_override(&SubagentKind::from_task_type(subagent_type));
+        let (model, remembered_variant) = match (explicit, selection) {
             (Some(requested), _) => (
                 subagent_models::resolve(&self.byok_models, requested)?.to_string(),
                 None,
@@ -135,6 +146,16 @@ impl ExecContext {
         }
         Ok(prepared)
     }
+}
+
+fn task_subagent_kind(call: &ToolCall) -> SubagentKind {
+    let subagent_type = call
+        .arguments
+        .as_object()
+        .and_then(|arguments| arguments.get("subagent_type"))
+        .and_then(serde_json::Value::as_str)
+        .unwrap_or("generalPurpose");
+    SubagentKind::from_task_type(subagent_type)
 }
 
 pub(crate) struct PendingInteraction {
@@ -406,7 +427,7 @@ mod tests {
         }
     }
 
-    fn context(subagent_model: Option<SubagentModel>) -> ExecContext {
+    fn context(subagent_overrides: Vec<(SubagentKind, SubagentModel)>) -> ExecContext {
         let mut byok = vec![ByokModel {
             hash: "aaaa".into(),
             model_id: "gpt-x".into(),
@@ -416,10 +437,28 @@ mod tests {
         subagent_models::assign_slugs(&mut byok, &Default::default());
         ExecContext {
             default_subagent_model: "parent-hash".into(),
-            subagent_model,
+            subagent_overrides,
             byok_models: byok,
             ..Default::default()
         }
+    }
+
+    fn default_override(selection: SubagentModel) -> Vec<(SubagentKind, SubagentModel)> {
+        vec![(SubagentKind::GeneralPurpose, selection)]
+    }
+
+    fn model(
+        model_id: &str,
+        context_tokens: u64,
+        effort: &str,
+        latency: crate::model::ModelLatency,
+    ) -> ModelSpec {
+        let mut model = ModelSpec::new(model_id);
+        model.context_window_tokens = Some(context_tokens);
+        model.reasoning.effort = Some(effort.into());
+        model.reasoning.enabled = true;
+        model.latency = latency;
+        model
     }
 
     fn prepared_model(context: &ExecContext, arguments: serde_json::Value) -> String {
@@ -431,7 +470,9 @@ mod tests {
 
     #[test]
     fn explicit_byok_model_overrides_cursor_setting() {
-        let context = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
+        let context = context(default_override(SubagentModel::Model(ModelSpec::new(
+            "grok-x",
+        ))));
         let mut byok = context.byok_models.clone();
         subagent_models::assign_slugs(&mut byok, &Default::default());
         let advertised = byok[0].advertised_slug.clone();
@@ -453,8 +494,10 @@ mod tests {
 
     #[test]
     fn missing_or_inherit_model_falls_back_to_setting_then_parent() {
-        let with_setting = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
-        let without_setting = context(None);
+        let with_setting = context(default_override(SubagentModel::Model(ModelSpec::new(
+            "grok-x",
+        ))));
+        let without_setting = context(Vec::new());
         for arguments in [
             serde_json::json!({}),
             serde_json::json!({ "model": "inherit" }),
@@ -467,7 +510,9 @@ mod tests {
 
     #[test]
     fn unknown_explicit_model_passes_through() {
-        let context = context(Some(SubagentModel::Model(ModelSpec::new("grok-x"))));
+        let context = context(default_override(SubagentModel::Model(ModelSpec::new(
+            "grok-x",
+        ))));
         assert_eq!(
             prepared_model(
                 &context,
@@ -478,13 +523,110 @@ mod tests {
     }
 
     #[test]
-    fn task_call_remembers_the_selected_variant_for_the_child() {
-        let mut selection = ModelSpec::new("model-hash");
-        selection.context_window_tokens = Some(1_000_000);
-        selection.reasoning.effort = Some("max".into());
-        selection.reasoning.enabled = true;
-        selection.latency = crate::model::ModelLatency::Fast;
-        let context = context(Some(SubagentModel::Model(selection)));
+    fn task_call_remembers_the_matching_override_for_the_child() {
+        let explore = model(
+            "explore-model",
+            1_000_000,
+            "max",
+            crate::model::ModelLatency::Fast,
+        );
+        let shell = model(
+            "shell-model",
+            200_000,
+            "high",
+            crate::model::ModelLatency::Standard,
+        );
+        let context = context(vec![
+            (
+                SubagentKind::Named("explore".into()),
+                SubagentModel::Model(explore),
+            ),
+            (
+                SubagentKind::Named("shell".into()),
+                SubagentModel::Model(shell),
+            ),
+        ]);
+
+        let prepared = context
+            .prepare_call(&task(serde_json::json!({
+                "prompt": "do work",
+                "description": "work",
+                "subagent_type": "shell",
+            })))
+            .expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "shell-model");
+        let remembered = context
+            .subagent_models
+            .get("call-1")
+            .expect("variant registered for the child");
+        assert_eq!(remembered.context_window_tokens, Some(200_000));
+        assert_eq!(remembered.reasoning.effort.as_deref(), Some("high"));
+        assert_eq!(remembered.latency, crate::model::ModelLatency::Standard);
+    }
+
+    #[test]
+    fn an_override_for_another_type_does_not_leak_into_the_task() {
+        let explore = model(
+            "explore-model",
+            1_000_000,
+            "max",
+            crate::model::ModelLatency::Fast,
+        );
+        let context = context(vec![(
+            SubagentKind::Named("explore".into()),
+            SubagentModel::Model(explore),
+        )]);
+
+        let prepared = context
+            .prepare_call(&task(serde_json::json!({
+                "prompt": "do work",
+                "description": "work",
+                "subagent_type": "shell",
+            })))
+            .expect("prepare Task");
+
+        assert_eq!(prepared.arguments["model"], "parent-hash");
+        assert!(
+            context.subagent_models.get("call-1").is_none(),
+            "unmatched task must not register another type's variant"
+        );
+    }
+
+    #[test]
+    fn disabled_override_only_blocks_its_own_type() {
+        let context = context(vec![
+            (
+                SubagentKind::Named("explore".into()),
+                SubagentModel::Disabled,
+            ),
+            (
+                SubagentKind::Named("shell".into()),
+                SubagentModel::Model(model(
+                    "shell-model",
+                    200_000,
+                    "high",
+                    crate::model::ModelLatency::Standard,
+                )),
+            ),
+        ]);
+
+        assert!(!context.task_disabled(&task(serde_json::json!({ "subagent_type": "shell" }))));
+        assert!(context.task_disabled(&task(serde_json::json!({ "subagent_type": "explore" }))));
+    }
+
+    #[test]
+    fn general_purpose_uses_the_general_purpose_override() {
+        let general = model(
+            "general-model",
+            128_000,
+            "low",
+            crate::model::ModelLatency::Standard,
+        );
+        let context = context(vec![(
+            SubagentKind::GeneralPurpose,
+            SubagentModel::Model(general),
+        )]);
 
         let prepared = context
             .prepare_call(&task(serde_json::json!({
@@ -494,19 +636,20 @@ mod tests {
             })))
             .expect("prepare Task");
 
-        assert_eq!(prepared.arguments["model"], "model-hash");
-        let remembered = context
-            .subagent_models
-            .get("call-1")
-            .expect("variant registered for the child");
-        assert_eq!(remembered.context_window_tokens, Some(1_000_000));
-        assert_eq!(remembered.reasoning.effort.as_deref(), Some("max"));
-        assert_eq!(remembered.latency, crate::model::ModelLatency::Fast);
+        assert_eq!(prepared.arguments["model"], "general-model");
+        assert_eq!(
+            context
+                .subagent_models
+                .get("call-1")
+                .expect("variant registered")
+                .context_window_tokens,
+            Some(128_000)
+        );
     }
 
     #[test]
     fn disabled_setting_keeps_task_unchanged() {
-        let context = context(Some(SubagentModel::Disabled));
+        let context = context(default_override(SubagentModel::Disabled));
         let call = task(serde_json::json!({ "model": "aaaa" }));
         assert!(context.task_disabled(&call));
         assert_eq!(context.prepare_call(&call).unwrap(), call);

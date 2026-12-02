@@ -17,6 +17,7 @@ pub use configuration::*;
 pub use conversation::*;
 pub use inference::*;
 pub use message::*;
+pub(crate) use message::{merge_replay_state, opaque_replay_state, opaque_signatures};
 pub use observability::*;
 pub use projection::*;
 pub use run::*;

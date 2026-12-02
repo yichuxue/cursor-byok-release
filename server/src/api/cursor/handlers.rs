@@ -42,17 +42,30 @@ pub fn router(
 ) -> Result<Router> {
     let proxy = CursorProxy::cursor(clients);
     let knowledge = knowledge::KnowledgeService::managed()?;
-    Ok(router_with_proxy(registry, proxy, knowledge).0)
+    let cache_path = crate::config::managed_data_dir()
+        .ok()
+        .map(|dir| dir.join("cache").join("cursor-available-models.pb"));
+    let official_catalog = OfficialCatalog::with_cache_path(cache_path);
+    Ok(router_with_catalog(registry, proxy, knowledge, official_catalog).0)
 }
 
+#[cfg(test)]
 fn router_with_proxy(
     registry: TransportRegistry,
     proxy: CursorProxy,
     knowledge_service: knowledge::KnowledgeService,
 ) -> (Router, Arc<InferenceService>) {
+    router_with_catalog(registry, proxy, knowledge_service, OfficialCatalog::new())
+}
+
+fn router_with_catalog(
+    registry: TransportRegistry,
+    proxy: CursorProxy,
+    knowledge_service: knowledge::KnowledgeService,
+    official_catalog: OfficialCatalog,
+) -> (Router, Arc<InferenceService>) {
     let web_cache = registry.web_cache().router();
     let free_entitlements = FreeEntitlementCache::default();
-    let official_catalog = OfficialCatalog::new();
     let inference_service =
         InferenceService::new(registry.clone(), official_catalog.clone(), proxy.clone());
     let router = Router::new()

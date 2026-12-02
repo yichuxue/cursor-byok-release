@@ -274,27 +274,24 @@ pub async fn available_models(
     }
     .encode_to_vec();
     let token = super::official_catalog::OfficialCatalog::token_key(request.headers());
+    let has_real_cursor_auth = request.headers().contains_key(header::AUTHORIZATION)
+        && !crate::local_app::request_uses_local_cursor_token(request.headers());
     let byok_hashes = models
         .iter()
         .map(|model| model.model_hash.clone())
         .collect::<std::collections::HashSet<_>>();
     match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => {
-            if upstream.status.is_success() {
-                if let Ok((_, payload)) = unary_payload(&upstream.body) {
-                    if let Ok(slugs) = super::official_catalog::slugs_from_available_models_payload(
-                        &payload,
-                        &byok_hashes,
-                    ) {
-                        catalog.remember_available_models(token, slugs);
-                    }
-                }
-            }
-            merge_response(upstream, local)
-        }
+        Ok(upstream) => merge_available_models(
+            upstream,
+            local,
+            &catalog,
+            token,
+            &byok_hashes,
+            has_real_cursor_auth,
+        ),
         Err(error) => {
-            tracing::warn!(%error, "Cursor AvailableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
+            tracing::warn!(%error, "Cursor AvailableModels upstream unavailable");
+            fallback_available_models(&catalog, token, &byok_hashes, local, has_real_cursor_auth)
         }
     }
 }
@@ -429,6 +426,85 @@ fn default_model_nudge_response(
     }
 }
 
+fn merge_available_models(
+    upstream: proxy::BufferedResponse,
+    extra: Vec<u8>,
+    catalog: &super::official_catalog::OfficialCatalog,
+    token: super::official_catalog::TokenKey,
+    byok_hashes: &std::collections::HashSet<String>,
+    has_real_cursor_auth: bool,
+) -> Result<Response<Body>> {
+    if !upstream.status.is_success() {
+        tracing::warn!(
+            status = %upstream.status,
+            "Cursor AvailableModels upstream rejected request"
+        );
+        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
+    }
+    let (framed, payload) = match unary_payload(&upstream.body) {
+        Ok(value) => value,
+        Err(error) => {
+            tracing::warn!(
+                %error,
+                "Cursor model catalog frame unsupported for BYOK merge; failing open with upstream response"
+            );
+            return Ok(upstream.into_response());
+        }
+    };
+    if !super::official_catalog::has_official_models(&payload) {
+        tracing::warn!("Cursor AvailableModels returned no official models");
+        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
+    }
+    catalog.remember_available_models_payload(&payload);
+    if let Ok(slugs) =
+        super::official_catalog::slugs_from_available_models_payload(&payload, byok_hashes)
+    {
+        catalog.remember_available_models(token, slugs);
+    }
+    let body = append_catalog_bytes(framed, &payload, &extra);
+    Ok(upstream.with_body(body))
+}
+
+fn fallback_available_models(
+    catalog: &super::official_catalog::OfficialCatalog,
+    token: super::official_catalog::TokenKey,
+    byok_hashes: &std::collections::HashSet<String>,
+    local: Vec<u8>,
+    has_real_cursor_auth: bool,
+) -> Result<Response<Body>> {
+    if let Some(official) = catalog.cached_available_models_payload() {
+        if let Ok(slugs) =
+            super::official_catalog::slugs_from_available_models_payload(&official, byok_hashes)
+        {
+            catalog.remember_available_models(token, slugs);
+        }
+        tracing::warn!(
+            official_bytes = official.len(),
+            local_bytes = local.len(),
+            "serving cached official Cursor catalog merged with live BYOK models"
+        );
+        let merged = append_catalog_bytes(false, &official, &local);
+        return Ok(local_response(merged.to_vec()));
+    }
+    if has_real_cursor_auth {
+        return Err(missing_catalog_error());
+    }
+    tracing::warn!("serving local-only Cursor catalog for unauthenticated or local-token request");
+    Ok(local_response(local))
+}
+
+/// Refuses to answer a real Cursor account with a partial local-only catalog.
+/// Cursor prunes every hidden model missing from a successful 200 response, so
+/// a local-only fallback would silently reset `aiSettings.modelOverrideDisabled`.
+fn missing_catalog_error() -> Error {
+    tracing::error!(
+        "no complete official Cursor catalog is cached; refusing to serve a partial catalog that would reset model preferences"
+    );
+    Error::Protocol(
+        "Cursor AvailableModels is unavailable and no official catalog is cached".into(),
+    )
+}
+
 fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {
     if !upstream.status.is_success() {
         tracing::warn!(status = %upstream.status, "Cursor model catalog upstream rejected request; using local catalog");
@@ -444,20 +520,24 @@ fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<R
             return Ok(upstream.into_response());
         }
     };
-    let body = if framed {
+    let body = append_catalog_bytes(framed, &payload, &extra);
+    Ok(upstream.with_body(body))
+}
+
+fn append_catalog_bytes(framed: bool, payload: &[u8], extra: &[u8]) -> Bytes {
+    if framed {
         let mut merged = BytesMut::with_capacity(5 + payload.len() + extra.len());
         merged.put_u8(0);
         merged.put_u32((payload.len() + extra.len()) as u32);
-        merged.extend_from_slice(&payload);
-        merged.extend_from_slice(&extra);
+        merged.extend_from_slice(payload);
+        merged.extend_from_slice(extra);
         merged.freeze()
     } else {
         let mut merged = BytesMut::with_capacity(payload.len() + extra.len());
-        merged.extend_from_slice(&payload);
-        merged.extend_from_slice(&extra);
+        merged.extend_from_slice(payload);
+        merged.extend_from_slice(extra);
         merged.freeze()
-    };
-    Ok(upstream.with_body(body))
+    }
 }
 
 fn local_response(body: Vec<u8>) -> Response<Body> {
@@ -974,5 +1054,93 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(body, upstream_body);
+    }
+
+    #[tokio::test]
+    async fn available_models_replays_persisted_official_catalog_with_fresh_byok_models() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let official_payload = AvailableModelsAddition {
+            model_names: vec!["claude-4-sonnet".into()],
+            models: vec![AvailableModel {
+                name: "claude-4-sonnet".into(),
+                default_on: true,
+                supports_agent: Some(true),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let first_run = super::super::official_catalog::OfficialCatalog::with_cache_path(Some(
+            cache_path.clone(),
+        ));
+        let ok_upstream = proxy::BufferedResponse {
+            status: StatusCode::OK,
+            headers: Default::default(),
+            body: Bytes::copy_from_slice(&official_payload),
+        };
+        merge_available_models(
+            ok_upstream,
+            b"old-byok".to_vec(),
+            &first_run,
+            [1u8; 32],
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+
+        let restarted =
+            super::super::official_catalog::OfficialCatalog::with_cache_path(Some(cache_path));
+        let rejected = proxy::BufferedResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: Default::default(),
+            body: Bytes::new(),
+        };
+        let response = merge_available_models(
+            rejected,
+            b"new-byok".to_vec(),
+            &restarted,
+            [1u8; 32],
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+        let body = axum::body::to_bytes(response.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut expected = official_payload;
+        expected.extend_from_slice(b"new-byok");
+        assert_eq!(body.as_ref(), expected.as_slice());
+        assert!(restarted.is_official_slug([1u8; 32], "claude-4-sonnet"));
+    }
+
+    #[tokio::test]
+    async fn available_models_refuses_partial_catalog_for_real_auth_without_cache_but_allows_local()
+    {
+        let catalog = super::super::official_catalog::OfficialCatalog::new();
+        assert!(fallback_available_models(
+            &catalog,
+            [2u8; 32],
+            &Default::default(),
+            b"local-only".to_vec(),
+            true,
+        )
+        .is_err());
+
+        let local_ok = fallback_available_models(
+            &catalog,
+            [0u8; 32],
+            &Default::default(),
+            b"local-only".to_vec(),
+            false,
+        )
+        .unwrap();
+        let body = axum::body::to_bytes(local_ok.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(body.as_ref(), b"local-only");
     }
 }

@@ -2,14 +2,14 @@
 # cursor-byok upstream
 
 - Repository: https://github.com/hainuoli/cursor-byok
-- Baseline commit: `d06c85d16620bef63c43fd58408285fbc9fef0b9` (`v1.1.0`)
+- Baseline commit: `1f84c61c0095e2ed7d50e9959923d14e1e520e0c` (`#98`, synced through `v1.1.0` + `#89`, `#90`, `#98`)
 - License: MIT
 
-This repository was cloned from the upstream at the baseline commit and is maintained independently. The upstream is the mainline of this repository: its `main` is merged as a whole. It is kept as the `upstream` remote so later changes can be compared and merged against the baseline:
+This repository was cloned from the upstream at `d06c85d16620bef63c43fd58408285fbc9fef0b9` (`v1.1.0`) and is maintained independently. The upstream is the mainline for `server/`: its changes are synced against the recorded commit:
 
 ```bash
 git fetch upstream
-git log --oneline d06c85d..upstream/main   # upstream commits since the baseline
+git log --oneline 1f84c61..upstream/main   # upstream commits since the last sync
 git merge upstream/main                    # or cherry-pick individual commits
 ```
 
@@ -22,7 +22,7 @@ git merge upstream/main                    # or cherry-pick individual commits
 # ApexGP cursor-byok
 
 - Repository: https://github.com/ApexGP/cursor-byok
-- Ported from commit: `36571aca2f3ecdf8c73f105f905af5a94bc1ac74` (`apexgp` remote; later commits have not been reviewed)
+- Reviewed through commit: `e1e08727932f7d59835b36877355809c698cb1d4` (`apexgp` remote; `v1.1.2`+)
 - License: MIT
 
 ApexGP maintains an independent fork of leookun/cursor-byok, the original project behind the upstream above. Its history is unrelated to this repository, so the following changes were ported by hand instead of merged:
@@ -31,6 +31,9 @@ ApexGP maintains an independent fork of leookun/cursor-byok, the original projec
 - `f86a89b`, `5423215`: outbound client timeouts, proxy-change detection, buffered-upstream timeout and retry, RunSSE disconnect grace, BidiAppend decode-failure capture (transport changes only).
 - `b090fb4`, `adca1f1`: removal of the built-in ads and promotions.
 - `b090fb4`, `781efc7`: stable model identities, the persisted default model, and the model card layout.
+- `472f82d`, `19edc57`: honor the selected subagent model variant and match subagent overrides by task type.
+- `9f3baae`, `c8e57ed`, `11d6211`: persist the official `AvailableModels` catalog across restarts and merge live BYOK/plugin models on upstream failure without resetting hidden official models.
+- `1567c33`: recover interrupted checkpoint/projected history and roll back or drop leaked SQLite pool transactions.
 
 Migrations ported from ApexGP are renumbered into the `1000+` range (ApexGP numbers the stable-identity migration `0010`). Upstream continues its own `0010`, `0011`, … sequence, and a database that applied a conflicting number can no longer be opened by the other build.
 
