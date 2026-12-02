@@ -1,8 +1,8 @@
 //! `AppHeader.tsx` + `AppHeader.module.scss`: 44px translucent window header with
 //! centered 5-item `Capsule::nav` and optional right-side pill `更新` button.
 use gpui_kit::{
-    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, ParentElement as _,
-    SharedString, StatefulInteractiveElement as _, Styled as _, Window,
+    AnyElement, App, Entity, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
+    ParentElement as _, SharedString, StatefulInteractiveElement as _, Styled as _, Window,
     component::{TitleBar, h_flex},
     div,
     prelude::FluentBuilder as _,
@@ -104,6 +104,7 @@ pub fn render_header(
                             el.child(
                                 div()
                                     .id("header-update-pill")
+                                    .occlude()
                                     .h(px(26.0))
                                     .px(px(10.0))
                                     .rounded_full()
@@ -115,6 +116,10 @@ pub fn render_header(
                                     .items_center()
                                     .cursor_pointer()
                                     .hover(move |s| s.bg(pal.accent_hover))
+                                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                                        window.prevent_default();
+                                        cx.stop_propagation();
+                                    })
                                     .on_click(move |_, _, cx| {
                                         upd_handle.update(cx, |u, cx| u.open_dialog(cx));
                                     })

@@ -4,8 +4,8 @@ use std::{cell::RefCell, rc::Rc, time::Duration};
 
 use gpui_kit::{
     App, Bounds, ClickEvent, ElementId, FontWeight, Hsla, InteractiveElement as _, IntoElement,
-    ParentElement as _, Pixels, RenderOnce, SharedString, StatefulInteractiveElement as _,
-    Styled as _, Window,
+    MouseButton, ParentElement as _, Pixels, RenderOnce, SharedString,
+    StatefulInteractiveElement as _, Styled as _, Window,
     base::{Transition, spring, transition},
     component::ActiveTheme as _,
     div,
@@ -164,6 +164,7 @@ impl RenderOnce for Capsule {
 
                 div()
                     .id(item_id)
+                    .occlude()
                     .h(px(item_height))
                     .flex()
                     .items_center()
@@ -187,6 +188,10 @@ impl RenderOnce for Capsule {
                             .shadow(active_pill_shadow(p.is_dark))
                     })
                     .when(!active, |el| el.hover(move |s| s.text_color(p.fg_primary)))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
                     .on_click(item.on_click)
                     .child(item.label)
                     .when_some(item.count, |el, count| {
@@ -206,6 +211,7 @@ impl RenderOnce for Capsule {
         let prepaint_rc = bounds_rc;
         div()
             .id(id)
+            .occlude()
             .flex()
             .flex_none()
             .items_center()

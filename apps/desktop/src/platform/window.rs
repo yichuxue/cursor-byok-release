@@ -1,7 +1,7 @@
 //! Opens, focuses, and cleans up the on-demand GPUI main management window.
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds, WindowOptions,
-    component::TitleBar, px, size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds, component::TitleBar, px,
+    size,
 };
 
 use crate::{
@@ -38,27 +38,28 @@ pub fn open_or_focus_main_window(cx: &mut App) {
         return;
     }
 
-    let mut titlebar = TitleBar::title_bar_options();
-    titlebar.title = Some("Cursor BYOK".into());
-
-    let options = WindowOptions {
-        titlebar: Some(titlebar),
-        window_bounds: Some(WindowBounds::Windowed(Bounds::centered(
-            None,
-            size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
-            cx,
-        ))),
-        window_min_size: Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT))),
-        focus: true,
-        show: true,
-        app_id: Some("dev.cursorbyok.desktop".into()),
-        ..Default::default()
-    };
+    let mut options = TitleBar::window_options();
+    if let Some(tb) = options.titlebar.as_mut() {
+        tb.title = Some("Cursor BYOK".into());
+    }
+    options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
+        None,
+        size(px(DEFAULT_WINDOW_WIDTH), px(DEFAULT_WINDOW_HEIGHT)),
+        cx,
+    )));
+    options.window_min_size = Some(size(px(MIN_WINDOW_WIDTH), px(MIN_WINDOW_HEIGHT)));
+    options.focus = true;
+    options.show = true;
+    options.app_id = Some("dev.cursorbyok.desktop".into());
 
     let app_state = cx.global::<AppStateGlobal>().0.clone();
     let update_state = cx.global::<UpdateStateGlobal>().0.clone();
 
     if let Ok((handle, _view)) = gpui_kit::open_window(options, cx, |window, cx| {
+        window.on_window_should_close(cx, |_, cx| {
+            notify_main_window_closed(cx);
+            true
+        });
         crate::theme::apply_theme(app_state.read(cx).theme, Some(window), cx);
         app_state.update(cx, |state, cx| {
             state.on_window_opened(cx);

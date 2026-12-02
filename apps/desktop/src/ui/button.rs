@@ -1,8 +1,8 @@
 //! `Controls.module.scss` buttons: `.primary`, `.secondary`, `.small`, `.iconButton`, `.danger`.
 use gpui_kit::{
     AnyView, App, ClickEvent, ElementId, FontWeight, InteractiveElement as _, IntoElement,
-    ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _, Styled as _,
-    Window, div, prelude::FluentBuilder as _, px,
+    MouseButton, ParentElement as _, RenderOnce, SharedString, StatefulInteractiveElement as _,
+    Styled as _, Window, div, prelude::FluentBuilder as _, px,
 };
 
 use crate::{
@@ -139,6 +139,7 @@ impl RenderOnce for Btn {
 
         div()
             .id(self.id)
+            .occlude()
             .flex()
             .flex_none()
             .items_center()
@@ -161,6 +162,9 @@ impl RenderOnce for Btn {
             .when(disabled, |el| el.opacity(0.48).cursor_not_allowed())
             .when(!disabled, |el| {
                 el.cursor_pointer()
+                    .on_mouse_down(MouseButton::Left, |_, window, _| {
+                        window.prevent_default();
+                    })
                     .hover(move |style| {
                         let style = match kind {
                             Kind::Primary => style.bg(p.accent_hover),
