@@ -676,6 +676,117 @@ def build_macos(
     verify_macos_signature(archive_path, dmg, notarized)
 
 
+def build_windows_nsis_installer(exe: Path, out_setup: Path, meta: dict) -> None:
+    """Build a per-user NSIS `setup.exe` installer on macOS/Linux/Windows via `makensis`."""
+    makensis = shutil.which("makensis")
+    if not makensis:
+        raise ReleaseError("makensis is not installed (on macOS: brew install makensis)")
+    icon_ico = (DESKTOP / "icons/icon.ico").resolve()
+    if not icon_ico.is_file():
+        raise ReleaseError(f"missing Windows installer icon {icon_ico}")
+
+    product_name = meta.get("product_name", "Cursor BYOK")
+    identifier = meta.get("identifier", "dev.cursorbyok.desktop")
+    version = meta["version"]
+    exe_abs = exe.resolve()
+    lic_abs = (ROOT / "LICENSE").resolve()
+    third_abs = (ROOT / "THIRD-PARTY-LICENSES.md").resolve()
+    out_abs = out_setup.resolve()
+
+    nsi_script = f"""Unicode true
+ManifestDPIAware true
+SetCompressor /SOLID lzma
+RequestExecutionLevel user
+
+!define PRODUCT_NAME "{product_name}"
+!define PRODUCT_VERSION "{version}"
+!define PRODUCT_IDENTIFIER "{identifier}"
+!define MAIN_EXE "{BINARY_NAME}.exe"
+!define UNINST_KEY "Software\\Microsoft\\Windows\\CurrentVersion\\Uninstall\\${{PRODUCT_NAME}}"
+!define INSTALL_REG_KEY "Software\\${{PRODUCT_IDENTIFIER}}\\${{PRODUCT_NAME}}"
+
+Name "${{PRODUCT_NAME}} ${{PRODUCT_VERSION}}"
+OutFile "{out_abs}"
+InstallDir "$LOCALAPPDATA\\${{PRODUCT_NAME}}"
+InstallDirRegKey HKCU "${{INSTALL_REG_KEY}}" ""
+
+!include "MUI2.nsh"
+!define MUI_ABORTWARNING
+!define MUI_ICON "{icon_ico}"
+!define MUI_UNICON "{icon_ico}"
+!define MUI_FINISHPAGE_RUN "$INSTDIR\\${{MAIN_EXE}}"
+
+!insertmacro MUI_PAGE_WELCOME
+!insertmacro MUI_PAGE_DIRECTORY
+!insertmacro MUI_PAGE_INSTFILES
+!insertmacro MUI_PAGE_FINISH
+
+!insertmacro MUI_UNPAGE_CONFIRM
+!insertmacro MUI_UNPAGE_INSTFILES
+
+!insertmacro MUI_LANGUAGE "SimpChinese"
+!insertmacro MUI_LANGUAGE "English"
+!insertmacro MUI_LANGUAGE "PortugueseBR"
+
+Section "Install"
+  nsExec::ExecToLog 'taskkill /F /IM "${{MAIN_EXE}}"'
+  SetOutPath "$INSTDIR"
+  File "/oname=${{MAIN_EXE}}" "{exe_abs}"
+  SetOutPath "$INSTDIR\\licenses"
+  File "{lic_abs}"
+  File "{third_abs}"
+  SetOutPath "$INSTDIR"
+
+  WriteRegStr HKCU "${{INSTALL_REG_KEY}}" "" "$INSTDIR"
+  WriteUninstaller "$INSTDIR\\uninstall.exe"
+
+  CreateShortCut "$SMPROGRAMS\\${{PRODUCT_NAME}}.lnk" "$INSTDIR\\${{MAIN_EXE}}" "" "$INSTDIR\\${{MAIN_EXE}}" 0
+  CreateShortCut "$DESKTOP\\${{PRODUCT_NAME}}.lnk" "$INSTDIR\\${{MAIN_EXE}}" "" "$INSTDIR\\${{MAIN_EXE}}" 0
+
+  WriteRegStr HKCU "${{UNINST_KEY}}" "DisplayName" "${{PRODUCT_NAME}}"
+  WriteRegStr HKCU "${{UNINST_KEY}}" "DisplayVersion" "${{PRODUCT_VERSION}}"
+  WriteRegStr HKCU "${{UNINST_KEY}}" "Publisher" "${{PRODUCT_NAME}}"
+  WriteRegStr HKCU "${{UNINST_KEY}}" "DisplayIcon" "$INSTDIR\\${{MAIN_EXE}}"
+  WriteRegStr HKCU "${{UNINST_KEY}}" "InstallLocation" "$INSTDIR"
+  WriteRegStr HKCU "${{UNINST_KEY}}" "UninstallString" "$\\"$INSTDIR\\uninstall.exe$\\""
+  WriteRegDWORD HKCU "${{UNINST_KEY}}" "NoModify" 1
+  WriteRegDWORD HKCU "${{UNINST_KEY}}" "NoRepair" 1
+SectionEnd
+
+Section "Uninstall"
+  nsExec::ExecToLog 'taskkill /F /IM "${{MAIN_EXE}}"'
+  Delete "$SMPROGRAMS\\${{PRODUCT_NAME}}.lnk"
+  Delete "$DESKTOP\\${{PRODUCT_NAME}}.lnk"
+  Delete "$INSTDIR\\licenses\\LICENSE"
+  Delete "$INSTDIR\\licenses\\THIRD-PARTY-LICENSES.md"
+  RMDir "$INSTDIR\\licenses"
+  Delete "$INSTDIR\\${{MAIN_EXE}}"
+  Delete "$INSTDIR\\uninstall.exe"
+  RMDir "$INSTDIR"
+  DeleteRegKey HKCU "${{UNINST_KEY}}"
+  DeleteRegKey HKCU "${{INSTALL_REG_KEY}}"
+SectionEnd
+"""
+    with tempfile.TemporaryDirectory() as tmp:
+        nsi_path = Path(tmp) / "installer.nsi"
+        nsi_path.write_text(nsi_script, encoding="utf-8-sig")
+        run(f"Building Windows NSIS installer ({out_setup.name})", [makensis, "-V2", str(nsi_path)])
+
+
+def _existing_windows_zip_matches(artifact: Path, sig: Path, exe: Path, public_key: str) -> bool:
+    if not (artifact.is_file() and sig.is_file()):
+        return False
+    try:
+        verify_signature(artifact, sig, public_key)
+        with zipfile.ZipFile(artifact, "r") as zf:
+            info = zf.getinfo(WINDOWS_PAYLOAD[0])
+            if info.file_size != exe.stat().st_size:
+                return False
+            return zf.read(WINDOWS_PAYLOAD[0]) == exe.read_bytes()
+    except Exception:
+        return False
+
+
 def build_windows(
     exe: Path,
     setup: Path | None = None,
@@ -689,21 +800,31 @@ def build_windows(
         if path is not None and not path.is_file():
             raise ReleaseError(f"{option}: no such file: {path}")
     keycheck(key)
-    version = app_version()
+    meta = read_desktop_metadata()
+    version = meta["version"]
     out = stage / version
     out.mkdir(parents=True, exist_ok=True)
     artifact = out / f"cursor-byok-{version}{ARTIFACT_SUFFIXES['windows-x86_64']}"
-    with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
-        archive.write(exe, WINDOWS_PAYLOAD[0])
-        for name in WINDOWS_PAYLOAD[1:]:
-            archive.write(ROOT / name, name)
-    print(f"packaged {artifact.name}")
-    signature = sign_artifact(artifact, key.expanduser().resolve(), version)
-    if not signature.is_file():
-        raise ReleaseError(f"signing did not produce {signature}")
+    sig_path = artifact.with_name(artifact.name + ".sig")
+    if _existing_windows_zip_matches(artifact, sig_path, exe, updater_public_key()):
+        print(f"keeping existing signed {artifact.name}")
+    else:
+        with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
+            archive.write(exe, WINDOWS_PAYLOAD[0])
+            for name in WINDOWS_PAYLOAD[1:]:
+                archive.write(ROOT / name, name)
+        print(f"packaged {artifact.name}")
+        signature = sign_artifact(artifact, key.expanduser().resolve(), version)
+        if not signature.is_file():
+            raise ReleaseError(f"signing did not produce {signature}")
+
+    setup_out = out / f"cursor-byok-{version}-windows-x64-setup.exe"
     if setup is not None:
-        shutil.copyfile(setup, out / f"cursor-byok-{version}-windows-x64-setup.exe")
-        print(f"staged cursor-byok-{version}-windows-x64-setup.exe")
+        shutil.copyfile(setup, setup_out)
+        print(f"staged {setup_out.name}")
+    elif shutil.which("makensis") and (DESKTOP / "icons/icon.ico").is_file():
+        build_windows_nsis_installer(exe, setup_out, meta)
+        print(f"staged {setup_out.name}")
 
 
 def build_manifest(
