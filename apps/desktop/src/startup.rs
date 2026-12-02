@@ -45,6 +45,8 @@ impl StartupDiagnostics {
             )
             .try_init()?;
 
+        install_panic_hook();
+
         Ok(Self {
             log_directory,
             _writer_guard: writer_guard,
@@ -91,6 +93,31 @@ fn show_fatal_dialog(details: &str, log_directory: Option<&std::path::Path>) {
         .set_description(description)
         .set_buttons(MessageButtons::Ok)
         .show();
+}
+
+fn install_panic_hook() {
+    let default_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let payload = if let Some(msg) = info.payload().downcast_ref::<&str>() {
+            (*msg).to_owned()
+        } else if let Some(msg) = info.payload().downcast_ref::<String>() {
+            msg.clone()
+        } else {
+            "non-string panic payload".to_owned()
+        };
+        let location = info
+            .location()
+            .map(|loc| format!("{}:{}:{}", loc.file(), loc.line(), loc.column()))
+            .unwrap_or_else(|| "<unknown>".to_owned());
+        let backtrace = std::backtrace::Backtrace::force_capture();
+        tracing::error!(
+            %location,
+            %payload,
+            %backtrace,
+            "desktop panicked"
+        );
+        default_hook(info);
+    }));
 }
 
 fn error_chain(error: &(dyn Error + 'static)) -> String {

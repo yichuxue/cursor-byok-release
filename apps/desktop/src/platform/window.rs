@@ -1,7 +1,7 @@
 //! Opens, focuses, and cleans up the on-demand GPUI main management window.
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds, component::TitleBar, px,
-    size,
+    AnyWindowHandle, App, AppContext as _, Bounds, Global, WindowBounds, WindowId,
+    component::TitleBar, px, size,
 };
 
 use crate::{
@@ -56,14 +56,11 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     let update_state = cx.global::<UpdateStateGlobal>().0.clone();
 
     if let Ok((handle, _view)) = gpui_kit::open_window(options, cx, |window, cx| {
-        window.on_window_should_close(cx, |_, cx| {
-            notify_main_window_closed(cx);
-            true
-        });
         crate::theme::apply_theme(app_state.read(cx).theme, Some(window), cx);
         app_state.update(cx, |state, cx| {
             state.on_window_opened(cx);
         });
+        window.activate_window();
         cx.new(|cx| RootView::new(app_state.clone(), update_state.clone(), window, cx))
     }) {
         cx.set_global(MainWindowRegistry {
@@ -72,10 +69,18 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     }
 }
 
-pub fn notify_main_window_closed(cx: &mut App) {
+pub fn notify_main_window_closed(cx: &mut App, closed_id: WindowId) {
+    let is_main = cx
+        .try_global::<MainWindowRegistry>()
+        .and_then(|reg| reg.handle)
+        .is_some_and(|handle| handle.window_id() == closed_id);
+    if !is_main {
+        return;
+    }
     cx.set_global(MainWindowRegistry { handle: None });
     let show_dock = cx.global::<DesktopRuntime>().show_dock_icon();
     macos_dock::set_dock_icon_visible(show_dock, false);
+    tracing::info!("main window closed; staying resident in system tray");
 }
 
 #[derive(Clone)]

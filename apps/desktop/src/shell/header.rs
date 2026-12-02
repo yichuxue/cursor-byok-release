@@ -64,10 +64,6 @@ pub fn render_header(
         .bg(pal.bg_header)
         .border_b_1()
         .border_color(pal.border_header)
-        .on_close_window(move |_, window, cx| {
-            window.remove_window();
-            crate::platform::window::notify_main_window_closed(cx);
-        })
         .child(
             h_flex()
                 .w_full()

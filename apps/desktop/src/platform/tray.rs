@@ -1,6 +1,8 @@
 //! System tray icon and menu (`tray-icon` + `muda`).
 use muda::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
-use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
+use tray_icon::{Icon, TrayIcon, TrayIconBuilder, TrayIconEvent};
+#[cfg(any(target_os = "windows", test))]
+use tray_icon::{MouseButton, MouseButtonState};
 
 const OPEN_ID: &str = "tray-open";
 const QUIT_ID: &str = "tray-quit";
@@ -61,17 +63,79 @@ pub fn poll_tray_commands() -> Option<TrayCommand> {
         }
     }
     while let Ok(event) = TrayIconEvent::receiver().try_recv() {
-        #[cfg(target_os = "windows")]
-        if let TrayIconEvent::Click {
+        if is_windows_tray_open_event(&event) {
+            return Some(TrayCommand::OpenWindow);
+        }
+    }
+    None
+}
+
+fn is_windows_tray_open_event(event: &TrayIconEvent) -> bool {
+    #[cfg(target_os = "windows")]
+    {
+        tray_event_opens_window_on_windows(event)
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let _ = event;
+        false
+    }
+}
+
+#[cfg(any(target_os = "windows", test))]
+fn tray_event_opens_window_on_windows(event: &TrayIconEvent) -> bool {
+    matches!(
+        event,
+        TrayIconEvent::Click {
             button: MouseButton::Left,
             button_state: MouseButtonState::Up,
             ..
-        } = event
-        {
-            return Some(TrayCommand::OpenWindow);
+        } | TrayIconEvent::DoubleClick {
+            button: MouseButton::Left,
+            ..
         }
-        #[cfg(not(target_os = "windows"))]
-        let _ = (event, MouseButton::Left, MouseButtonState::Up);
+    )
+}
+
+#[cfg(test)]
+mod tests {
+    use tray_icon::{Rect, TrayIconId, dpi::PhysicalPosition};
+
+    use super::*;
+
+    #[test]
+    fn windows_left_click_release_and_double_click_open_main_window() {
+        let click_up = TrayIconEvent::Click {
+            id: TrayIconId::new("tray"),
+            position: PhysicalPosition::new(0.0, 0.0),
+            rect: Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Up,
+        };
+        let click_down = TrayIconEvent::Click {
+            id: TrayIconId::new("tray"),
+            position: PhysicalPosition::new(0.0, 0.0),
+            rect: Rect::default(),
+            button: MouseButton::Left,
+            button_state: MouseButtonState::Down,
+        };
+        let right_click = TrayIconEvent::Click {
+            id: TrayIconId::new("tray"),
+            position: PhysicalPosition::new(0.0, 0.0),
+            rect: Rect::default(),
+            button: MouseButton::Right,
+            button_state: MouseButtonState::Up,
+        };
+        let double_click = TrayIconEvent::DoubleClick {
+            id: TrayIconId::new("tray"),
+            position: PhysicalPosition::new(0.0, 0.0),
+            rect: Rect::default(),
+            button: MouseButton::Left,
+        };
+
+        assert!(tray_event_opens_window_on_windows(&click_up));
+        assert!(tray_event_opens_window_on_windows(&double_click));
+        assert!(!tray_event_opens_window_on_windows(&click_down));
+        assert!(!tray_event_opens_window_on_windows(&right_click));
     }
-    None
 }

@@ -11,7 +11,7 @@ Build on `gpui-kit` (`gpui` + `gpui-base` + `gpui-component`) and the theme/stat
 
 - Call `cursor_server::control::ControlService` directly in-process via `DesktopRuntime::call(|control| async move { ... })` (`apps/desktop/src/runtime.rs`). Do not serialize desktop UI calls over loopback HTTP.
 - Keep `gpui-kit` on default features (`gpui-pre`, `component`, `assets`, `x11`) without enabling `tree-sitter` features (because `crates/semble-core` already links C `tree-sitter`).
-- Destroy the GPUI `Window` (`MainWindowRegistry::notify_main_window_closed` in `apps/desktop/src/platform/window.rs`) when the user closes the window so GPU textures and view entities are freed while running in the background system tray; recreate `RootView` on tray/reopen wake.
+- Keep GPUI in `QuitMode::Explicit` (`gpui_kit::application().with_quit_mode(gpui_kit::QuitMode::Explicit)` in `apps/desktop/src/main.rs`) and destroy the GPUI `Window` (`cx.on_window_closed` -> `notify_main_window_closed` in `apps/desktop/src/platform/window.rs`) when the user closes the window so GPU textures and view entities are freed while staying resident in the background system tray on macOS, Windows, and Linux; recreate `RootView` on tray/reopen wake.
 
 ## Module & View Structure
 

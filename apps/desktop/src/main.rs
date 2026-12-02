@@ -35,8 +35,8 @@ use crate::{
         single_instance::{self, InstanceCheck},
         tray::{SystemTray, TrayCommand, poll_tray_commands},
         window::{
-            AppStateGlobal, MainWindowRegistry, UpdateStateGlobal, open_or_focus_main_window,
-            request_quit,
+            AppStateGlobal, MainWindowRegistry, UpdateStateGlobal, notify_main_window_closed,
+            open_or_focus_main_window, request_quit,
         },
     },
     runtime::DesktopRuntime,
@@ -96,7 +96,11 @@ fn main() -> ExitCode {
         }
     };
 
-    let app = gpui_kit::application().with_assets(assets::AppAssets);
+    // Keep GPUI alive when the management window closes on Windows/Linux (`QuitMode::Default`
+    // quits on non-macOS when `cx.windows` becomes empty); only explicit Quit exits the process.
+    let app = gpui_kit::application()
+        .with_assets(assets::AppAssets)
+        .with_quit_mode(gpui_kit::QuitMode::Explicit);
     app.on_reopen(|cx| {
         open_or_focus_main_window(cx);
     });
@@ -107,8 +111,25 @@ fn main() -> ExitCode {
         gpui_kit::component::set_locale(i18n::current_locale().code());
         theme::apply_theme(i18n::preferences().theme, None, cx);
 
-        cx.set_global(runtime);
+        cx.set_global(runtime.clone());
         cx.set_global(MainWindowRegistry::default());
+        cx.on_window_closed(|cx, closed_id| {
+            notify_main_window_closed(cx, closed_id);
+        })
+        .detach();
+        cx.on_app_quit({
+            let runtime = runtime.clone();
+            move |_| {
+                single_instance::cleanup_instance_file();
+                let done_rx = runtime.begin_shutdown();
+                async move {
+                    if let Some(done_rx) = done_rx {
+                        let _ = done_rx.await;
+                    }
+                }
+            }
+        })
+        .detach();
 
         let silent_autostart = desktop_settings.silent_start && started_by_autostart;
         if silent_autostart {
