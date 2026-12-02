@@ -48,12 +48,12 @@ signing/                        # 已被 .gitignore 忽略，绝不提交
 
 ### 上传用的凭据和依赖
 
-AccessKey 通过环境变量提供，不写进任何文件：
+AccessKey 可放在已被 `.gitignore` 忽略的 `signing/oss.env`（与 `signing/notary.env` 同目录），或通过环境变量提供：
 
 ```bash
-export OSS_ACCESS_KEY_ID=...
-export OSS_ACCESS_KEY_SECRET=...
-pip3 install oss2 cryptography
+# signing/oss.env（chmod 600，绝不提交）
+OSS_ACCESS_KEY_ID=...
+OSS_ACCESS_KEY_SECRET=...
 ```
 
 `oss2` 用于上传，`cryptography` 用于在生成清单前验证签名。

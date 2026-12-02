@@ -611,6 +611,19 @@ class PublishTests(ReleaseTestCase):
         self.publish()
         self.assertIn(f"uploaded {self.oss.channel.base_url}/latest.json", self.stdout.getvalue())
 
+    def test_open_bucket_loads_credentials_from_signing_oss_env_when_env_unset(self):
+        signing = self.root / "signing"
+        write(
+            signing / "oss.env",
+            "OSS_ACCESS_KEY_ID=test-id\nOSS_ACCESS_KEY_SECRET=test-secret\n",
+        )
+        clean_env = {
+            k: v for k, v in os.environ.items() if not k.startswith("OSS_")
+        }
+        with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
+            bucket = release.open_bucket(self.oss.channel, signing_dir=signing)
+        self.assertEqual(bucket.bucket_name, self.oss.channel.bucket)
+
 
 class CommandLineTests(ReleaseTestCase):
     def test_keycheck_failure_is_reported_with_a_non_zero_exit_status(self):

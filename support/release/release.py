@@ -261,16 +261,11 @@ def decode_minisign_secret_key(key_path: Path, password: str = "") -> tuple[byte
     if kdf_alg == b"\x00\x00":
         decrypted = keynum_sk
     elif kdf_alg == b"Sc":
+        from cryptography.hazmat.primitives.kdf.scrypt import Scrypt
+
         n_param = max(1, opslimit // 32)
-        stream = hashlib.scrypt(
-            password.encode("utf-8"),
-            salt=salt,
-            n=n_param,
-            r=8,
-            p=1,
-            maxmem=0x7FFFFFFF,
-            dklen=104,
-        )
+        kdf = Scrypt(salt=salt, length=104, n=n_param, r=8, p=1)
+        stream = kdf.derive(password.encode("utf-8"))
         decrypted = bytes(a ^ b for a, b in zip(keynum_sk, stream))
     else:
         raise ReleaseError(f"unsupported minisign KDF {kdf_alg!r}")
@@ -381,14 +376,25 @@ def security(*arguments: str) -> str:
     return result.stdout
 
 
+def load_env_file(path: Path) -> dict[str, str]:
+    """Parse KEY=VALUE (or export KEY=VALUE) lines from a gitignored env file."""
+    values: dict[str, str] = {}
+    if not path.is_file():
+        return values
+    for raw_line in path.read_text(encoding="utf-8").splitlines():
+        line = raw_line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        if line.startswith("export "):
+            line = line[len("export ") :].strip()
+        name, _, value = line.partition("=")
+        values[name.strip()] = value.strip().strip("\"'")
+    return values
+
+
 def notarization_env(path: Path) -> dict[str, str]:
     """Apple notarization variables from a notary.env file."""
-    values = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
-        line = line.strip()
-        if line and not line.startswith("#") and "=" in line:
-            name, _, value = line.partition("=")
-            values[name.strip()] = value.strip().strip("\"'")
+    values = load_env_file(path)
     names = {
         "APPLE_ID": "APPLE_ID",
         "APPLE_APP_SPECIFIC_PASSWORD": "APPLE_PASSWORD",
@@ -822,23 +828,25 @@ def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
     return uploads
 
 
-def open_bucket(channel: Channel):
+def open_bucket(channel: Channel, signing_dir: Path | None = None):
     try:
         with warnings.catch_warnings():
             warnings.filterwarnings("ignore", message="urllib3 v2 only supports")
             import oss2
     except ImportError as error:
         raise ReleaseError("oss2 is required to publish: pip3 install oss2") from error
-    key_id = os.environ.get("OSS_ACCESS_KEY_ID")
-    secret = os.environ.get("OSS_ACCESS_KEY_SECRET")
+    file_env = load_env_file((signing_dir or SIGNING_DIR) / "oss.env")
+    key_id = os.environ.get("OSS_ACCESS_KEY_ID") or file_env.get("OSS_ACCESS_KEY_ID")
+    secret = os.environ.get("OSS_ACCESS_KEY_SECRET") or file_env.get("OSS_ACCESS_KEY_SECRET")
     if not key_id or not secret:
         raise ReleaseError(
-            "set OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET to a RAM user "
-            "that may write to this bucket"
+            "set OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET in the environment or signing/oss.env"
         )
-    token = os.environ.get("OSS_SESSION_TOKEN")
+    token = os.environ.get("OSS_SESSION_TOKEN") or file_env.get("OSS_SESSION_TOKEN")
     auth = oss2.StsAuth(key_id, secret, token) if token else oss2.Auth(key_id, secret)
-    return oss2.Bucket(auth, channel.endpoint, channel.bucket)
+    return oss2.Bucket(
+        auth, channel.endpoint, channel.bucket, connect_timeout=600, proxies={}
+    )
 
 
 def content_type(path: Path) -> str:
@@ -907,20 +915,30 @@ def publish(
                 f"version {version}; a published version is never replaced. "
                 "Bump the version, or pass --force to replace it"
             )
-        for upload in uploads:
+        # Upload versioned immutable artifacts first so manifests only point at
+        # objects that are already live on OSS.
+        ordered = sorted(uploads, key=lambda u: u.key in MANIFESTS)
+        for upload in ordered:
             url = f"{channel.base_url}/{upload.key}"
             if upload.key in unchanged:
-                print(f"unchanged {url}")
+                print(f"unchanged {url}", flush=True)
                 continue
-            bucket.put_object_from_file(
-                upload.key,
-                str(upload.path),
-                headers={
-                    "Cache-Control": upload.cache_control,
-                    "Content-Type": content_type(upload.path),
-                },
-            )
-            print(f"uploaded {url}")
+            headers = {
+                "Cache-Control": upload.cache_control,
+                "Content-Type": content_type(upload.path),
+            }
+            for attempt in range(1, 4):
+                try:
+                    bucket.put_object_from_file(
+                        upload.key, str(upload.path), headers=headers
+                    )
+                    break
+                except Exception as err:
+                    if attempt == 3 or not err.__class__.__module__.startswith("oss2"):
+                        raise
+                    print(f"retrying {upload.key} (attempt {attempt + 1}/3)...", flush=True)
+                    time.sleep(2 * attempt)
+            print(f"uploaded {url}", flush=True)
     except Exception as error:
         if error.__class__.__module__.startswith("oss2"):
             raise ReleaseError(
