@@ -7,6 +7,7 @@ pub mod form;
 pub mod icon;
 pub mod modal;
 pub mod page;
+pub mod pagination;
 pub mod select;
 pub mod switch;
 pub mod tabs;
@@ -19,6 +20,7 @@ pub use form::{form_field, text_input};
 pub use icon::{brand_icon, icon};
 pub use modal::Modal;
 pub use page::page_frame;
+pub use pagination::{Pagination, paginate_bounds};
 pub use select::{
     MultiSelect, Select, SelectOption, build_model_select_options, resolve_model_label,
 };

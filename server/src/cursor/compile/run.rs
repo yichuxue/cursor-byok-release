@@ -130,6 +130,8 @@ pub(crate) async fn prepare(
         context::merge_local_rules(&mut request_context, rules_dir);
     }
     let request_context = request_context;
+    let mcp_mode =
+        context::mcp_catalog_mode(request.subagent_type_name.is_some(), &request_context);
     let ActionProjection {
         mode: mode_number,
         mut turn_user,
@@ -212,6 +214,7 @@ pub(crate) async fn prepare(
             "identity",
             &request_context,
             base_messages.as_deref().unwrap_or_default(),
+            mcp_mode,
         )?
     } else {
         None
@@ -256,6 +259,7 @@ pub(crate) async fn prepare(
                     event_id,
                     &request_context,
                     base_messages.as_deref().unwrap_or_default(),
+                    mcp_mode,
                 )?,
             }
         }

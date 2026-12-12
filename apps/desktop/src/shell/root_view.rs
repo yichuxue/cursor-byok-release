@@ -56,6 +56,8 @@ impl RootView {
         let initial_route = app_state.read(cx).route;
         cx.observe(&app_state, |_, _, cx| cx.notify()).detach();
         cx.observe(&update_state, |_, _, cx| cx.notify()).detach();
+        cx.observe_window_activation(window, |_, _, cx| cx.notify())
+            .detach();
         let overview_page = cx.new(|cx| OverviewPage::new(app_state.clone(), window, cx));
         let calls_page = cx.new(|cx| CallsPage::new(app_state.clone(), window, cx));
         let models_page = cx.new(|cx| ModelsPage::new(app_state.clone(), window, cx));

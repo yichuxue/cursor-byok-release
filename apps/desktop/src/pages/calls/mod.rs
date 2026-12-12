@@ -15,16 +15,18 @@ use cursor_server::{
 };
 use gpui_kit::{
     AppContext as _, ClipboardItem, Context, Entity, FontWeight, HighlightStyle, Hsla,
-    InteractiveElement as _, IntoElement, ParentElement as _, Render, SharedString, Size,
-    StatefulInteractiveElement as _, Styled as _, StyledText, Window,
+    InteractiveElement as _, IntoElement, ListSizingBehavior, ParentElement as _, Render,
+    ScrollHandle, SharedString, Size, StatefulInteractiveElement as _, Styled as _, StyledText,
+    Window,
     base::animation::{EffectTransition, ease_out_cubic},
     component::{
-        Sizable as _, h_flex,
+        Sizable as _, VirtualListScrollHandle, h_flex,
         input::{Input, InputState},
+        scroll::{ScrollableElement as _, Scrollbar},
         tooltip::Tooltip,
         v_flex, v_virtual_list,
     },
-    div,
+    div, point,
     prelude::FluentBuilder as _,
     px, size,
 };
@@ -41,14 +43,16 @@ use crate::{
         CODE_FONT, FONT_2XS, FONT_BASE, FONT_XS, NUMBER_FONT, Palette, RADIUS_CONTROL, palette,
     },
     ui::{
-        Btn, Capsule, CapsuleItem, Modal, Select, SelectOption, Tabs, card, icon, page_frame,
-        pill_badge,
+        Btn, Capsule, CapsuleItem, Modal, Pagination, Select, SelectOption, Tabs, card, icon,
+        page_frame, paginate_bounds, pill_badge,
     },
 };
 
 const MAX_RENDERED_CODE_LINES: usize = 600;
 const AUTO_FORMAT_MAX_BYTES: usize = 512 * 1024;
 const TOKENIZE_LINE_MAX_BYTES: usize = 4096;
+const DEFAULT_CALLS_PAGE_SIZE: usize = 20;
+const FULL_TABLE_MIN_WIDTH: f32 = 940.0;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallStatusFilter {
@@ -84,7 +88,15 @@ pub struct CallsPage {
     status_filter: CallStatusFilter,
     model_filter: String,
     density: TableDensity,
+    scroll_handle: VirtualListScrollHandle,
+    h_scroll_handle: ScrollHandle,
+    page: usize,
+    page_size: usize,
+    last_calls_revision: u64,
+    last_filter_key: (CallStatusFilter, String, String),
+    last_page_slice: (usize, usize),
     filtered_cache: Vec<CallSummary>,
+    page_rows: Vec<CallSummary>,
     active_modal: Option<ActiveCallModal>,
     pending_detail: Option<(String, Result<CallDetail, String>)>,
 }
@@ -181,10 +193,22 @@ impl CallsPage {
             status_filter: CallStatusFilter::All,
             model_filter: "all".into(),
             density: TableDensity::Compact,
+            scroll_handle: VirtualListScrollHandle::new(),
+            h_scroll_handle: ScrollHandle::new(),
+            page: 1,
+            page_size: DEFAULT_CALLS_PAGE_SIZE,
+            last_calls_revision: u64::MAX,
+            last_filter_key: (CallStatusFilter::All, "all".into(), String::new()),
+            last_page_slice: (0, 0),
             filtered_cache: Vec::new(),
+            page_rows: Vec::new(),
             active_modal: None,
             pending_detail: None,
         }
+    }
+
+    fn reset_table_scroll(&self) {
+        self.scroll_handle.set_offset(point(px(0.0), px(0.0)));
     }
 
     fn open_call(&mut self, call_id: String, cx: &mut Context<Self>) {
@@ -306,39 +330,64 @@ impl Render for CallsPage {
             model_opts.push(SelectOption::new(name.clone(), name));
         }
 
-        self.filtered_cache = state
-            .calls
-            .iter()
-            .filter(|item| {
-                let c = &item.call;
-                if !matches_status(c, self.status_filter) {
-                    return false;
-                }
-                if self.model_filter != "all" {
-                    let key = if c.display_name.is_empty() {
-                        &c.model_id
-                    } else {
-                        &c.display_name
-                    };
-                    if key != &self.model_filter {
+        let filter_key = (self.status_filter, self.model_filter.clone(), query.clone());
+        let filter_changed = filter_key != self.last_filter_key;
+        if filter_changed {
+            self.last_filter_key = filter_key;
+            self.page = 1;
+            self.reset_table_scroll();
+        }
+        let calls_revision = state.calls_revision;
+        let filtered_dirty = filter_changed || calls_revision != self.last_calls_revision;
+        if filtered_dirty {
+            self.last_calls_revision = calls_revision;
+            self.filtered_cache = state
+                .calls
+                .iter()
+                .filter(|item| {
+                    let c = &item.call;
+                    if !matches_status(c, self.status_filter) {
                         return false;
                     }
-                }
-                if query.is_empty() {
-                    return true;
-                }
-                [
-                    c.display_name.as_str(),
-                    c.model_id.as_str(),
-                    c.call_id.as_str(),
-                    c.provider_type.as_str(),
-                    c.error_message.as_deref().unwrap_or(""),
-                ]
-                .iter()
-                .any(|f| f.to_ascii_lowercase().contains(&query))
-            })
-            .cloned()
-            .collect();
+                    if self.model_filter != "all" {
+                        let key = if c.display_name.is_empty() {
+                            &c.model_id
+                        } else {
+                            &c.display_name
+                        };
+                        if key != &self.model_filter {
+                            return false;
+                        }
+                    }
+                    if query.is_empty() {
+                        return true;
+                    }
+                    [
+                        c.display_name.as_str(),
+                        c.model_id.as_str(),
+                        c.call_id.as_str(),
+                        c.provider_type.as_str(),
+                        c.error_message.as_deref().unwrap_or(""),
+                    ]
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&query))
+                })
+                .cloned()
+                .collect();
+        }
+
+        let total_filtered = self.filtered_cache.len();
+        let (clamped_page, page_count, slice_range) =
+            paginate_bounds(total_filtered, self.page, self.page_size);
+        if clamped_page != self.page {
+            self.page = clamped_page;
+            self.reset_table_scroll();
+        }
+        let page_slice = (self.page, self.page_size);
+        if filtered_dirty || page_slice != self.last_page_slice {
+            self.last_page_slice = page_slice;
+            self.page_rows = self.filtered_cache[slice_range].to_vec();
+        }
 
         let selected_id = self.active_modal.as_ref().map(|m| m.call_id.clone());
 
@@ -450,7 +499,10 @@ impl Render for CallsPage {
                                 page_for_density.update(cx, |pg, cx| {
                                     pg.density = match pg.density {
                                         TableDensity::Compact => TableDensity::Full,
-                                        TableDensity::Full => TableDensity::Compact,
+                                        TableDensity::Full => {
+                                            pg.h_scroll_handle.set_offset(point(px(0.0), px(0.0)));
+                                            TableDensity::Compact
+                                        }
                                     };
                                     cx.notify();
                                 });
@@ -473,13 +525,42 @@ impl Render for CallsPage {
             );
 
         let table_card = self.render_table_card(&pal, selected_id.as_deref(), cx);
+        let page_for_change = cx.entity();
+        let page_for_size = cx.entity();
+        let pagination = Pagination::new(
+            "calls-pagination",
+            self.page,
+            page_count,
+            self.page_size,
+            total_filtered,
+        )
+        .on_page_change(move |next_page, _, cx| {
+            page_for_change.update(cx, |pg, cx| {
+                if pg.page != next_page {
+                    pg.page = next_page;
+                    pg.reset_table_scroll();
+                    cx.notify();
+                }
+            });
+        })
+        .on_page_size_change(move |next_size, _, cx| {
+            page_for_size.update(cx, |pg, cx| {
+                if pg.page_size != next_size {
+                    pg.page_size = next_size;
+                    pg.page = 1;
+                    pg.reset_table_scroll();
+                    cx.notify();
+                }
+            });
+        });
 
         let body = v_flex()
             .size_full()
             .min_h_0()
-            .gap(px(12.0))
+            .gap(px(10.0))
             .child(filter_bar)
-            .child(table_card);
+            .child(table_card)
+            .child(pagination);
 
         page_frame(
             &pal,
@@ -501,11 +582,12 @@ impl CallsPage {
         pal: &Palette,
         selected_id: Option<&str>,
         cx: &mut Context<Self>,
-    ) -> impl IntoElement {
+    ) -> impl IntoElement + use<> {
         let is_full = self.density == TableDensity::Full;
-        let row_count = self.filtered_cache.len();
+        let row_count = self.page_rows.len();
+        let item_width = if is_full { FULL_TABLE_MIN_WIDTH } else { 800.0 };
         let item_sizes: Rc<Vec<Size<gpui_kit::Pixels>>> =
-            Rc::new(vec![size(px(800.0), px(42.0)); row_count]);
+            Rc::new(vec![size(px(item_width), px(42.0)); row_count]);
 
         let header = h_flex()
             .flex_none()
@@ -565,14 +647,15 @@ impl CallsPage {
         let sel_owned = selected_id.map(str::to_owned);
         let p = *pal;
         let entity = cx.entity();
+        let v_handle = self.scroll_handle.clone();
+        let h_handle = self.h_scroll_handle.clone();
 
-        card(pal)
+        let table_column = v_flex()
             .flex_1()
             .min_h_0()
+            .h_full()
             .w_full()
-            .overflow_hidden()
-            .flex()
-            .flex_col()
+            .when(is_full, |el| el.min_w(px(FULL_TABLE_MIN_WIDTH)))
             .child(header)
             .map(|el| {
                 if row_count == 0 {
@@ -588,183 +671,244 @@ impl CallsPage {
                     )
                 } else {
                     el.child(
-                        v_virtual_list(
-                            entity,
-                            "calls-virtual-table",
-                            item_sizes,
-                            move |page, range, _, cx| {
-                                let p = palette(page.app_state.read(cx).theme);
-                                let is_full = page.density == TableDensity::Full;
-                                range
-                                    .filter_map(|idx| {
-                                        page.filtered_cache.get(idx).map(|c| (idx, c))
-                                    })
-                                    .map(|(idx, summary)| {
-                                        let c = &summary.call;
-                                        let cid = c.call_id.clone();
-                                        let is_sel = sel_owned.as_deref() == Some(cid.as_str());
-                                        let (st_txt, st_fg, st_bg, st_bd) =
-                                            status_visuals(&p, &c.status);
-                                        let page_click = cx.entity();
-
-                                        let primary_model = if c.display_name.is_empty() {
-                                            c.model_id.clone()
-                                        } else {
-                                            c.display_name.clone()
-                                        };
-                                        let secondary_model = (!c.display_name.is_empty()
-                                            && c.display_name != c.model_id)
-                                            .then(|| c.model_id.clone());
-
-                                        h_flex()
-                                            .id(("call-row", idx))
-                                            .w_full()
-                                            .h(px(42.0))
-                                            .px(px(14.0))
-                                            .gap(px(12.0))
-                                            .items_center()
-                                            .border_b_1()
-                                            .border_color(p.border_hairline)
-                                            .text_size(FONT_XS)
-                                            .cursor_pointer()
-                                            .when(is_sel, |r| r.bg(p.accent_soft))
-                                            .when(!is_sel, |r| r.hover(move |s| s.bg(p.list_hover)))
-                                            .on_click(move |_, _, cx| {
-                                                page_click.update(cx, |pg, cx| {
-                                                    pg.open_call(cid.clone(), cx);
-                                                });
+                        div()
+                            .relative()
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_hidden()
+                            .child(
+                                v_virtual_list(
+                                    entity,
+                                    "calls-virtual-table",
+                                    item_sizes,
+                                    move |page, range, _, cx| {
+                                        let p = palette(page.app_state.read(cx).theme);
+                                        let is_full = page.density == TableDensity::Full;
+                                        range
+                                            .filter_map(|idx| {
+                                                page.page_rows.get(idx).map(|c| (idx, c))
                                             })
-                                            .child(
-                                                div()
-                                                    .w(px(108.0))
-                                                    .flex_none()
-                                                    .font_family(CODE_FONT)
-                                                    .text_size(FONT_2XS)
-                                                    .text_color(p.fg_muted)
-                                                    .child(SharedString::from(
-                                                        format_timestamp_short(c.created_at_ms),
-                                                    )),
-                                            )
-                                            .child(
+                                            .map(|(idx, summary)| {
+                                                let c = &summary.call;
+                                                let cid = c.call_id.clone();
+                                                let is_sel =
+                                                    sel_owned.as_deref() == Some(cid.as_str());
+                                                let (st_txt, st_fg, st_bg, st_bd) =
+                                                    status_visuals(&p, &c.status);
+                                                let page_click = cx.entity();
+
+                                                let primary_model = if c.display_name.is_empty() {
+                                                    c.model_id.clone()
+                                                } else {
+                                                    c.display_name.clone()
+                                                };
+                                                let secondary_model = (!c.display_name.is_empty()
+                                                    && c.display_name != c.model_id)
+                                                    .then(|| c.model_id.clone());
+
                                                 h_flex()
-                                                    .flex_1()
-                                                    .min_w(px(140.0))
+                                                    .id(("call-row", idx))
+                                                    .w_full()
+                                                    .h(px(42.0))
+                                                    .px(px(14.0))
+                                                    .gap(px(12.0))
                                                     .items_center()
-                                                    .gap(px(6.0))
-                                                    .overflow_hidden()
+                                                    .border_b_1()
+                                                    .border_color(p.border_hairline)
+                                                    .text_size(FONT_XS)
+                                                    .cursor_pointer()
+                                                    .when(is_sel, |r| r.bg(p.accent_soft))
+                                                    .when(!is_sel, |r| {
+                                                        r.hover(move |s| s.bg(p.list_hover))
+                                                    })
+                                                    .on_click(move |_, _, cx| {
+                                                        page_click.update(cx, |pg, cx| {
+                                                            pg.open_call(cid.clone(), cx);
+                                                        });
+                                                    })
                                                     .child(
                                                         div()
-                                                            .truncate()
-                                                            .font_weight(FontWeight::MEDIUM)
-                                                            .text_color(p.fg_primary)
+                                                            .w(px(108.0))
+                                                            .flex_none()
+                                                            .font_family(CODE_FONT)
+                                                            .text_size(FONT_2XS)
+                                                            .text_color(p.fg_muted)
                                                             .child(SharedString::from(
-                                                                primary_model,
+                                                                format_timestamp_short(
+                                                                    c.created_at_ms,
+                                                                ),
                                                             )),
                                                     )
-                                                    .when_some(secondary_model, |m, sub| {
-                                                        m.child(
+                                                    .child(
+                                                        h_flex()
+                                                            .flex_1()
+                                                            .min_w(px(140.0))
+                                                            .items_center()
+                                                            .gap(px(6.0))
+                                                            .overflow_hidden()
+                                                            .child(
+                                                                div()
+                                                                    .truncate()
+                                                                    .font_weight(FontWeight::MEDIUM)
+                                                                    .text_color(p.fg_primary)
+                                                                    .child(SharedString::from(
+                                                                        primary_model,
+                                                                    )),
+                                                            )
+                                                            .when_some(
+                                                                secondary_model,
+                                                                |m, sub| {
+                                                                    m.child(
+                                                                        div()
+                                                                            .truncate()
+                                                                            .font_family(CODE_FONT)
+                                                                            .text_size(FONT_2XS)
+                                                                            .text_color(p.fg_muted)
+                                                                            .child(
+                                                                                SharedString::from(
+                                                                                    sub,
+                                                                                ),
+                                                                            ),
+                                                                    )
+                                                                },
+                                                            ),
+                                                    )
+                                                    .child(h_flex().w(px(88.0)).flex_none().child(
+                                                        pill_badge(
+                                                            st_txt,
+                                                            st_fg,
+                                                            st_bg,
+                                                            st_bd,
+                                                            Some(st_fg),
+                                                        ),
+                                                    ))
+                                                    .child(h_flex().w(px(94.0)).flex_none().child(
+                                                        pill_badge(
+                                                            route_label(summary.route),
+                                                            p.fg_muted,
+                                                            p.bg_surface_elevated,
+                                                            p.border_hairline,
+                                                            None,
+                                                        ),
+                                                    ))
+                                                    .when(is_full, |r| {
+                                                        r.child(
                                                             div()
-                                                                .truncate()
+                                                                .w(px(56.0))
+                                                                .flex_none()
                                                                 .font_family(CODE_FONT)
                                                                 .text_size(FONT_2XS)
                                                                 .text_color(p.fg_muted)
-                                                                .child(SharedString::from(sub)),
+                                                                .child(SharedString::from(
+                                                                    c.http_status
+                                                                        .map(|s| s.to_string())
+                                                                        .unwrap_or_else(|| {
+                                                                            "-".into()
+                                                                        }),
+                                                                )),
                                                         )
-                                                    }),
-                                            )
-                                            .child(h_flex().w(px(88.0)).flex_none().child(
-                                                pill_badge(
-                                                    st_txt,
-                                                    st_fg,
-                                                    st_bg,
-                                                    st_bd,
-                                                    Some(st_fg),
-                                                ),
-                                            ))
-                                            .child(h_flex().w(px(94.0)).flex_none().child(
-                                                pill_badge(
-                                                    route_label(summary.route),
-                                                    p.fg_muted,
-                                                    p.bg_surface_elevated,
-                                                    p.border_hairline,
-                                                    None,
-                                                ),
-                                            ))
-                                            .when(is_full, |r| {
-                                                r.child(
-                                                    div()
-                                                        .w(px(56.0))
-                                                        .flex_none()
-                                                        .font_family(CODE_FONT)
-                                                        .text_size(FONT_2XS)
-                                                        .text_color(p.fg_muted)
-                                                        .child(SharedString::from(
-                                                            c.http_status
-                                                                .map(|s| s.to_string())
-                                                                .unwrap_or_else(|| "-".into()),
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(74.0))
-                                                        .flex_none()
-                                                        .font_family(CODE_FONT)
-                                                        .text_size(FONT_2XS)
-                                                        .text_color(p.fg_muted)
-                                                        .child(SharedString::from(
-                                                            c.ttft_ms
-                                                                .map(format_duration_ms)
-                                                                .unwrap_or_else(|| "-".into()),
-                                                        )),
-                                                )
-                                                .child(
-                                                    div()
-                                                        .w(px(82.0))
-                                                        .flex_none()
-                                                        .font_family(CODE_FONT)
-                                                        .text_size(FONT_2XS)
-                                                        .text_color(p.success)
-                                                        .child(SharedString::from(
-                                                            c.cache_read_tokens
-                                                                .map(format_compact_number)
-                                                                .unwrap_or_else(|| "-".into()),
-                                                        )),
-                                                )
+                                                        .child(
+                                                            div()
+                                                                .w(px(74.0))
+                                                                .flex_none()
+                                                                .font_family(CODE_FONT)
+                                                                .text_size(FONT_2XS)
+                                                                .text_color(p.fg_muted)
+                                                                .child(SharedString::from(
+                                                                    c.ttft_ms
+                                                                        .map(format_duration_ms)
+                                                                        .unwrap_or_else(|| {
+                                                                            "-".into()
+                                                                        }),
+                                                                )),
+                                                        )
+                                                        .child(
+                                                            div()
+                                                                .w(px(82.0))
+                                                                .flex_none()
+                                                                .font_family(CODE_FONT)
+                                                                .text_size(FONT_2XS)
+                                                                .text_color(p.success)
+                                                                .child(SharedString::from(
+                                                                    c.cache_read_tokens
+                                                                        .map(format_compact_number)
+                                                                        .unwrap_or_else(|| {
+                                                                            "-".into()
+                                                                        }),
+                                                                )),
+                                                        )
+                                                    })
+                                                    .child(
+                                                        div()
+                                                            .w(px(78.0))
+                                                            .flex_none()
+                                                            .font_family(CODE_FONT)
+                                                            .text_size(FONT_2XS)
+                                                            .text_color(p.fg_primary)
+                                                            .child(SharedString::from(
+                                                                c.duration_ms
+                                                                    .map(format_duration_ms)
+                                                                    .unwrap_or_else(|| "-".into()),
+                                                            )),
+                                                    )
+                                                    .child(
+                                                        div()
+                                                            .w(px(76.0))
+                                                            .flex_none()
+                                                            .font_family(CODE_FONT)
+                                                            .text_size(FONT_2XS)
+                                                            .text_color(p.fg_primary)
+                                                            .child(SharedString::from(
+                                                                c.total_tokens
+                                                                    .map(format_compact_number)
+                                                                    .unwrap_or_else(|| "-".into()),
+                                                            )),
+                                                    )
                                             })
-                                            .child(
-                                                div()
-                                                    .w(px(78.0))
-                                                    .flex_none()
-                                                    .font_family(CODE_FONT)
-                                                    .text_size(FONT_2XS)
-                                                    .text_color(p.fg_primary)
-                                                    .child(SharedString::from(
-                                                        c.duration_ms
-                                                            .map(format_duration_ms)
-                                                            .unwrap_or_else(|| "-".into()),
-                                                    )),
-                                            )
-                                            .child(
-                                                div()
-                                                    .w(px(76.0))
-                                                    .flex_none()
-                                                    .font_family(CODE_FONT)
-                                                    .text_size(FONT_2XS)
-                                                    .text_color(p.fg_primary)
-                                                    .child(SharedString::from(
-                                                        c.total_tokens
-                                                            .map(format_compact_number)
-                                                            .unwrap_or_else(|| "-".into()),
-                                                    )),
-                                            )
-                                    })
-                                    .collect::<Vec<_>>()
-                            },
-                        )
-                        .flex_1()
-                        .w_full(),
+                                            .collect::<Vec<_>>()
+                                    },
+                                )
+                                .with_sizing_behavior(ListSizingBehavior::Auto)
+                                .track_scroll(&v_handle),
+                            ),
                     )
                 }
+            });
+
+        card(pal)
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .w_full()
+            .overflow_hidden()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .id("calls-table-hscroll")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .overflow_x_scroll()
+                    .track_scroll(&h_handle)
+                    .child(table_column),
+            )
+            .when(row_count > 0, |el| {
+                el.child(
+                    div()
+                        .absolute()
+                        .top(px(38.0))
+                        .bottom_0()
+                        .left_0()
+                        .right_0()
+                        .child(Scrollbar::vertical(&self.scroll_handle).viewport_from_layout()),
+                )
+            })
+            .when(is_full, |el| {
+                el.child(Scrollbar::horizontal(&self.h_scroll_handle).viewport_from_layout())
             })
     }
 
@@ -1019,10 +1163,8 @@ impl CallsPage {
             ))
             .child(
                 div()
-                    .id(("call-detail-tab-scroll", tab_idx))
                     .flex_1()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .px(px(20.0))
                     .pt(px(14.0))
                     .pb(px(18.0))
@@ -1035,7 +1177,9 @@ impl CallsPage {
                                 div().relative().w_full().child(content),
                                 ("call-detail-tab-enter", tab_idx),
                             ),
-                    ),
+                    )
+                    .overflow_y_scrollbar()
+                    .id(("call-detail-tab-scroll", tab_idx)),
             )
     }
 }

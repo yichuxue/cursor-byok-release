@@ -9,19 +9,24 @@ use gpui_kit::{
     px,
 };
 
+#[cfg(not(target_os = "macos"))]
+use crate::theme::FONT_XS;
 use crate::{
     i18n::t,
     state::{ActiveRoute, AppState, UpdateState},
-    theme::{FONT_2XS, FONT_XS, HEADER_HEIGHT, palette},
+    theme::{FONT_2XS, HEADER_HEIGHT, palette},
     ui::{Capsule, CapsuleItem},
 };
+#[cfg(target_os = "macos")]
+use crate::{theme::Palette, ui::icon};
 
 pub fn render_header(
     app_state: &Entity<AppState>,
     update_state: &Entity<UpdateState>,
-    _window: &mut Window,
+    window: &mut Window,
     cx: &mut App,
 ) -> AnyElement {
+    let _ = &window;
     let state = app_state.read(cx);
     let upd = update_state.read(cx);
     let pal = palette(state.theme);
@@ -61,6 +66,7 @@ pub fn render_header(
 
     TitleBar::new()
         .h(HEADER_HEIGHT)
+        .when(cfg!(target_os = "macos"), |el| el.pl(px(16.0)))
         .bg(pal.bg_header)
         .border_b_1()
         .border_color(pal.border_header)
@@ -77,14 +83,21 @@ pub fn render_header(
                         .min_w(px(12.0))
                         .items_center()
                         .gap(px(7.0))
-                        .when(cfg!(not(target_os = "macos")), |el| {
-                            el.child(
-                                div()
-                                    .text_size(FONT_XS)
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .text_color(pal.fg_primary)
-                                    .child("Cursor BYOK"),
-                            )
+                        .map(|el| {
+                            #[cfg(target_os = "macos")]
+                            {
+                                el.child(render_macos_traffic_lights(window, &pal, cx))
+                            }
+                            #[cfg(not(target_os = "macos"))]
+                            {
+                                el.child(
+                                    div()
+                                        .text_size(FONT_XS)
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .text_color(pal.fg_primary)
+                                        .child("Cursor BYOK"),
+                                )
+                            }
                         }),
                 )
                 .child(Capsule::nav("header-nav-capsule", capsule_items))
@@ -125,4 +138,112 @@ pub fn render_header(
                 ),
         )
         .into_any_element()
+}
+
+#[cfg(target_os = "macos")]
+fn render_macos_traffic_lights(
+    window: &mut Window,
+    pal: &Palette,
+    cx: &mut App,
+) -> impl IntoElement {
+    use gpui_kit::{ClickEvent, Hsla, rgb, rgba};
+
+    type TrafficLightAction = fn(&ClickEvent, &mut Window, &mut App);
+
+    let hovered_state = window.use_state(cx, |_, _| false);
+    let group_hovered = *hovered_state.read(cx);
+    let active = window.is_window_active();
+    let fullscreen = window.is_fullscreen();
+    let inactive_bg = pal.border_strong;
+    let inactive_border = pal.border_hairline;
+
+    let make_dot = |id: &'static str,
+                    icon_name: &'static str,
+                    fill: Hsla,
+                    border: Hsla,
+                    active_fill: Hsla,
+                    glyph_color: Hsla,
+                    enabled: bool,
+                    on_click: TrafficLightAction| {
+        let show_color = (active || group_hovered) && enabled;
+        let base_bg = if show_color { fill } else { inactive_bg };
+        let base_border = if show_color { border } else { inactive_border };
+
+        div()
+            .id(id)
+            .size(px(12.0))
+            .flex_none()
+            .rounded_full()
+            .border_1()
+            .bg(base_bg)
+            .border_color(base_border)
+            .flex()
+            .items_center()
+            .justify_center()
+            .when(enabled, |el| {
+                el.cursor_pointer()
+                    .active(move |s| s.bg(active_fill))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(move |event, window, cx| {
+                        cx.stop_propagation();
+                        on_click(event, window, cx);
+                    })
+                    .when(group_hovered, |el| {
+                        el.child(icon(icon_name, px(8.0), glyph_color))
+                    })
+            })
+    };
+
+    h_flex()
+        .id("macos-traffic-lights")
+        .occlude()
+        .items_center()
+        .gap(px(8.0))
+        .on_hover(move |&hovered, _, cx| {
+            hovered_state.update(cx, |state, cx| {
+                if *state != hovered {
+                    *state = hovered;
+                    cx.notify();
+                }
+            });
+        })
+        .child(make_dot(
+            "macos-btn-close",
+            "close",
+            rgb(0xff5f57).into(),
+            rgba(0xe0443e99).into(),
+            rgb(0xbf4943).into(),
+            rgba(0x4d0000cc).into(),
+            true,
+            |_, window, _| window.remove_window(),
+        ))
+        .child(make_dot(
+            "macos-btn-minimize",
+            "window-minimize",
+            rgb(0xfebc2e).into(),
+            rgba(0xd89e2499).into(),
+            rgb(0xbf8e22).into(),
+            rgba(0x5c3a00cc).into(),
+            !fullscreen,
+            |_, window, _| window.minimize_window(),
+        ))
+        .child(make_dot(
+            "macos-btn-zoom",
+            "add",
+            rgb(0x28c840).into(),
+            rgba(0x1aab2999).into(),
+            rgb(0x1f9a31).into(),
+            rgba(0x004d0acc).into(),
+            true,
+            |event, window, _| {
+                if event.modifiers().alt {
+                    window.zoom_window();
+                } else {
+                    window.toggle_fullscreen();
+                }
+            },
+        ))
 }

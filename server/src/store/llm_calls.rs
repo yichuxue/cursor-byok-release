@@ -279,7 +279,7 @@ impl Store {
 
     pub async fn llm_calls(&self, limit: i64) -> Result<Vec<LlmCallSummary>> {
         let rows = sqlx::query("SELECT * FROM llm_calls ORDER BY created_at_ms DESC LIMIT ?")
-            .bind(limit.clamp(1, 500))
+            .bind(limit.clamp(1, 5_000))
             .fetch_all(&self.pool)
             .await?;
         rows.into_iter().map(summary_from_row).collect()

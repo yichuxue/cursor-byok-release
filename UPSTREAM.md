@@ -22,7 +22,7 @@ git merge upstream/main                    # or cherry-pick individual commits
 # ApexGP cursor-byok
 
 - Repository: https://github.com/ApexGP/cursor-byok
-- Reviewed through commit: `e1e08727932f7d59835b36877355809c698cb1d4` (`apexgp` remote; `v1.1.2`+)
+- Reviewed through commit: `a348086c5a3758fb3b8d9849fa08245d66446326` (`apexgp` remote; `v1.1.3`)
 - License: MIT
 
 ApexGP maintains an independent fork of leookun/cursor-byok, the original project behind the upstream above. Its history is unrelated to this repository, so the following changes were ported by hand instead of merged:
@@ -34,6 +34,7 @@ ApexGP maintains an independent fork of leookun/cursor-byok, the original projec
 - `472f82d`, `19edc57`: honor the selected subagent model variant and match subagent overrides by task type.
 - `9f3baae`, `c8e57ed`, `11d6211`: persist the official `AvailableModels` catalog across restarts and merge live BYOK/plugin models on upstream failure without resetting hidden official models.
 - `1567c33`: recover interrupted checkpoint/projected history and roll back or drop leaked SQLite pool transactions.
+- `3298c89`, `278c67e`, `669e510`, `0f09fdf`, `4f82fa6`: preserve the prior model and allow omitted/`inherit` models when resuming a `Task` subagent, expose the subagent transcript path in `Task` results, and enable the `subagent_support_interrupt` Statsig gate.
 
 Migrations ported from ApexGP are renumbered into the `1000+` range (ApexGP numbers the stable-identity migration `0010`). Upstream continues its own `0010`, `0011`, … sequence, and a database that applied a conflicting number can no longer be opened by the other build.
 

@@ -205,6 +205,11 @@ impl Select {
         self
     }
 
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = height;
+        self
+    }
+
     pub fn width(mut self, width: impl Into<Length>) -> Self {
         self.width = Some(width.into());
         self
@@ -222,6 +227,11 @@ impl Select {
 
     pub fn anchor_right(mut self) -> Self {
         self.anchor = Anchor::TopRight;
+        self
+    }
+
+    pub fn open_upward(mut self) -> Self {
+        self.anchor = Anchor::BottomLeft;
         self
     }
 

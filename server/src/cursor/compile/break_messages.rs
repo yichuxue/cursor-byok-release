@@ -229,6 +229,7 @@ pub(super) fn compile_request_context(
     event_id: &str,
     request_context: &pb::RequestContext,
     history: &[CanonicalMessage],
+    mcp_mode: context::McpCatalogMode,
 ) -> Result<Option<CanonicalMessage>> {
     let time = Time::now(
         request_context
@@ -236,7 +237,7 @@ pub(super) fn compile_request_context(
             .as_ref()
             .map(|env| env.time_zone.as_str()),
     )?;
-    let text = context::compile_context(request_context, &time.today);
+    let text = context::compile_context(request_context, &time.today, mcp_mode);
     if text.is_empty() {
         return Ok(None);
     }

@@ -13,8 +13,11 @@ use sha2::{Digest, Sha256};
 use crate::{api::cursor::proxy, Error, Result};
 
 pub const BOOTSTRAP_STATSIG_PATH: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
-const AGENT_GATES: [(&str, bool); 2] =
-    [("nal_agent_retries", true), ("agent_host_local_loop", true)];
+const AGENT_GATES: [(&str, bool); 3] = [
+    ("nal_agent_retries", true),
+    ("agent_host_local_loop", true),
+    ("subagent_support_interrupt", true),
+];
 
 #[derive(Clone, PartialEq, Message)]
 struct BootstrapStatsigResponse {
@@ -67,7 +70,10 @@ fn local_response() -> Result<Response<Body>> {
             "customIDs": { "localUserID": "local_ultra" }
         },
         "has_updates": true,
-        "hash_used": "none",
+        // Cursor names this hash "djb2" and computes `hash * 31 + charCode`
+        // in decimal. Declaring it keeps Molten's hashed lookups working on
+        // the local bootstrap path while canonical names remain published too.
+        "hash_used": "djb2",
         "sdkParams": {
             "stableID": "local_ultra",
             "disableDiagnosticsLogging": true
@@ -98,7 +104,15 @@ fn local_response() -> Result<Response<Body>> {
 }
 
 fn configure_agent_gates(config: &mut Value) -> Result<()> {
-    let overrides = AGENT_GATES.map(|(name, enabled)| (statsig_key(config, name), enabled));
+    let overrides = AGENT_GATES.map(|(name, enabled)| {
+        let hashed = statsig_key(config, name);
+        let keys = if hashed == name {
+            vec![name.to_owned()]
+        } else {
+            vec![name.to_owned(), hashed]
+        };
+        (keys, enabled)
+    });
     let root = config
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig bootstrap config must be an object".into()))?;
@@ -107,8 +121,10 @@ fn configure_agent_gates(config: &mut Value) -> Result<()> {
         .or_insert_with(|| Value::Object(Map::new()))
         .as_object_mut()
         .ok_or_else(|| Error::Protocol("Statsig feature_gates must be an object".into()))?;
-    for (key, enabled) in overrides {
-        gates.insert(key.clone(), feature_gate(&key, enabled));
+    for (keys, enabled) in overrides {
+        for key in keys {
+            gates.insert(key.clone(), feature_gate(&key, enabled));
+        }
     }
     Ok(())
 }
@@ -181,4 +197,53 @@ fn encode_unary(message: &impl Message, framed: bool) -> Bytes {
     output.put_u32(payload.len() as u32);
     output.extend_from_slice(&payload);
     output.freeze()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn configure_agent_gates_enables_local_loop_retries_and_subagent_interrupt() {
+        let mut plain = json!({
+            "hash_used": "none",
+            "feature_gates": {}
+        });
+        configure_agent_gates(&mut plain).unwrap();
+        assert_eq!(plain["feature_gates"]["nal_agent_retries"]["value"], true);
+        assert_eq!(
+            plain["feature_gates"]["agent_host_local_loop"]["value"],
+            true
+        );
+        assert_eq!(
+            plain["feature_gates"]["subagent_support_interrupt"]["value"],
+            true
+        );
+
+        let mut hashed = json!({
+            "hash_used": "djb2",
+            "feature_gates": {}
+        });
+        configure_agent_gates(&mut hashed).unwrap();
+        let interrupt_key = djb2("subagent_support_interrupt");
+        assert_eq!(hashed["feature_gates"][&interrupt_key]["value"], true);
+        assert_eq!(
+            hashed["feature_gates"]["subagent_support_interrupt"]["value"],
+            true
+        );
+        assert_eq!(
+            hashed["feature_gates"][&djb2("nal_agent_retries")]["value"],
+            true
+        );
+        assert_eq!(
+            hashed["feature_gates"][&djb2("agent_host_local_loop")]["value"],
+            true
+        );
+    }
+
+    #[test]
+    fn djb2_matches_cursor_statsig_keys() {
+        assert_eq!(djb2("nal_agent_retries"), "101914982");
+        assert_eq!(djb2("agent_host_local_loop"), "1967931573");
+    }
 }

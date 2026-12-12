@@ -6,3 +6,4 @@ pub mod single_instance;
 pub mod terminal;
 pub mod tray;
 pub mod window;
+pub mod window_icon;

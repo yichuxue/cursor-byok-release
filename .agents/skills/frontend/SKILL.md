@@ -26,7 +26,7 @@ apps/desktop/src/
 ├── state/             # Entity<AppState> and Entity<UpdateState>
 ├── platform/          # window, tray, single_instance, autostart, macos_dock, terminal
 ├── update/            # OSS manifest checker + minisign verifier + macOS/Windows self-replacement
-├── ui/                # Reusable primitives: button, capsule, card, form, icon, modal, page, select, switch, tabs, toast
+├── ui/                # Reusable primitives: button, capsule, card, form, icon, modal, page, pagination, select, switch, tabs, toast
 ├── shell/             # 44px TitleBar header, RootView route switcher + toast/modals, 34px status bar
 └── pages/             # home, calls, models (incl. editor + presets), plugins, settings
 ```

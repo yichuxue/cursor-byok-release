@@ -41,6 +41,7 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     let mut options = TitleBar::window_options();
     if let Some(tb) = options.titlebar.as_mut() {
         tb.title = Some("Cursor BYOK".into());
+        tb.traffic_light_position = None;
     }
     options.window_bounds = Some(WindowBounds::Windowed(Bounds::centered(
         None,
@@ -56,6 +57,11 @@ pub fn open_or_focus_main_window(cx: &mut App) {
     let update_state = cx.global::<UpdateStateGlobal>().0.clone();
 
     if let Ok((handle, _view)) = gpui_kit::open_window(options, cx, |window, cx| {
+        // Hide AppKit's native traffic lights on macOS so `header.rs` renders crisp
+        // 12×12 GPUI circles centered in the 44px header without macOS 26/27 1x glass flattening.
+        #[cfg(target_os = "macos")]
+        window.set_native_titlebar_visibility(false);
+        crate::platform::window_icon::apply_window_icon(window);
         crate::theme::apply_theme(app_state.read(cx).theme, Some(window), cx);
         app_state.update(cx, |state, cx| {
             state.on_window_opened(cx);

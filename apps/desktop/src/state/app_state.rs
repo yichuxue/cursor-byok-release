@@ -137,6 +137,7 @@ pub struct AppState {
     pub overview: Option<Overview>,
     pub overview_calendar: Option<Overview>,
     pub calls: Vec<CallSummary>,
+    pub calls_revision: u64,
 
     pub ports: PortSettings,
     pub observability: ObservabilitySettings,
@@ -171,6 +172,8 @@ struct FullSnapshot {
     pricing: TokenPricingSettings,
 }
 
+const CALLS_FETCH_LIMIT: i64 = 2_000;
+
 fn encode_model_filter(selected: &[String]) -> Option<String> {
     if selected.is_empty() {
         None
@@ -204,6 +207,7 @@ impl AppState {
             overview: None,
             overview_calendar: None,
             calls: Vec::new(),
+            calls_revision: 0,
             ports: PortSettings::default(),
             observability: ObservabilitySettings { detailed: false },
             external_api: ExternalApiSettings::default(),
@@ -381,8 +385,9 @@ impl AppState {
 
     pub fn refresh_calls(&mut self, cx: &mut Context<Self>) {
         let runtime = cx.global::<DesktopRuntime>().clone();
-        let rx =
-            runtime.call(|control| async move { control.calls(300).await.unwrap_or_default() });
+        let rx = runtime.call(|control| async move {
+            control.calls(CALLS_FETCH_LIMIT).await.unwrap_or_default()
+        });
         cx.spawn(async move |this, cx| {
             let Ok(calls) = rx.await else {
                 return;
@@ -390,6 +395,7 @@ impl AppState {
             if let Some(this) = this.upgrade() {
                 this.update(cx, |state, cx| {
                     state.calls = calls;
+                    state.calls_revision = state.calls_revision.wrapping_add(1);
                     cx.notify();
                 });
             }
@@ -533,7 +539,7 @@ impl AppState {
                 .overview(None, None, filter_json.as_deref(), None)
                 .await
                 .ok();
-            let calls = control.calls(300).await.unwrap_or_default();
+            let calls = control.calls(CALLS_FETCH_LIMIT).await.unwrap_or_default();
             let ports = control.ports().await.unwrap_or_default();
             let observability = control
                 .observability()
@@ -583,6 +589,7 @@ impl AppState {
                     state.overview = snap.overview;
                     state.overview_calendar = snap.overview_calendar;
                     state.calls = snap.calls;
+                    state.calls_revision = state.calls_revision.wrapping_add(1);
                     state.ports = snap.ports;
                     state.observability = snap.observability;
                     state.external_api = snap.external_api;
@@ -620,7 +627,7 @@ impl AppState {
                 None
             };
             let calls = if include_calls {
-                Some(control.calls(300).await.unwrap_or_default())
+                Some(control.calls(CALLS_FETCH_LIMIT).await.unwrap_or_default())
             } else {
                 None
             };
@@ -652,6 +659,7 @@ impl AppState {
                     }
                     if let Some(c) = calls {
                         state.calls = c;
+                        state.calls_revision = state.calls_revision.wrapping_add(1);
                     }
                     if let Some(o) = overview {
                         state.overview = Some(o);

@@ -118,7 +118,8 @@ impl RenderOnce for Btn {
         let p = current(cx);
         let disabled = self.disabled;
         let (height, pad_x, radius, text_size) = match (self.kind, self.small) {
-            (Kind::Icon, _) => (px(30.0), px(0.0), RADIUS_CONTROL, FONT_XS),
+            (Kind::Icon, false) => (px(30.0), px(0.0), RADIUS_CONTROL, FONT_XS),
+            (Kind::Icon, true) => (px(26.0), px(0.0), px(7.0), FONT_2XS),
             (Kind::Primary, false) => (px(32.0), px(13.0), RADIUS_CONTROL, FONT_XS),
             (Kind::Secondary, false) => (px(32.0), px(11.0), RADIUS_CONTROL, FONT_XS),
             (_, true) => (px(26.0), px(9.0), px(7.0), FONT_2XS),
@@ -146,7 +147,7 @@ impl RenderOnce for Btn {
             .justify_center()
             .gap(px(6.0))
             .h(height)
-            .when(kind == Kind::Icon, |el| el.w(px(30.0)))
+            .when(kind == Kind::Icon, |el| el.w(height))
             .px(pad_x)
             .rounded(radius)
             .border_1()
