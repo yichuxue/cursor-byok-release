@@ -4,6 +4,9 @@ mod ca;
 mod proxy;
 mod settings;
 
+#[cfg(feature = "editor-test")]
+pub use settings::IsolatedEditorProfile;
+
 use std::{
     net::SocketAddr,
     sync::{
@@ -17,6 +20,7 @@ use serde::{Deserialize, Serialize};
 use tokio::sync::Mutex;
 
 use crate::{
+    network::NetworkClients,
     store::{Store, TabMode, TabSettings},
     Error, Result,
 };
@@ -84,12 +88,14 @@ pub struct CursorHarness {
 
 struct Inner {
     store: Store,
+    clients: NetworkClients,
     ca: CaManager,
+    settings: settings::ProxySettings,
     ca_initialization: Mutex<()>,
     backend_addr: RwLock<Option<SocketAddr>>,
     tab_mode: Arc<RwLock<TabMode>>,
     active_proxy: RwLock<Option<(String, u16)>>,
-    preserve_settings_on_shutdown: AtomicBool,
+    proxy_active: Arc<AtomicBool>,
     restoring: AtomicBool,
     proxy: Mutex<ProxyRuntime>,
 }
@@ -104,32 +110,41 @@ impl Drop for RestoreGuard {
 
 impl CursorHarness {
     pub fn new(store: Store) -> Result<Self> {
-        Ok(Self {
+        Ok(Self::in_directory(
+            store,
+            &crate::config::managed_data_dir()?,
+        ))
+    }
+
+    pub(crate) fn in_directory(store: Store, data_dir: &std::path::Path) -> Self {
+        let clients = NetworkClients::new(store.clone());
+        Self::in_directory_with_clients(store, clients, data_dir)
+    }
+
+    pub(crate) fn in_directory_with_clients(
+        store: Store,
+        clients: NetworkClients,
+        data_dir: &std::path::Path,
+    ) -> Self {
+        Self {
             inner: Arc::new(Inner {
                 store,
-                ca: CaManager::managed()?,
+                clients,
+                ca: CaManager::in_directory(data_dir.join("ca")),
+                settings: settings::ProxySettings::new(data_dir),
                 ca_initialization: Mutex::new(()),
                 backend_addr: RwLock::new(None),
                 tab_mode: Arc::new(RwLock::new(TabMode::default())),
                 active_proxy: RwLock::new(None),
-                preserve_settings_on_shutdown: AtomicBool::new(false),
+                proxy_active: Arc::new(AtomicBool::new(false)),
                 restoring: AtomicBool::new(false),
                 proxy: Mutex::new(ProxyRuntime::default()),
             }),
-        })
+        }
     }
 
     pub fn set_backend_addr(&self, addr: SocketAddr) {
         *self.inner.backend_addr.write() = Some(addr);
-    }
-
-    /// Controls whether the upcoming shutdown preserves Cursor's proxy settings
-    /// (used for in-place app relaunch during self-update so running Cursor
-    /// windows reconnect seamlessly once the new instance binds the persisted port).
-    pub fn set_preserve_settings_on_shutdown(&self, preserve: bool) {
-        self.inner
-            .preserve_settings_on_shutdown
-            .store(preserve, Ordering::Release);
     }
 
     pub async fn proxy_port(&self) -> Option<u16> {
@@ -140,11 +155,12 @@ impl CursorHarness {
             .map(|(_, port)| *port)
     }
 
-    async fn clear_stale_settings(&self) -> Result<()> {
-        if self.inner.store.cursor_takeover_enabled().await? {
-            return Ok(());
-        }
-        settings::clear_stale_managed_settings()
+    pub(crate) fn is_active(&self) -> bool {
+        self.inner.active_proxy.read().is_some()
+    }
+
+    pub(crate) fn active_flag(&self) -> Arc<AtomicBool> {
+        self.inner.proxy_active.clone()
     }
 
     async fn ca_state(&self) -> Result<CaState> {
@@ -171,42 +187,16 @@ impl CursorHarness {
             return Ok(());
         }
         let _guard = RestoreGuard(self.inner.clone());
-        self.restore_if_enabled_inner().await
-    }
-
-    async fn restore_if_enabled_inner(&self) -> Result<()> {
+        let mut proxy = self.inner.proxy.lock().await;
         if self.inner.backend_addr.read().is_none() {
             return Ok(());
         }
-        if !self.inner.store.cursor_takeover_enabled().await? {
-            return self.clear_stale_settings().await;
-        }
-        if !matches!(self.ca_state().await?, CaState::Ready) {
-            // Takeover cannot start without a trusted CA; clear any stale proxy
-            // settings left by a previous crash so Cursor does not lose connectivity.
-            settings::clear_stale_managed_settings()?;
-            return Ok(());
-        }
-        self.enable_with_verified_ca(true).await
-    }
-
-    fn spawn_restore_if_needed(&self) -> bool {
-        if self
-            .inner
-            .restoring
-            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
-            .is_err()
+        if !self.inner.store.cursor_takeover_enabled().await?
+            || !matches!(self.ca_state().await?, CaState::Ready)
         {
-            return true;
+            return self.disable_locked(&mut proxy).await;
         }
-        let harness = self.clone();
-        tokio::spawn(async move {
-            let _guard = RestoreGuard(harness.inner.clone());
-            if let Err(error) = harness.restore_if_enabled_inner().await {
-                tracing::warn!(%error, "failed to restore Cursor takeover");
-            }
-        });
-        true
+        self.enable_with_verified_ca(&mut proxy).await
     }
 
     pub async fn status(&self) -> Result<CursorHarnessStatus> {
@@ -223,29 +213,20 @@ impl CursorHarness {
             .read()
             .as_ref()
             .map(|(url, _)| url.clone());
-        let running = proxy_url.is_some();
-        let restoring = if !running
-            && takeover_enabled
-            && matches!(ca, CaState::Ready)
-            && self.inner.backend_addr.read().is_some()
-        {
-            self.spawn_restore_if_needed()
-        } else {
-            self.inner.restoring.load(Ordering::Acquire)
+        let restoring = self.inner.restoring.load(Ordering::Acquire);
+        let settings_applied = match proxy_url.as_deref() {
+            Some(url) => match self.inner.settings.matches(url) {
+                Ok(matched) => matched,
+                Err(error) => {
+                    tracing::warn!(%error, "failed to verify Cursor settings; reporting degraded state");
+                    false
+                }
+            },
+            None => false,
         };
-        let settings_applied = refresh_settings_match(
-            takeover_enabled,
-            running,
-            proxy_url.as_deref(),
-            proxy_url
-                .as_deref()
-                .map(settings::settings_match)
-                .transpose()?
-                .unwrap_or(false),
-        )?;
-        let integration = match (running, settings_applied) {
-            (false, false) => IntegrationState::Disabled,
-            (true, true) => IntegrationState::Enabled,
+        let integration = match (takeover_enabled, proxy_url.is_some(), settings_applied) {
+            (false, false, false) => IntegrationState::Disabled,
+            (true, true, true) => IntegrationState::Enabled,
             _ => IntegrationState::Degraded,
         };
         Ok(CursorHarnessStatus {
@@ -272,13 +253,34 @@ impl CursorHarness {
     }
 
     pub async fn set_enabled(&self, enabled: bool) -> Result<CursorHarnessStatus> {
-        if enabled {
-            self.inner.store.set_cursor_takeover_enabled(true).await?;
-            self.enable().await?;
-        } else {
-            self.inner.store.set_cursor_takeover_enabled(false).await?;
-            self.disable().await?;
+        let mut proxy = self.inner.proxy.lock().await;
+        if enabled && !matches!(self.ca_state().await?, CaState::Ready) {
+            return Err(Error::Config(
+                "initialize and trust the CA before enabling Cursor".into(),
+            ));
         }
+        let previous = self.inner.store.cursor_takeover_enabled().await?;
+        if enabled != previous {
+            self.inner
+                .store
+                .set_cursor_takeover_enabled(enabled)
+                .await?;
+        }
+        let result = if enabled {
+            self.enable_with_verified_ca(&mut proxy).await
+        } else {
+            self.disable_locked(&mut proxy).await
+        };
+        if let Err(error) = result {
+            if enabled != previous {
+                self.inner
+                    .store
+                    .set_cursor_takeover_enabled(previous)
+                    .await?;
+            }
+            return Err(error);
+        }
+        drop(proxy);
         self.status().await
     }
 
@@ -288,31 +290,19 @@ impl CursorHarness {
         Ok(saved)
     }
 
-    async fn enable(&self) -> Result<()> {
-        if !matches!(self.ca_state().await?, CaState::Ready) {
-            return Err(Error::Config(
-                "initialize and trust the CA before enabling Cursor".into(),
-            ));
-        }
-        self.enable_with_verified_ca(false).await
-    }
-
-    async fn enable_with_verified_ca(&self, check_persisted_flag: bool) -> Result<()> {
+    async fn enable_with_verified_ca(&self, proxy: &mut ProxyRuntime) -> Result<()> {
         let backend_addr = self
             .inner
             .backend_addr
             .read()
             .ok_or_else(|| Error::Config("desktop management server is not ready".into()))?;
-        let mut proxy = self.inner.proxy.lock().await;
-        if check_persisted_flag && !self.inner.store.cursor_takeover_enabled().await? {
-            return Ok(());
-        }
         if proxy.running() {
             if let Some(url) = proxy.url() {
                 if let Some(port) = proxy.port() {
                     *self.inner.active_proxy.write() = Some((url.clone(), port));
+                    self.inner.proxy_active.store(true, Ordering::Release);
                 }
-                apply_cursor_configuration(&url).await?;
+                self.apply_cursor_configuration(&url).await?;
             }
             return Ok(());
         }
@@ -325,16 +315,27 @@ impl CursorHarness {
                 ca,
                 requested_port,
                 self.inner.tab_mode.clone(),
+                self.inner.store.clone(),
+                self.inner.clients.clone(),
             )
             .await?;
         if let Err(error) = self.inner.store.set_proxy_port(actual_port).await {
+            self.inner.proxy_active.store(false, Ordering::Release);
             proxy.stop().await;
             *self.inner.active_proxy.write() = None;
             return Err(error);
         }
-        if let Err(error) = apply_cursor_configuration(&url).await {
+        self.inner.proxy_active.store(true, Ordering::Release);
+        if let Err(error) = self.apply_cursor_configuration(&url).await {
+            self.inner.proxy_active.store(false, Ordering::Release);
             proxy.stop().await;
             *self.inner.active_proxy.write() = None;
+            if let Err(cleanup_error) = account::cleanup_local_if_injected().await {
+                tracing::warn!(%cleanup_error, "failed to clean up injected local Cursor account during rollback");
+            }
+            if requested_port != actual_port {
+                self.inner.store.set_proxy_port(requested_port).await?;
+            }
             return Err(error);
         }
         *self.inner.active_proxy.write() = Some((url, actual_port));
@@ -342,53 +343,36 @@ impl CursorHarness {
     }
 
     pub async fn stop_for_shutdown(&self) -> Result<()> {
-        if self
-            .inner
-            .preserve_settings_on_shutdown
-            .load(Ordering::Acquire)
-        {
-            self.inner.proxy.lock().await.stop().await;
-            *self.inner.active_proxy.write() = None;
-            return Ok(());
-        }
         self.disable().await
     }
 
     pub async fn disable(&self) -> Result<()> {
         let mut proxy = self.inner.proxy.lock().await;
-        settings::clear_proxy_settings()?;
+        self.disable_locked(&mut proxy).await
+    }
+
+    async fn disable_locked(&self, proxy: &mut ProxyRuntime) -> Result<()> {
+        self.inner.proxy_active.store(false, Ordering::Release);
         proxy.stop().await;
         *self.inner.active_proxy.write() = None;
+        let settings_result = self.inner.settings.clear();
+        let account_result = account::cleanup_local_if_injected().await;
+        settings_result?;
+        if let Err(error) = account_result {
+            tracing::warn!(%error, "failed to clean up injected local Cursor account");
+        }
         Ok(())
     }
-}
 
-async fn apply_cursor_configuration(proxy_url: &str) -> Result<()> {
-    account::inject_if_missing().await?;
-    if !settings::settings_match(proxy_url)? {
-        settings::write_proxy_settings(proxy_url)?;
-    }
-    Ok(())
-}
-
-fn refresh_settings_match(
-    takeover_enabled: bool,
-    proxy_running: bool,
-    proxy_url: Option<&str>,
-    settings_applied: bool,
-) -> Result<bool> {
-    if !takeover_enabled || !proxy_running || settings_applied {
-        return Ok(settings_applied);
-    }
-    let Some(url) = proxy_url else {
-        return Ok(false);
-    };
-    match settings::write_proxy_settings(url) {
-        Ok(()) => settings::settings_match(url),
-        Err(error) => {
-            tracing::warn!(%error, "failed to rewrite Cursor proxy settings during status check");
-            Ok(false)
+    async fn apply_cursor_configuration(&self, proxy_url: &str) -> Result<()> {
+        self.inner.settings.apply(proxy_url)?;
+        if let Err(error) = account::inject_if_missing().await {
+            if let Err(clear_error) = self.inner.settings.clear() {
+                tracing::warn!(%clear_error, "failed to roll back Cursor settings after account injection error");
+            }
+            return Err(error);
         }
+        Ok(())
     }
 }
 
@@ -396,10 +380,63 @@ fn refresh_settings_match(
 mod tests {
     use super::*;
 
-    #[test]
-    fn refresh_settings_match_skips_without_takeover_or_running_proxy() {
-        assert!(!refresh_settings_match(false, true, Some("http://127.0.0.1:1"), false).unwrap());
-        assert!(!refresh_settings_match(true, false, Some("http://127.0.0.1:1"), false).unwrap());
-        assert!(refresh_settings_match(true, true, Some("http://127.0.0.1:1"), true).unwrap());
+    #[tokio::test]
+    async fn disable_still_stops_proxy_when_settings_clear_fails() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            root.path().join("harness.db").display()
+        ))
+        .await
+        .unwrap();
+        let harness = CursorHarness::in_directory(store.clone(), root.path());
+        harness.inner.ca.initialize_local().unwrap();
+        let ca = harness.inner.ca.load().unwrap();
+
+        let mut proxy = harness.inner.proxy.lock().await;
+        let (url, port) = proxy
+            .start(
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                ca,
+                0,
+                harness.inner.tab_mode.clone(),
+                store.clone(),
+                harness.inner.clients.clone(),
+            )
+            .await
+            .unwrap();
+        *harness.inner.active_proxy.write() = Some((url, port));
+        harness.inner.proxy_active.store(true, Ordering::Release);
+
+        // Corrupt the settings receipt so settings.clear() returns an error.
+        std::fs::write(root.path().join("cursor-settings-owner.json"), "{invalid").unwrap();
+
+        let result = harness.disable_locked(&mut proxy).await;
+        assert!(result.is_err());
+        assert!(!proxy.running());
+        assert!(!harness.is_active());
+        assert!(!harness.active_flag().load(Ordering::Acquire));
+        drop(proxy);
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn status_degrades_when_settings_verification_errors() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            root.path().join("status.db").display()
+        ))
+        .await
+        .unwrap();
+        store.set_cursor_takeover_enabled(true).await.unwrap();
+        let harness = CursorHarness::in_directory(store.clone(), root.path());
+        *harness.inner.active_proxy.write() = Some(("http://127.0.0.1:62354".into(), 62354));
+        std::fs::write(root.path().join("cursor-settings-owner.json"), "{invalid").unwrap();
+
+        let status = harness.status().await.unwrap();
+        assert!(matches!(status.integration, IntegrationState::Degraded));
+        assert!(!status.settings_applied);
+        store.close().await;
     }
 }

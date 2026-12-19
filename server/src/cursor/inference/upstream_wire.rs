@@ -278,7 +278,33 @@ pub(crate) fn patch_run_ready_body(
 
 pub(crate) enum ServerPatch {
     Unchanged,
+    CatalogOnly(pb::RunInferenceSubagentModelConfig),
     Patched(PatchedRunReady),
+}
+
+fn message_fields(body: &[u8], tag: u32) -> Result<impl Iterator<Item = &[u8]>> {
+    Ok(scan_fields(body)?
+        .into_iter()
+        .filter(move |field| field.number == tag && field.wire_type == WIRE_LEN)
+        .map(|field| field.value))
+}
+
+fn read_run_ready_catalog(body: &[u8]) -> Result<ServerPatch> {
+    let mut chunks = Vec::new();
+    for ready in message_fields(body, SERVER_TAG_RUN_READY)? {
+        for metadata in message_fields(ready, RUN_READY_TAG_PROMPT_METADATA)? {
+            chunks.extend(message_fields(
+                metadata,
+                PROMPT_METADATA_TAG_SUBAGENT_CONFIG,
+            )?);
+        }
+    }
+    if chunks.is_empty() {
+        return Ok(ServerPatch::Unchanged);
+    }
+    Ok(ServerPatch::CatalogOnly(merge_subagent_model_config_bytes(
+        &chunks,
+    )?))
 }
 
 pub(crate) fn merge_byok_subagent_config_into(
@@ -309,7 +335,7 @@ pub(crate) fn patch_run_inference_server_message(
     byok: &[pb::RunInferenceSubagentModelPolicy],
 ) -> Result<ServerPatch> {
     if byok.is_empty() {
-        return Ok(ServerPatch::Unchanged);
+        return read_run_ready_catalog(body);
     }
     let fields = scan_fields(body)?;
     let has_run_ready = fields
@@ -349,9 +375,9 @@ pub(crate) fn contains_run_ready_field(body: &[u8]) -> bool {
 }
 
 const CLIENT_TAG_RUN_REQUEST: u32 = 1;
-const CLIENT_TAG_FINISH_RUN: u32 = 4;
 const BIDI_REQUEST_TAG_DATA_HEX: u32 = 1;
 const BIDI_REQUEST_TAG_REQUEST_ID: u32 = 2;
+const BIDI_REQUEST_TAG_APPEND_SEQNO: u32 = 3;
 const BIDI_REQUEST_TAG_DATA_BINARY: u32 = 4;
 const BIDI_REQUEST_ID_TAG_ID: u32 = 1;
 const RUN_REQUEST_TAG_CONVERSATION_ID_INFERENCE: u32 = 1;
@@ -359,10 +385,13 @@ const RUN_REQUEST_TAG_MODEL_PRIMARY: u32 = 3;
 const RUN_REQUEST_TAG_CONVERSATION_ID_AGENT: u32 = 5;
 const RUN_REQUEST_TAG_MODEL_OVERRIDE: u32 = 9;
 const MODEL_TAG_MODEL_ID: u32 = 1;
+const MAX_SNIFF_SSE_BYTES: usize = 64 * 1024;
+const MAX_SNIFF_BIDI_BYTES: usize = 32 * 1024 * 1024;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct SniffedBidiEnvelope {
     pub request_id: String,
+    pub append_seqno: i64,
     pub payload: Vec<u8>,
 }
 
@@ -372,24 +401,28 @@ pub(crate) struct SniffedClientStart {
     pub conversation_id: Option<String>,
 }
 
-fn unwrap_unary_wire(body: &[u8]) -> Option<std::borrow::Cow<'_, [u8]>> {
-    use crate::cursor::protocol::connect::{decompress_payload, COMPRESSION_FLAG, END_STREAM_FLAG};
+fn unwrap_unary_wire(body: &[u8], limit: usize) -> Option<std::borrow::Cow<'_, [u8]>> {
+    use crate::cursor::protocol::connect::{
+        decompress_payload_limited, COMPRESSION_FLAG, END_STREAM_FLAG,
+    };
     if body.len() >= 5 {
         let flags = body[0];
         let length = u32::from_be_bytes([body[1], body[2], body[3], body[4]]) as usize;
         if flags & END_STREAM_FLAG == 0 && length == body.len() - 5 {
             return match flags {
-                0 => Some(std::borrow::Cow::Borrowed(&body[5..])),
-                COMPRESSION_FLAG => {
-                    decompress_payload(flags, bytes::Bytes::copy_from_slice(&body[5..]))
-                        .ok()
-                        .map(|bytes| std::borrow::Cow::Owned(bytes.to_vec()))
-                }
+                0 => (length <= limit).then_some(std::borrow::Cow::Borrowed(&body[5..])),
+                COMPRESSION_FLAG => decompress_payload_limited(
+                    flags,
+                    bytes::Bytes::copy_from_slice(&body[5..]),
+                    limit,
+                )
+                .ok()
+                .map(|bytes| std::borrow::Cow::Owned(bytes.to_vec())),
                 _ => None,
             };
         }
     }
-    Some(std::borrow::Cow::Borrowed(body))
+    (body.len() <= limit).then_some(std::borrow::Cow::Borrowed(body))
 }
 
 fn non_empty_utf8(bytes: &[u8]) -> Option<String> {
@@ -399,7 +432,7 @@ fn non_empty_utf8(bytes: &[u8]) -> Option<String> {
 
 /// Extracts `BidiRequestId.request_id` via raw TLV scan when full prost decode fails.
 pub(crate) fn sniff_bidi_request_id(body: &[u8]) -> Option<String> {
-    let raw = unwrap_unary_wire(body)?;
+    let raw = unwrap_unary_wire(body, MAX_SNIFF_SSE_BYTES)?;
     let fields = scan_fields(&raw).ok()?;
     fields
         .into_iter()
@@ -408,9 +441,9 @@ pub(crate) fn sniff_bidi_request_id(body: &[u8]) -> Option<String> {
         .and_then(|field| non_empty_utf8(field.value))
 }
 
-/// Extracts `(request_id, payload)` from `BidiAppendRequest` via raw TLV scan.
+/// Extracts `(request_id, append_seqno, payload)` from `BidiAppendRequest` via raw TLV scan.
 pub(crate) fn sniff_bidi_append_envelope(body: &[u8]) -> Option<SniffedBidiEnvelope> {
-    let raw = unwrap_unary_wire(body)?;
+    let raw = unwrap_unary_wire(body, MAX_SNIFF_BIDI_BYTES)?;
     let fields = scan_fields(&raw).ok()?;
     let request_id = fields
         .iter()
@@ -427,6 +460,18 @@ pub(crate) fn sniff_bidi_append_envelope(body: &[u8]) -> Option<SniffedBidiEnvel
                         .flatten()
                 })
         })?;
+    let append_seqno = fields
+        .iter()
+        .rev()
+        .find(|field| {
+            field.number == BIDI_REQUEST_TAG_APPEND_SEQNO && field.wire_type == WIRE_VARINT
+        })
+        .and_then(|field| {
+            decode_varint(field.value, 0)
+                .ok()
+                .map(|(value, _)| value as i64)
+        })
+        .unwrap_or(0);
     let binary = fields
         .iter()
         .rev()
@@ -446,6 +491,7 @@ pub(crate) fn sniff_bidi_append_envelope(body: &[u8]) -> Option<SniffedBidiEnvel
     };
     (!payload.is_empty()).then_some(SniffedBidiEnvelope {
         request_id,
+        append_seqno,
         payload,
     })
 }
@@ -495,15 +541,6 @@ pub(crate) fn sniff_client_run_start(payload: &[u8]) -> Option<SniffedClientStar
     Some(SniffedClientStart {
         model_id,
         conversation_id,
-    })
-}
-
-/// Checks whether a client append payload carries `RunInferenceClientMessage.finish_run` (tag 4).
-pub(crate) fn sniff_client_finish_run(payload: &[u8]) -> bool {
-    scan_fields(payload).ok().is_some_and(|fields| {
-        fields
-            .iter()
-            .any(|field| field.number == CLIENT_TAG_FINISH_RUN && field.wire_type == WIRE_LEN)
     })
 }
 
@@ -572,7 +609,7 @@ mod tests {
                 request_id: "req-append-sniff".into(),
             }),
             data_binary: payload.clone(),
-            append_seqno: 0,
+            append_seqno: 7,
             ..Default::default()
         };
         let mut body = append.encode_to_vec();
@@ -580,7 +617,23 @@ mod tests {
         assert!(ai::BidiAppendRequest::decode(body.as_slice()).is_err());
         let sniffed = sniff_bidi_append_envelope(body.as_slice()).expect("sniffed envelope");
         assert_eq!(sniffed.request_id, "req-append-sniff");
+        assert_eq!(sniffed.append_seqno, 7);
         assert_eq!(sniffed.payload, payload);
+    }
+
+    #[test]
+    fn unwrap_unary_wire_bounds_gzip_decompression() {
+        use flate2::{write::GzEncoder, Compression};
+        use std::io::Write;
+
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::fast());
+        encoder.write_all(&vec![b'a'; 128 * 1024]).unwrap();
+        let compressed = encoder.finish().unwrap();
+        let mut envelope = Vec::with_capacity(5 + compressed.len());
+        envelope.push(connect::COMPRESSION_FLAG);
+        envelope.extend_from_slice(&(compressed.len() as u32).to_be_bytes());
+        envelope.extend_from_slice(&compressed);
+        assert!(unwrap_unary_wire(&envelope, MAX_SNIFF_SSE_BYTES).is_none());
     }
 
     #[test]
@@ -602,21 +655,5 @@ mod tests {
         let sniffed = sniff_client_run_start(&payload).expect("run start");
         assert_eq!(sniffed.model_id, "gpt-5.6-sol-medium");
         assert_eq!(sniffed.conversation_id.as_deref(), Some("conv-run-start"));
-    }
-
-    #[test]
-    fn sniff_client_finish_run_after_prost_decode_failure() {
-        let message = pb::RunInferenceClientMessage {
-            message: Some(pb::run_inference_client_message::Message::FinishRun(
-                pb::RunInferenceFinishRun {
-                    aborted: false,
-                    turn_completed: Some(true),
-                    ..Default::default()
-                },
-            )),
-        };
-        let payload = poison_with_wire_conflict(message.encode_to_vec());
-        assert!(pb::RunInferenceClientMessage::decode(payload.as_slice()).is_err());
-        assert!(sniff_client_finish_run(&payload));
     }
 }

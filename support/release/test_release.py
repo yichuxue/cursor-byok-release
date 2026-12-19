@@ -96,21 +96,32 @@ def write(path: Path, text: str) -> Path:
     return path
 
 
-def desktop_toml(
-    endpoints: list[str],
-    public_key: str = "configured-key",
-    version: str = "1.2.3",
-) -> str:
+def nsh_manifest_json(version: str = "1.2.3", build: int = 1) -> str:
+    return json.dumps({
+        "name": "Cursor BYOK",
+        "id": "dev.cursorbyok.desktop",
+        "version": version,
+        "build": build,
+        "singleInstance": True,
+        "dependencies": {"cursor-byok-native": {"path": "ext/cursor-byok-native"}},
+    }, indent=2) + "\n"
+
+
+def channel_json(endpoints: list[str], public_key: str = "configured-key") -> str:
+    return json.dumps({
+        "updater_endpoints": endpoints,
+        "updater_pubkey": public_key,
+        "bundle_resources": ["LICENSE", "THIRD-PARTY-LICENSES.md"],
+    }, indent=2) + "\n"
+
+
+def server_toml(version: str = "0.1.0") -> str:
     return (
         "[package]\n"
-        'name = "cursor-byok-desktop"\n'
+        'name = "cursor-server"\n'
         f"version = {json.dumps(version)}\n\n"
-        "[package.metadata.cursor_byok]\n"
-        'product_name = "Cursor BYOK"\n'
-        'identifier = "dev.cursorbyok.desktop"\n'
-        f"updater_endpoints = {json.dumps(endpoints)}\n"
-        f"updater_pubkey = {json.dumps(public_key)}\n"
-        'bundle_resources = ["LICENSE", "THIRD-PARTY-LICENSES.md"]\n'
+        "[lib]\n"
+        'name = "cursor_server"\n'
     )
 
 
@@ -192,12 +203,14 @@ class ReleaseTestCase(unittest.TestCase):
             self.signing_key = None
             self.public_key = "configured-key"
             secret_material = "secret"
-            for fn in ("verify_signature", "sign_artifact"):
-                patcher = mock.patch.object(
-                    release,
-                    fn,
-                    (lambda *args: None) if fn == "verify_signature" else self._fake_sign_artifact,
-                )
+            dummy_pub = b"Ed" + (b"\x00" * 40)
+            for fn, replacement in (
+                ("verify_signature", lambda *args: None),
+                ("sign_artifact", self._fake_sign_artifact),
+                ("derive_minisign_public_key", lambda *args: (dummy_pub, "configured-key")),
+                ("decode_minisign_public_key", lambda *args: dummy_pub),
+            ):
+                patcher = mock.patch.object(release, fn, replacement)
                 patcher.start()
                 self.addCleanup(patcher.stop)
 
@@ -206,9 +219,11 @@ class ReleaseTestCase(unittest.TestCase):
         write(self.root / "LICENSE", "MIT License")
         write(self.root / "THIRD-PARTY-LICENSES.md", "MIT License")
         write(self.root / "apps/desktop/icons/icon.icns", "icns")
-        self.manifest = write(
-            self.root / "apps/desktop/Cargo.toml",
-            desktop_toml([f"{BASE_URL}/latest.json"], self.public_key),
+        self.manifest = write(self.root / "apps/desktop/nsh.json", nsh_manifest_json("1.2.3"))
+        self.server_manifest = write(self.root / "server/Cargo.toml", server_toml("0.1.0"))
+        self.channel_manifest = write(
+            self.root / "support/release/channel.json",
+            channel_json([f"{BASE_URL}/latest.json"], self.public_key),
         )
         write(self.root / "notes/1.2.3.md", "# Cursor BYOK v1.2.3\n")
         self.key = write(self.root / "sign/updater-private.key", secret_material)
@@ -219,9 +234,12 @@ class ReleaseTestCase(unittest.TestCase):
             for name, replacement in (
                 ("DESKTOP", self.root / "apps/desktop"),
                 ("DESKTOP_MANIFEST", self.manifest),
+                ("SERVER_MANIFEST", self.server_manifest),
+                ("CHANNEL_MANIFEST", self.channel_manifest),
                 ("RELEASE_NOTES", self.root / "notes"),
                 ("ROOT", self.root),
                 ("SIGNING_DIR", self.root / "signing"),
+                ("check_database_upgrades", mock.Mock()),
             )
         ]
         for patcher in patchers:
@@ -389,17 +407,30 @@ class VerifyMacosSignatureTests(ReleaseTestCase):
 
 
 class BuildMacosTests(ReleaseTestCase):
-    """build-macos assembling a native GPUI .app bundle without @tauri-apps/cli."""
+    """build-macos packaging an NSH .app bundle from apps/desktop/nsh.json."""
 
     def setUp(self):
         super().setUp()
         self.commands = []
 
         def fake_run(title, command, cwd=release.ROOT, env=None):
-            self.commands.append((title, command, env))
-            if command[:2] == ["cargo", "build"]:
-                target = command[command.index("--target") + 1]
-                write(self.root / "target" / target / "release/cursor-byok-desktop", "macho-binary")
+            self.commands.append((title, command, cwd, env))
+            if command[:2] == ["nsh", "package"]:
+                out_dir = Path(command[command.index("--out") + 1])
+                app = out_dir / "Cursor BYOK.app/Contents"
+                (app / "MacOS").mkdir(parents=True, exist_ok=True)
+                (app / "Resources/nsh").mkdir(parents=True, exist_ok=True)
+                write(app / "MacOS/CursorBYOK", "macho-binary")
+                write(app / "Resources/nsh/app.json", self.manifest.read_text(encoding="utf-8"))
+                with (app / "Info.plist").open("wb") as fp:
+                    plistlib.dump({
+                        "CFBundleDisplayName": "Cursor BYOK",
+                        "CFBundleExecutable": "CursorBYOK",
+                        "CFBundleIdentifier": "dev.cursorbyok.desktop",
+                        "CFBundleName": "Cursor BYOK",
+                        "CFBundleShortVersionString": "1.2.3",
+                        "CFBundleVersion": "1",
+                    }, fp)
             elif command[0] == "hdiutil":
                 write(Path(command[-1]), "dmg-bytes")
 
@@ -417,29 +448,30 @@ class BuildMacosTests(ReleaseTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_builds_gpui_app_bundle_tarball_signature_and_dmg(self):
+    def test_packages_nsh_app_bundle_tarball_signature_and_dmg(self):
         release.build_macos(self.key, stage=self.stage)
+        bundle_out = self.root / "target/aarch64-apple-darwin/release/bundle/macos"
         self.assertEqual(
             self.commands[0][1],
             [
-                "cargo", "build", "--release", "--locked",
-                "--package", "cursor-byok-desktop", "--target", "aarch64-apple-darwin",
+                "nsh", "package", "--target", "macos", "--arch", "arm64",
+                "--icon", "icons/linux-512x512.png", "--out", str(bundle_out),
             ],
         )
+        self.assertEqual(self.commands[0][2], self.root / "apps/desktop")
         self.assertEqual(
             sorted(path.name for path in self.version_dir.iterdir()),
             [MACOS_ARTIFACT, f"{MACOS_ARTIFACT}.sig", "cursor-byok-1.2.3-macos-arm64.dmg"],
         )
-        # Inspect assembled .app bundle inside .app.tar.gz
         with tarfile.open(self.version_dir / MACOS_ARTIFACT, "r:gz") as tar:
             members = set(tar.getnames())
             self.assertIn("Cursor BYOK.app/Contents/Info.plist", members)
-            self.assertIn("Cursor BYOK.app/Contents/MacOS/cursor-byok-desktop", members)
+            self.assertIn("Cursor BYOK.app/Contents/MacOS/CursorBYOK", members)
             self.assertIn("Cursor BYOK.app/Contents/Resources/icon.icns", members)
             self.assertIn("Cursor BYOK.app/Contents/Resources/licenses/LICENSE", members)
             plist = plistlib.loads(tar.extractfile("Cursor BYOK.app/Contents/Info.plist").read())
             self.assertEqual(plist["CFBundleShortVersionString"], "1.2.3")
-            self.assertEqual(plist["CFBundleExecutable"], "cursor-byok-desktop")
+            self.assertEqual(plist["CFBundleExecutable"], "CursorBYOK")
 
         self.assertEqual(
             [path.name for path in release.write_manifests(self.stage, BASE_URL)], ["latest.json"]
@@ -476,6 +508,23 @@ class BuildMacosTests(ReleaseTestCase):
             ],
         )
 
+    @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
+    def test_mismatched_signing_key_fails_build_before_packaging_and_on_signature_verification(self):
+        other_key = write(
+            self.root / "sign/other.key",
+            secret_key_b64(Ed25519PrivateKey.generate(), os.urandom(8)),
+        )
+        # Even a forged matching .pub next to the wrong private key must not pass.
+        write(self.root / "sign/other.key.pub", self.public_key)
+        with self.assertRaisesRegex(release.ReleaseError, "does not belong to"):
+            release.build_macos(other_key, stage=self.stage)
+        self.assertEqual(self.commands, [])
+
+        # Even if keycheck is bypassed, build_macos verifies the generated .sig against channel.json.
+        with mock.patch.object(release, "keycheck"):
+            with self.assertRaisesRegex(release.ReleaseError, "different key"):
+                release.build_macos(other_key, stage=self.stage)
+
 
 @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
 class BuildWindowsTests(ReleaseTestCase):
@@ -500,6 +549,19 @@ class BuildWindowsTests(ReleaseTestCase):
     def test_a_missing_executable_is_reported_before_anything_is_built(self):
         with self.assertRaisesRegex(release.ReleaseError, "--exe: no such file"):
             release.build_windows(self.root / "nowhere.exe", key=self.key, stage=self.stage)
+
+    def test_mismatched_signing_key_fails_windows_build_immediately(self):
+        other_key = write(
+            self.root / "sign/other-win.key",
+            secret_key_b64(Ed25519PrivateKey.generate(), os.urandom(8)),
+        )
+        write(self.root / "sign/other-win.key.pub", self.public_key)
+        with self.assertRaisesRegex(release.ReleaseError, "does not belong to"):
+            release.build_windows(self.exe, key=other_key, stage=self.stage)
+
+        with mock.patch.object(release, "keycheck"):
+            with self.assertRaisesRegex(release.ReleaseError, "different key"):
+                release.build_windows(self.exe, key=other_key, stage=self.stage)
 
 
 @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
@@ -531,13 +593,17 @@ class SignatureTests(ReleaseTestCase):
 
 
 class ChannelTests(ReleaseTestCase):
-    def test_channel_is_derived_from_the_updater_endpoint(self):
+    def test_channel_is_derived_from_the_updater_endpoint_and_validates_manifests(self):
         self.assertEqual(
-            release.load_channel(self.manifest),
+            release.load_channel(self.manifest, self.channel_manifest),
             release.Channel(
                 bucket="cursor-byok", endpoint="https://oss-cn-guangzhou.aliyuncs.com", base_url=BASE_URL
             ),
         )
+        self.assertEqual(release.server_version(self.server_manifest), "0.1.0")
+        bad_server = write(self.root / "bad-server.toml", '[package]\nname = "other"\nversion = "0.1.0"\n')
+        with self.assertRaisesRegex(release.ReleaseError, "cursor-server"):
+            release.server_version(bad_server)
 
     def test_channel_rejects_plain_http_and_non_oss_hosts(self):
         for endpoint in (
@@ -547,29 +613,56 @@ class ChannelTests(ReleaseTestCase):
             f"{BASE_URL}/latest.json?token=1",
         ):
             with self.subTest(endpoint=endpoint):
-                cfg = write(self.root / "other.toml", desktop_toml([endpoint]))
+                cfg = write(self.root / "other-channel.json", channel_json([endpoint]))
                 with self.assertRaises(release.ReleaseError):
-                    release.load_channel(cfg)
+                    release.load_channel(self.manifest, cfg)
 
     def test_channel_rejects_more_than_one_endpoint(self):
-        cfg = write(self.root / "two.toml", desktop_toml(["a", "b"]))
+        cfg = write(self.root / "two-channel.json", channel_json(["a", "b"]))
         with self.assertRaisesRegex(release.ReleaseError, "exactly one"):
-            release.load_channel(cfg)
+            release.load_channel(self.manifest, cfg)
 
 
 class KeycheckTests(ReleaseTestCase):
-    def test_keycheck_passes_when_the_shipped_key_is_the_local_one(self):
-        release.keycheck(self.key, self.manifest)
+    @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
+    def test_keycheck_passes_when_derived_public_key_matches_without_pub_file(self):
+        (self.root / "sign/updater-private.key.pub").unlink()
+        release.keycheck(self.key, self.manifest, self.channel_manifest)
         self.assertIn("matches the updater public key", self.stdout.getvalue())
 
-    def test_keycheck_names_the_public_key_to_paste_when_they_differ(self):
-        write(self.root / "sign/updater-private.key.pub", "the-real-public-key")
-        with self.assertRaisesRegex(release.ReleaseError, "set updater_pubkey to:\nthe-real-public-key"):
-            release.keycheck(self.key, self.manifest)
+    @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
+    def test_keycheck_accepts_matching_payload_with_different_untrusted_comment(self):
+        pub = self.signing_key.public_key().public_bytes(
+            serialization.Encoding.Raw, serialization.PublicFormat.Raw
+        )
+        # Standard minisign comment displays key_id in reversed byte order.
+        alt_text = (
+            f"untrusted comment: minisign public key: {self.key_id[::-1].hex().upper()}\n"
+            + base64.b64encode(b"Ed" + self.key_id + pub).decode()
+            + "\n"
+        )
+        alt_b64 = base64.b64encode(alt_text.encode()).decode()
+        alt_channel = write(
+            self.root / "support/release/alt-channel.json",
+            channel_json([f"{BASE_URL}/latest.json"], alt_b64),
+        )
+        release.keycheck(self.key, self.manifest, alt_channel)
+        self.assertIn("matches the updater public key", self.stdout.getvalue())
+
+    @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
+    def test_keycheck_rejects_mismatched_private_key_even_with_forged_pub_file(self):
+        other_priv = Ed25519PrivateKey.generate()
+        other_id = os.urandom(8)
+        other_key = write(self.root / "sign/other.key", secret_key_b64(other_priv, other_id))
+        write(self.root / "sign/other.key.pub", self.public_key)
+        _, expected_derived = release.derive_minisign_public_key(other_key)
+        with self.assertRaises(release.ReleaseError) as stopped:
+            release.keycheck(other_key, self.manifest, self.channel_manifest)
+        self.assertIn(f"set updater_pubkey to:\n{expected_derived}", str(stopped.exception))
 
     def test_keycheck_explains_how_to_create_a_missing_key(self):
         with self.assertRaisesRegex(release.ReleaseError, "keygen"):
-            release.keycheck(self.root / "sign/absent.key", self.manifest)
+            release.keycheck(self.root / "sign/absent.key", self.manifest, self.channel_manifest)
 
 
 class PlanTests(ReleaseTestCase):
@@ -623,6 +716,29 @@ class PublishTests(ReleaseTestCase):
         with unittest.mock.patch.dict(os.environ, clean_env, clear=True):
             bucket = release.open_bucket(self.oss.channel, signing_dir=signing)
         self.assertEqual(bucket.bucket_name, self.oss.channel.bucket)
+
+
+class UpgradeGateTests(unittest.TestCase):
+    @mock.patch.object(release.os, "environ", {
+        "PATH": "bin", "TAURI_SIGNING_PRIVATE_KEY": "unused", "APPLE_PASSWORD": "unused",
+        "OSS_SESSION_TOKEN": "unused", "UPDATER_KEY": "unused",
+    })
+    @mock.patch.object(release, "load_channel")
+    @mock.patch.object(release, "keycheck")
+    def test_failed_upgrades_block_signing_and_publishing(self, keycheck, load_channel):
+        keycheck.side_effect = AssertionError("signing key accessed before checks passed")
+        load_channel.side_effect = AssertionError("publication started before checks passed")
+        for args in (["build-macos"], ["build-windows", "--exe", __file__], ["publish", "--force"]):
+            with self.subTest(command=args[0]), mock.patch.object(release.subprocess, "run") as process:
+                process.side_effect = release.subprocess.CalledProcessError(101, "cargo")
+                stderr = io.StringIO()
+                with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
+                    self.assertEqual(release.main(args), 1)
+                self.assertIn("testing sqlite upgrades failed with exit status 101", stderr.getvalue())
+                process.assert_called_once_with(
+                    ["cargo", "test", "--locked", "--package", "cursor-server", "--lib", "store::migrations::"],
+                    cwd=release.ROOT, env={"PATH": "bin"}, check=True,
+                )
 
 
 class CommandLineTests(ReleaseTestCase):

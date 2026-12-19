@@ -1,7 +1,9 @@
-//! Builds the top-level server router.
+//! Builds the top-level Cursor server router.
 
-use crate::{cursor::transport::TransportRegistry, network::NetworkClients, Result};
+use std::sync::Arc;
 
-pub fn router(registry: TransportRegistry, clients: NetworkClients) -> Result<axum::Router> {
-    super::cursor::router(registry, clients)
+use crate::{api::cursor::CursorApi, network::NetworkClients, provider::Provider, store::Store};
+
+pub fn router(store: Store, provider: Arc<dyn Provider>, clients: NetworkClients) -> CursorApi {
+    super::cursor::router(store, provider, clients)
 }

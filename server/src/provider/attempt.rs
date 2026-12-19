@@ -1,10 +1,210 @@
 //! Sends one Provider HTTP attempt without applying retry policy.
 
+#[cfg(test)]
+mod interrupted;
+mod sse;
+
+use async_stream::try_stream;
+use bytes::Bytes;
+use eventsource_stream::Event;
+use futures_util::Stream;
+use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
-use crate::{Error, Result};
+use crate::{
+    calls::usage::StreamUsage,
+    model::{ProviderType, Usage},
+    Error, Result,
+};
 
 use super::CallRecorder;
+pub(crate) use sse::NativeSse;
+
+const RESPONSE_LIMIT: usize = 16 * 1024 * 1024;
+
+pub(super) fn response_events(
+    mut response: reqwest::Response,
+    recorder: Option<&CallRecorder>,
+) -> impl Stream<Item = Result<Event>> + '_ {
+    try_stream! {
+        let mut events = NativeSse::default();
+        loop {
+            let chunk = response.chunk().await?;
+            if let (Some(recorder), Some(bytes)) = (recorder, chunk.as_ref()) {
+                recorder.response_chunk(bytes).await?;
+            }
+            let mut bytes = chunk.as_deref().unwrap_or_default();
+            while let Some(event) = events.next(&mut bytes, chunk.is_none()).await? {
+                yield event;
+            }
+            if chunk.is_none() {
+                break;
+            }
+        }
+    }
+}
+
+pub(crate) fn response_media_type(response: &reqwest::Response) -> Option<&str> {
+    response
+        .headers()
+        .get(reqwest::header::CONTENT_TYPE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .next()
+        .map(str::trim)
+}
+
+pub(crate) fn is_json_response(response: &reqwest::Response) -> bool {
+    response_media_type(response)
+        .and_then(|media| media.split_once('/'))
+        .is_some_and(|(kind, subtype)| {
+            kind.eq_ignore_ascii_case("application")
+                && (subtype.eq_ignore_ascii_case("json")
+                    || subtype.rsplit_once('+').is_some_and(|(name, suffix)| {
+                        !name.is_empty()
+                            && !name.contains('/')
+                            && suffix.eq_ignore_ascii_case("json")
+                    }))
+        })
+}
+
+pub(crate) fn reported_usage(protocol: ProviderType, value: &Value) -> Option<Usage> {
+    let usage = match protocol {
+        ProviderType::OpenAiChat => value.get("usage"),
+        ProviderType::OpenAiResponses => value
+            .pointer("/response/usage")
+            .or_else(|| value.get("usage")),
+        ProviderType::Anthropic => value
+            .pointer("/message/usage")
+            .or_else(|| value.get("usage")),
+        ProviderType::Gemini => value.get("usageMetadata"),
+    }?;
+    usage
+        .is_object()
+        .then(|| super::native_usage(protocol, usage))
+}
+
+pub(crate) async fn observe_error_value(recorder: &CallRecorder, value: &Value) -> Result<()> {
+    let protocol = recorder.request_type();
+    if let Some(report) = reported_usage(protocol, value) {
+        StreamUsage::default()
+            .observe(Some(recorder), protocol, report)
+            .await?;
+    }
+    Ok(())
+}
+
+pub(crate) async fn observe_error_usage(recorder: &CallRecorder, body: &[u8]) -> Result<()> {
+    if body.is_empty() {
+        return Ok(());
+    }
+    if let Ok(value) = serde_json::from_slice::<Value>(body) {
+        return observe_error_value(recorder, &value).await;
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+pub(crate) struct ErrorSseUsage {
+    events: NativeSse,
+    usage: StreamUsage,
+    ended: bool,
+}
+
+impl ErrorSseUsage {
+    pub(crate) async fn observe(
+        &mut self,
+        recorder: &CallRecorder,
+        chunk: Option<&[u8]>,
+    ) -> Result<()> {
+        if self.update(recorder.request_type(), chunk).await?.is_some() {
+            recorder.usage_snapshot(self.usage).await?;
+        }
+        Ok(())
+    }
+
+    async fn update(
+        &mut self,
+        protocol: ProviderType,
+        chunk: Option<&[u8]>,
+    ) -> Result<Option<Usage>> {
+        if self.ended {
+            return Ok(None);
+        }
+        let before = self.usage.snapshot();
+        let mut bytes = chunk.unwrap_or_default();
+        loop {
+            let event = match self.events.next(&mut bytes, chunk.is_none()).await {
+                Ok(Some(event)) => event,
+                Ok(None) => break,
+                Err(_) => {
+                    self.ended = true;
+                    self.events = NativeSse::default();
+                    break;
+                }
+            };
+            if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
+                if let Some(report) = reported_usage(protocol, &value) {
+                    if protocol == ProviderType::Gemini {
+                        let candidates = value
+                            .pointer("/usageMetadata/candidatesTokenCount")
+                            .and_then(Value::as_u64);
+                        self.usage.observe_gemini(None, report, candidates).await?;
+                    } else {
+                        self.usage.observe(None, protocol, report).await?;
+                    }
+                }
+            }
+        }
+        self.ended |= chunk.is_none();
+        let after = self.usage.snapshot();
+        Ok(after.filter(|_| after != before))
+    }
+}
+
+pub(crate) async fn bounded_response(
+    mut response: reqwest::Response,
+    recorder: Option<&CallRecorder>,
+) -> Result<Bytes> {
+    let status = response.status();
+    let oversized = || Error::Provider(format!("native upstream {status} response exceeds 16 MiB"));
+    if response
+        .content_length()
+        .is_some_and(|length| length > RESPONSE_LIMIT as u64)
+    {
+        return Err(oversized());
+    }
+    let error_recorder = recorder.filter(|_| !status.is_success());
+    let mut events = response_media_type(&response)
+        .is_some_and(|media| media.eq_ignore_ascii_case("text/event-stream"))
+        .then(ErrorSseUsage::default);
+    let mut body = Vec::new();
+    while let Some(chunk) = response.chunk().await? {
+        if chunk.is_empty() {
+            continue;
+        }
+        let remaining = RESPONSE_LIMIT - body.len();
+        if let Some(recorder) = error_recorder {
+            recorder.response_size(chunk.len()).await?;
+            if let Some(events) = &mut events {
+                let bounded = &chunk[..chunk.len().min(remaining)];
+                events.observe(recorder, Some(bounded)).await?;
+            }
+        }
+        if chunk.len() > remaining {
+            return Err(oversized());
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if let Some(recorder) = error_recorder {
+        match &mut events {
+            Some(events) => events.observe(recorder, None).await?,
+            None => observe_error_usage(recorder, &body).await?,
+        }
+    }
+    Ok(Bytes::from(body))
+}
 
 #[derive(Debug)]
 pub(crate) enum Attempt {
@@ -14,6 +214,7 @@ pub(crate) enum Attempt {
 
 pub(crate) async fn send_once<F>(
     label: &str,
+    expected_stream: bool,
     build: F,
     cancellation: &CancellationToken,
     recorder: Option<&CallRecorder>,
@@ -22,26 +223,39 @@ where
     F: FnOnce() -> reqwest::RequestBuilder,
 {
     let response = tokio::select! {
+        biased;
         _ = cancellation.cancelled() => return Ok(Attempt::Cancelled),
-        response = build().send() => response,
+        response = CallRecorder::send_request(build(), recorder) => response,
     }?;
-    if let Some(recorder) = recorder {
-        recorder
-            .response_headers(response.status().as_u16())
-            .await?;
-    }
-    if response.status().is_success() {
-        return Ok(Attempt::Response(response));
-    }
     let status = response.status();
+    let error = if status.is_success() {
+        if expected_stream && is_json_response(&response) {
+            Error::Provider(format!("{label} returned JSON instead of SSE"))
+        } else if response_media_type(&response)
+            .is_some_and(|media| media.eq_ignore_ascii_case("application/problem+json"))
+        {
+            Error::Provider(format!("{label} returned application/problem+json"))
+        } else {
+            return Ok(Attempt::Response(response));
+        }
+    } else if recorder.is_some_and(CallRecorder::redacts_provider_errors) {
+        match response.error_for_status_ref() {
+            Err(error) => Error::from(error),
+            Ok(_) => Error::Provider("model request was not accepted".into()),
+        }
+    } else {
+        Error::Provider(format!("{label} {status}"))
+    };
     let bytes = tokio::select! {
+        biased;
         _ = cancellation.cancelled() => return Ok(Attempt::Cancelled),
-        bytes = response.bytes() => bytes,
+        bytes = bounded_response(response, recorder) => bytes,
     }?;
-    Err(Error::Provider(format!(
-        "{label} {status}: {}",
-        String::from_utf8_lossy(&bytes)
-    )))
+    if let Some(recorder) = recorder.filter(|_| status.is_success() && !bytes.is_empty()) {
+        recorder.response_size(bytes.len()).await?;
+        observe_error_usage(recorder, &bytes).await?;
+    }
+    Err(error)
 }
 
 #[cfg(test)]
@@ -61,16 +275,80 @@ mod tests {
         format!("http://{address}")
     }
 
+    async fn request(url: &str, expected_stream: bool) -> Result<Attempt> {
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        send_once(
+            "test",
+            expected_stream,
+            || client.get(url),
+            &CancellationToken::new(),
+            None,
+        )
+        .await
+    }
+
+    #[test]
+    fn only_explicit_json_media_types_change_stream_handling() {
+        for (media, json) in [
+            ("application/json", true),
+            ("Application/JSON ; charset=utf-8", true),
+            ("application/problem+json", true),
+            ("application/vnd.example+JSON;version=2", true),
+            ("application/+json", false),
+            ("application/json-seq", false),
+            ("application/x-ndjson", false),
+            ("text/plain+json", false),
+            ("text/event-stream; charset=utf-8", false),
+            ("unknown/json", false),
+        ] {
+            let response = axum::http::Response::builder()
+                .header(reqwest::header::CONTENT_TYPE, media)
+                .body("")
+                .unwrap();
+            assert_eq!(is_json_response(&response.into()), json, "{media}");
+        }
+    }
+
+    #[tokio::test]
+    async fn json_success_is_only_valid_when_the_request_expects_json() {
+        let json =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        let url = server(json).await;
+        let Attempt::Response(response) = request(&url, false).await.unwrap() else {
+            panic!("expected JSON response");
+        };
+        assert_eq!(response.text().await.unwrap(), "{}");
+
+        let url = server(json).await;
+        let error = request(&url, true).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Provider(message) if message == "test returned JSON instead of SSE")
+        );
+    }
+
+    #[tokio::test]
+    async fn problem_json_is_an_error_even_for_a_nonstreaming_request() {
+        let url = server(b"HTTP/1.1 200 OK\r\nContent-Type: Application/Problem+JSON; charset=utf-8\r\nConnection: close\r\n\r\n{\"detail\":\"private\"}").await;
+        let error = request(&url, false).await.unwrap_err();
+        assert!(
+            matches!(error, Error::Provider(message) if message == "test returned application/problem+json")
+        );
+    }
+
+    #[tokio::test]
+    async fn unexpected_json_respects_the_response_limit_before_reading() {
+        let url = server(b"HTTP/1.1 200 OK\r\nContent-Type: application/vnd.test+json\r\nContent-Length: 16777217\r\n\r\n").await;
+        let error = request(&url, true).await.unwrap_err();
+        assert!(matches!(error, Error::Provider(message) if message.contains("exceeds 16 MiB")));
+    }
+
     #[tokio::test]
     async fn non_success_status_is_one_failed_attempt() {
         let url =
             server(b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 4\r\n\r\ndown").await;
-        let client = reqwest::Client::new();
-        let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
-            .await
-            .unwrap_err();
+        let error = request(&url, true).await.unwrap_err();
         assert!(
-            matches!(error, Error::Provider(message) if message.contains("503") && message.contains("down"))
+            matches!(error, Error::Provider(message) if message.contains("503") && !message.contains("down"))
         );
     }
 
@@ -78,10 +356,7 @@ mod tests {
     async fn response_body_transport_failure_is_one_failed_attempt() {
         let url =
             server(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 100\r\n\r\nshort").await;
-        let client = reqwest::Client::new();
-        let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
-            .await
-            .unwrap_err();
+        let error = request(&url, true).await.unwrap_err();
         assert!(matches!(error, Error::Http(_)));
     }
 
@@ -91,13 +366,7 @@ mod tests {
         let address = listener.local_addr().unwrap();
         drop(listener);
         let url = format!("http://{address}");
-        // A system HTTP proxy would turn the refused connection into an HTTP
-        // error response, so this test must bypass proxies to observe a
-        // transport failure.
-        let client = reqwest::Client::builder().no_proxy().build().unwrap();
-        let error = send_once("test", || client.get(&url), &CancellationToken::new(), None)
-            .await
-            .unwrap_err();
+        let error = request(&url, true).await.unwrap_err();
         assert!(matches!(error, Error::Http(_)));
     }
 }

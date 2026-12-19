@@ -3,6 +3,7 @@ use std::{env, path::PathBuf};
 
 fn main() {
     let manifest = PathBuf::from(env::var("CARGO_MANIFEST_DIR").expect("manifest directory"));
+    println!("cargo:rerun-if-changed=migrations");
     let proto_dir = manifest.join("../protocols/cursor");
     let protos = [
         proto_dir.join("agent_v1.proto"),

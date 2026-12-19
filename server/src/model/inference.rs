@@ -1,9 +1,7 @@
 //! Defines provider-independent model requests and streaming responses.
 use serde::{Deserialize, Serialize};
 
-use super::{ModelSpec, ProjectedContent, ProjectedMessage, ToolDefinition};
-
-const PROVIDER_TOOL_CALL_ID_MAX_CHARS: usize = 64;
+use super::{ModelSpec, ProjectedMessage, SelectionReason, ToolDefinition};
 
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq)]
 pub struct PromptSpec {
@@ -24,27 +22,7 @@ pub struct ModelInvocation {
     pub run_id: String,
     pub conversation_id: String,
     pub provider_call_index: u64,
+    #[serde(skip)]
+    pub selection_reason: Option<SelectionReason>,
     pub request: ModelRequest,
-}
-
-pub(crate) fn normalize_provider_tool_call_ids(history: &mut [ProjectedMessage]) {
-    for message in history {
-        match &mut message.content {
-            ProjectedContent::Assistant { calls, .. } => {
-                for call in calls {
-                    truncate_tool_call_id(&mut call.call_id);
-                }
-            }
-            ProjectedContent::ToolResult(result) => {
-                truncate_tool_call_id(&mut result.call_id);
-            }
-            ProjectedContent::Parts(_) => {}
-        }
-    }
-}
-
-fn truncate_tool_call_id(call_id: &mut String) {
-    if let Some((end, _)) = call_id.char_indices().nth(PROVIDER_TOOL_CALL_ID_MAX_CHARS) {
-        call_id.truncate(end);
-    }
 }

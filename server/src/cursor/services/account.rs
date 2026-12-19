@@ -14,6 +14,23 @@ use super::entitlement::FreeEntitlementCache;
 const LOCAL_AUTH_ID: &str = "cursor-local-user";
 const LOCAL_EMAIL: &str = "cursor@ai.com";
 const LOCAL_ULTRA_PLAN_INCLUDED_CENTS: i32 = 20_000;
+const MAX_UNARY_BODY_BYTES: usize = 8 * 1024 * 1024;
+
+fn format_utc_rfc3339(dt: time::OffsetDateTime) -> String {
+    format!(
+        "{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z",
+        dt.year(),
+        u8::from(dt.month()),
+        dt.day(),
+        dt.hour(),
+        dt.minute(),
+        dt.second()
+    )
+}
+
+fn timestamp_millis(dt: time::OffsetDateTime) -> i64 {
+    (dt.unix_timestamp_nanos() / 1_000_000) as i64
+}
 
 #[derive(Clone, PartialEq, Message)]
 struct GetEmailResponse {
@@ -188,7 +205,7 @@ pub async fn get_me(
             email: Some(LOCAL_EMAIL.into()),
             first_name: Some("Cursor".into()),
             last_name: Some("Local".into()),
-            created_at: Some(chrono::Utc::now().to_rfc3339()),
+            created_at: Some(format_utc_rfc3339(time::OffsetDateTime::now_utc())),
             is_enterprise_user: Some(false),
             email_domain_type: Some("personal".into()),
             country: Some("US".into()),
@@ -224,10 +241,10 @@ pub async fn current_period_usage(
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     local_or_confirmed_free_or_forward(upstream, &free_entitlements, request, || {
-        let now = chrono::Utc::now();
+        let now = time::OffsetDateTime::now_utc();
         proto(GetCurrentPeriodUsageResponse {
-            billing_cycle_start: (now - chrono::Duration::days(30)).timestamp_millis(),
-            billing_cycle_end: (now + chrono::Duration::days(10 * 365)).timestamp_millis(),
+            billing_cycle_start: timestamp_millis(now - time::Duration::days(30)),
+            billing_cycle_end: timestamp_millis(now + time::Duration::days(10 * 365)),
             plan_usage: Some(PlanUsage {
                 total_spend: 0,
                 included_spend: LOCAL_ULTRA_PLAN_INCLUDED_CENTS,
@@ -378,7 +395,7 @@ async fn local_or_forward(
 }
 
 async fn consume_body(request: Request<Body>) -> Result<()> {
-    to_bytes(request.into_body(), usize::MAX)
+    to_bytes(request.into_body(), MAX_UNARY_BODY_BYTES)
         .await
         .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
     Ok(())

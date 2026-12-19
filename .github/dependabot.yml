@@ -41,8 +41,6 @@ updates:
       # Code generation and runtime crates must be reviewed together.
       protobuf:
         patterns: ["prost", "prost-*", "protoc-bin-vendored*"]
-      gpui:
-        patterns: ["gpui-kit", "gpui-*"]
       patches:
         patterns: ["*"]
         update-types: [patch]
@@ -50,10 +48,29 @@ updates:
           - prost
           - "prost-*"
           - "protoc-bin-vendored*"
-          - gpui-kit
-          - "gpui-*"
           - "sqlx*"
-          - similar
           - json5
-          - auto-launch
     open-pull-requests-limit: 5
+  - package-ecosystem: cargo
+    directory: /apps/desktop/ext/cursor-byok-native
+    schedule:
+      interval: weekly
+      day: monday
+      time: "09:00"
+      timezone: Asia/Shanghai
+    commit-message:
+      prefix: chore(deps)
+    ignore:
+      # Keep NSH crate pins aligned with the pinned NSH CLI version.
+      - dependency-name: "nsh-*"
+    groups:
+      protobuf:
+        patterns: ["prost", "prost-*"]
+      patches:
+        patterns: ["*"]
+        update-types: [patch]
+        exclude-patterns:
+          - "nsh-*"
+          - prost
+          - "prost-*"
+    open-pull-requests-limit: 3

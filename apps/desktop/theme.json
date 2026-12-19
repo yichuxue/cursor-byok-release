@@ -1,0 +1,62 @@
+{
+  "cssVars": {
+    "theme": {
+      "radius": "8px",
+      "card-foreground": "var(--foreground)",
+      "accent-foreground": "var(--primary)",
+      "ring": "var(--primary)"
+    },
+    "light": {
+      "background": "#f4f4f5",
+      "foreground": "#18181b",
+      "chrome": "#fafafa",
+      "capsule": "#18181b0e",
+      "selected": "#ffffff",
+      "action": "#047450",
+      "chart-input": "#52525b",
+      "chart-read": "#059669",
+      "chart-write": "#7c3aed",
+      "chart-output": "#d97706",
+      "heatmap-0": "#ececef",
+      "heatmap-1": "#bbf7d0",
+      "heatmap-2": "#6ee7b7",
+      "heatmap-3": "#10b981",
+      "heatmap-4": "#059669",
+      "card": "#ffffff",
+      "primary": "#047857",
+      "primary-foreground": "#ffffff",
+      "accent": "#e6f5ef",
+      "muted": "#f0f0f2",
+      "muted-foreground": "#63636e",
+      "border": "#e4e4e7",
+      "input": "#d4d4d8",
+      "destructive": "#bd2323"
+    },
+    "dark": {
+      "background": "#09090b",
+      "foreground": "#f4f4f5",
+      "chrome": "#0c0d0f",
+      "capsule": "#ffffff0b",
+      "selected": "#23262d",
+      "action": "#0a7d57",
+      "chart-input": "#cbd5e1",
+      "chart-read": "#34d399",
+      "chart-write": "#a78bfa",
+      "chart-output": "#f59e0b",
+      "heatmap-0": "#f4f4f514",
+      "heatmap-1": "#0e3a29",
+      "heatmap-2": "#0f6b47",
+      "heatmap-3": "#10b981",
+      "heatmap-4": "#34d399",
+      "card": "#111215",
+      "primary": "#34d399",
+      "primary-foreground": "#ffffff",
+      "accent": "#103026",
+      "muted": "#1b1d22",
+      "muted-foreground": "#8e939e",
+      "border": "#23262c",
+      "input": "#32363f",
+      "destructive": "#f87171"
+    }
+  }
+}

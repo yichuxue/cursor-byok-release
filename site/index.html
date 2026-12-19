@@ -4,7 +4,7 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>Cursor BYOK：在 Cursor 中使用你自己的模型 API</title>
-  <meta name="description" content="cursor-byok 是一个开源的本地 Cursor 模型网关。接入你自己的 OpenAI 或 Anthropic 兼容 API，工具调用、Skills、MCP 和多轮对话照常可用。">
+  <meta name="description" content="cursor-byok 是一个开源的本地 Cursor 模型网关。接入你自己的 OpenAI、Anthropic 或 Gemini API，工具调用、Skills、MCP 和多轮对话由 Cursor 客户端原生驱动。">
   <meta name="color-scheme" content="light dark">
   <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
   <meta name="theme-color" content="#0f1110" media="(prefers-color-scheme: dark)">
@@ -25,8 +25,8 @@
   <script>document.documentElement.classList.add("js");</script>
 </head>
 <body>
-  <!-- 图标来自 assets/icons.svg：Tabler icons（MIT）、Simple Icons（CC0）和桌面端自带的智谱 logo。
-       icon-64.png 和 icon-256.png 是应用图标 apps/desktop/src-tauri/icons/linux-512x512.png 缩放出来的。 -->
+  <!-- 图标来自 assets/icons.svg：Tabler icons（MIT）、Simple Icons（CC0）和智谱 logo。
+       icon-64.png 和 icon-256.png 是应用图标 apps/desktop/icons/linux-512x512.png 缩放出来的。 -->
   <a class="skip" href="#main">跳到正文</a>
 
   <header class="site-header">
@@ -51,7 +51,7 @@
   <main id="main">
     <section class="hero container" id="top">
       <h1>在 Cursor 中使用<span class="accent">你自己的模型 API</span>。</h1>
-      <p class="lead">开源的本地 Cursor 模型网关。接入你自己的 OpenAI 或 Anthropic 兼容 API，工具调用、Skills、MCP 和多轮对话照常可用。</p>
+      <p class="lead">开源的本地 Cursor 模型网关。接入你自己的 OpenAI、Anthropic 或 Gemini API，通过 Cursor 客户端原生 Agent 循环照常使用工具调用、Skills 与 MCP。</p>
       <div class="hero__actions">
         <a class="btn btn--primary" href="#download">
           <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
@@ -65,7 +65,7 @@
             srcset="assets/overview-dark-1120.webp 1120w, assets/overview-dark.webp 2240w">
           <img src="assets/overview-light.webp" srcset="assets/overview-light-1120.webp 1120w, assets/overview-light.webp 2240w"
             sizes="(max-width: 1199px) 90vw, 1120px" width="2240" height="1360" fetchpriority="high" decoding="async"
-            alt="Cursor BYOK 1.4.1 数据概览页：顶部为分段胶囊导航，单屏展示 Token 消耗、缓存命中率、LLM 调用、价值估算四项指标、面积趋势图、Token 构成条与 365 天活跃热力图，底部为状态栏。">
+            alt="Cursor BYOK 2.0.3 数据概览页：顶部为分段胶囊导航，单屏展示 Token 消耗、缓存命中率、LLM 调用、价值估算四项指标、面积趋势图、Token 构成条与 365 天活跃热力图，底部为状态栏。">
         </picture>
       </figure>
     </section>
@@ -73,30 +73,30 @@
     <section class="section section--band" id="how-it-works">
       <div class="container">
         <h2>请求怎么走</h2>
-        <p class="section__lead">cursor-byok 在本机处理协议适配、模型请求转发和工具调用协调。</p>
+        <p class="section__lead">Cursor 客户端在本地驱动原生 Agent 循环，cursor-byok 负责协议适配、单轮推理转发和调用记录。</p>
 
         <ol class="flow__steps">
           <li class="flow__step reveal">
             <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-client"></use></svg></span>
             <h3>Cursor 客户端</h3>
-            <p>发出 Agent 请求和工具结果</p>
+            <p>驱动原生 Agent 循环与工具执行</p>
           </li>
           <li class="flow__step flow__step--home reveal" style="--i: 1">
             <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
             <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-relay"></use></svg></span>
-            <h3>cursor-byok 本地服务</h3>
-            <p>协议适配、请求转发、调用记录</p>
+            <h3>cursor-byok 本地网关</h3>
+            <p>协议适配、单轮推理转发、调用记录</p>
           </li>
           <li class="flow__step reveal" style="--i: 2">
             <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
             <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-api"></use></svg></span>
             <h3>你配置的模型 API</h3>
-            <p>接收 OpenAI / Anthropic 兼容请求</p>
+            <p>接收 OpenAI / Anthropic / Gemini 请求</p>
           </li>
         </ol>
 
         <div class="providers reveal">
-          <p>OpenAI 和 Anthropic 兼容的接口都能接，常用的有现成预设。</p>
+          <p>内置 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Google Gemini 四种协议，填服务地址与密钥即可接入。</p>
           <ul class="providers__logos" aria-label="可以接入的服务商">
             <li><svg role="img" aria-label="OpenAI"><use href="assets/icons.svg#logo-openai"></use></svg></li>
             <li><svg role="img" aria-label="Anthropic"><use href="assets/icons.svg#logo-anthropic"></use></svg></li>
@@ -128,20 +128,20 @@
             </picture>
             <div class="bento__text">
               <h3>接入你自己的模型</h3>
-              <p>填 API 地址、密钥和模型 ID，或者直接用预设。保存前可以一键测试连接，看响应延迟和生成速度。</p>
+              <p>按渠道填服务基础地址与 API Key，自动拉取目录或手动加入模型 ID，支持多密钥轮换与文本、工具调用、图片输入三类连接测试。</p>
             </div>
           </article>
 
           <article class="bento__cell bento__cell--tinted reveal" style="--i: 1">
             <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-lock"></use></svg>
-            <h3>Key 只保存在本机</h3>
-            <p>API Key 和应用设置保存在本地。模型请求由本地服务直接发往你配置的服务商。</p>
+            <h3>Key 保存在系统凭据存储</h3>
+            <p>API Key 保存在操作系统凭据存储中（如钥匙串/凭据管理器），不明文落盘。模型请求由本地网关直接发往你配置的服务商。</p>
           </article>
 
           <article class="bento__cell bento__cell--plain reveal">
             <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-tool"></use></svg>
-            <h3>Agent 能力照常可用</h3>
-            <p>工具调用、Skills、MCP 和多轮对话由本地服务协调。换了模型，工作方式不用变。</p>
+            <h3>原生 Agent 能力照常可用</h3>
+            <p>工具调用、Skills、MCP 和多轮对话由 Cursor 客户端原生循环驱动，网关只做单轮模型推理适配；换了模型，工作方式不用变。</p>
           </article>
 
           <article class="bento__cell bento__cell--wide reveal" style="--i: 1">
@@ -178,7 +178,7 @@
     <section class="section" id="download">
       <div class="container">
         <h2>下载安装</h2>
-        <p class="section__lead" data-release-version>当前版本 1.4.1。</p>
+        <p class="section__lead" data-release-version>当前版本 2.0.3。</p>
 
         <div class="platforms reveal">
           <article class="platform" data-platform="macos">
@@ -187,7 +187,7 @@
               <h3>macOS</h3>
               <span class="platform__chip">当前系统</span>
             </div>
-            <a class="btn btn--primary platform__btn" data-release="macos" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/1.4.1/cursor-byok-1.4.1-macos-arm64.dmg">
+            <a class="btn btn--primary platform__btn" data-release="macos" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/2.0.3/cursor-byok-2.0.3-macos-arm64.dmg">
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
               下载 macOS 版
             </a>
@@ -204,7 +204,7 @@
               <h3>Windows</h3>
               <span class="platform__chip">当前系统</span>
             </div>
-            <a class="btn btn--primary platform__btn" data-release="windows" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/1.4.1/cursor-byok-1.4.1-windows-x64-setup.exe">
+            <a class="btn btn--primary platform__btn" data-release="windows" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/2.0.3/cursor-byok-2.0.3-windows-x64-setup.exe">
               <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
               下载 Windows 版
             </a>
@@ -224,15 +224,15 @@
         <div class="faq__list">
           <details>
             <summary>API Key 会被上传吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
-            <p>不会。API Key 和应用设置保存在本机的数据库里。模型请求由本地服务直接发往你配置的服务商。</p>
+            <p>不会。API Key 与外部 API 访问密钥均保存在操作系统的系统凭据存储中（macOS 钥匙串、Windows 凭据管理器、Linux Secret Service），本地 SQLite 数据库仅保存凭据引用和配置元数据，绝不明文落库。模型请求由本地网关直接发往你配置的服务商。</p>
           </details>
           <details>
             <summary>支持哪些服务商和模型？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
-            <p>OpenAI 和 Anthropic 兼容的接口都能接，填 API 地址、密钥和模型 ID 就行。智谱 GLM、Kimi、DeepSeek、火山引擎方舟、MiniMax 有现成预设。</p>
+            <p>内置 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Google Gemini 四种协议：填服务基础地址和 API Key 即可拉取模型目录或手动添加模型 ID（OpenAI / Anthropic 兼容服务商如 DeepSeek、智谱 GLM、Kimi、Qwen、OpenRouter 等均可直接接入；Gemini 适用于本机外部 API、Git 提交信息与连接测试）。</p>
           </details>
           <details>
             <summary>怎么更新？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
-            <p>应用运行期间会定时自动检查更新。发现新版本时，顶部会出现「更新」按钮：鼠标停在按钮上可以看更新日志，点一下并确认后开始下载，装完自动重启。也可以到「系统设置」里手动点「检查更新」。</p>
+            <p>目前未内置应用内自动更新。请直接在本页「下载安装」区下载最新版本安装包覆盖安装，原有的系统凭据、渠道配置与历史调用记录会自动保留（跨版本升级 SQLite 前会自动创建一致性备份并校验完整性）。</p>
           </details>
           <details>
             <summary>支持 Intel Mac 或 Linux 吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>

@@ -15,17 +15,19 @@ Use the existing layers and keep responsibilities in their current directories:
 server/
 ├── migrations/              Ordered SQLite/SQLx migrations
 ├── src/store/               Queries, bindings, row decoding, transactions
+│   ├── migrations.rs        SQLx migration orchestration
+│   └── migrations/          Backup, verification and upgrade tests
 ├── src/                     Domain and API types that consume persisted data
-└── tests/                    Migration, store, API, and integration coverage
+└── tests/                   Integration coverage
 ```
 
 Before editing, inspect the complete table definition, every query that reads or writes it, its Rust types, API projections, and relevant fixtures. Search by the table name and affected field names; do not infer the persistence path from one file.
 
 ## Migration rules
 
-- `server/src/store/sqlite.rs` runs embedded SQLx migrations from `server/migrations`.
+- `server/src/store/sqlite.rs` starts the upgrade path in `server/src/store/migrations.rs`, which embeds SQLx migrations from `server/migrations`.
 - Never modify, rename, reorder, or delete a migration that may already have been applied. SQLx records its checksum; changing an applied file causes startup failure with `migration ... was previously applied but has been modified`.
-- Add the next numbered forward migration, using a descriptive filename such as `0003_add_request_protocol.sql`.
+- Add the next numbered forward migration after the highest version in `server/migrations`, with a descriptive filename.
 - A fresh database must reach the current schema by applying all migrations in order. Do not duplicate a new column or table in both the initial migration and a later migration.
 - Only squash or rewrite migration history when the user explicitly asks for a full database reset and accepts that existing databases will no longer start. Do not infer that permission from a development-only workflow.
 - Do not add compatibility views, triggers, shadow fields, or fallback reads. Migrate once, then make the application consume the new schema directly.
@@ -68,17 +70,14 @@ Add focused coverage proportional to the change:
 - Multi-table writes roll back atomically on failure.
 - API and frontend types expose the same semantics when applicable.
 
-Run the narrow tests first, then the repository checks affected by the change. At minimum for server schema work, run:
+Run the narrow tests first from the repository root, then the repository checks affected by the change. Use synthetic data in temporary databases for upgrade and rollback tests. At minimum for server schema work, run:
 
 ```bash
+cargo test --locked -p cursor-server --lib store::migrations::
 cargo fmt --all -- --check
-cargo test --workspace
+cargo test --locked --workspace --all-targets
 ```
 
-If frontend contracts changed, also run from `apps/desktop`:
-
-```bash
-npm run check
-```
+For NSH-facing contracts also run `make check-nsh` from the repository root. The native extension is a separate Cargo workspace.
 
 Do not repair unrelated dirty-worktree changes while validating. Report any pre-existing failure separately from failures caused by the schema change.

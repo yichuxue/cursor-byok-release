@@ -1,6 +1,6 @@
 ---
 name: release
-description: Prepare, authorize, publish, and verify Cursor BYOK GPUI desktop releases on the self-hosted Aliyun OSS update channel. Use for version bumps, updater signing, release manifests, or release-readiness checks.
+description: Prepare, authorize, publish, and verify Cursor BYOK NSH desktop releases on the self-hosted Aliyun OSS update channel. Use for version bumps, updater signing, release manifests, or release-readiness checks.
 ---
 
 # Desktop Release
@@ -11,24 +11,26 @@ Releases are signed on the maintainer's Mac and published to Aliyun OSS via `sup
 
 - Require explicit authorization from the repository owner before running `make release-publish` or writing to OSS.
 - Never republish an existing version without explicit `--force` authorization.
-- Never read, print, copy, or commit `~/.config/cursor-byok/updater-private.key` or `OSS_ACCESS_KEY_*`.
+- Never read, print, copy, or commit `~/.config/cursor-byok/updater-private.key`, `signing/*`, or `OSS_ACCESS_KEY_*`.
 
 ## Release Inputs
 
-Keep the desktop version and updater channel synchronized across:
+Keep desktop identity, server metadata, and updater channel synchronized across:
 
 ```text
 cursor-byok/
-├── Cargo.lock                            # cursor-byok-desktop lock entry
 ├── apps/desktop/
-│   ├── Cargo.toml                        # package.version + [package.metadata.cursor_byok]
-│   └── src/update/mod.rs                 # MACOS_UPDATE_ENDPOINT, PORTABLE_UPDATE_ENDPOINT, UPDATER_PUBLIC_KEY_BASE64
-└── .github/release-notes/<version>.md    # First line "# Cursor BYOK v<version>"
+│   ├── nsh.json                                  # name, id, SemVer version, build, singleInstance
+│   └── ext/cursor-byok-native/Cargo.toml         # cursor-byok-native version + pinned =nsh-core
+├── server/Cargo.toml                             # cursor-server library version (synced in Cargo.lock)
+├── support/release/channel.json                  # updater_endpoints, updater_pubkey, bundle_resources
+└── .github/release-notes/<version>.md            # First line "# Cursor BYOK v<version>"
 ```
 
 ## Validate
 
 ```bash
+node .github/scripts/check-release.mjs
 python3 support/release/release.py keycheck
 make check
 ```

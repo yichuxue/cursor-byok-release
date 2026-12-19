@@ -33,6 +33,10 @@ jobs:
           fetch-depth: 0
           ref: ${{ inputs.tag || github.ref_name }}
 
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
       - name: Verify release author
         env:
           REPOSITORY_OWNER: ${{ github.repository_owner }}
@@ -60,7 +64,7 @@ jobs:
         shell: bash
         run: |
           node .github/scripts/check-release.mjs --tag "${RELEASE_TAG}"
-          version=$(node -e 'const fs = require("node:fs"); console.log(fs.readFileSync("apps/desktop/Cargo.toml", "utf8").match(/^version\s*=\s*"([^"]+)"/m)[1])')
+          version=$(node -e 'const fs = require("node:fs"); console.log(JSON.parse(fs.readFileSync("apps/desktop/nsh.json", "utf8")).version)')
           commit=$(git rev-parse HEAD)
           test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "${commit}"
           git fetch origin main:refs/remotes/origin/main
@@ -98,24 +102,18 @@ jobs:
     name: Build (${{ matrix.platform }})
     needs: [prepare, checks]
     permissions:
-      contents: write
+      contents: read
     timeout-minutes: 90
     if: needs.prepare.outputs.should_publish == 'true'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - platform: linux-x86_64
-            os: ubuntu-24.04
-            target: x86_64-unknown-linux-gnu
-          - platform: windows-x86_64
-            os: windows-latest
-            target: x86_64-pc-windows-msvc
           - platform: macos-aarch64
             os: macos-15
             target: aarch64-apple-darwin
           - platform: macos-x86_64
-            os: macos-15-intel
+            os: macos-15
             target: x86_64-apple-darwin
 
     runs-on: ${{ matrix.os }}
@@ -125,12 +123,6 @@ jobs:
         with:
           ref: ${{ needs.prepare.outputs.commit }}
 
-      - name: Install Linux system dependencies
-        if: matrix.platform == 'linux-x86_64'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
-
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 
       - name: Install Rust target
@@ -138,64 +130,82 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: ". -> target"
+          workspaces: "apps/desktop/ext/cursor-byok-native -> target"
+          prefix-key: release-registry-v2
+          cache-targets: "false"
+          cache-bin: "false"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned NSH CLI
+        working-directory: ${{ runner.temp }}
+        env:
+          NSH_VERSION: 0.9.0
+          NSH_SHA256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-macos-arm64.tar.gz" -o nsh.tar.gz
+          echo "${NSH_SHA256}  nsh.tar.gz" | shasum -a 256 --check
+          tar -xzf nsh.tar.gz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+
+      - name: Check source and prepare locked NSH native dependency graph
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          changes=$(git status --porcelain --untracked-files=normal --ignore-submodules=none)
+          test -z "$changes"
+          test ! -L target
+          test ! -L target/publish
+          test ! -e target/publish
+          cargo tree --locked --manifest-path apps/desktop/ext/cursor-byok-native/Cargo.toml \
+            --package cursor-byok-native --target "$TARGET" --edges normal,build --prefix none >/dev/null
 
       - name: Install Python cryptography for signing
-        run: python3 -m pip install --upgrade cryptography
+        run: python -m pip install cryptography==44.0.2
 
-      - name: Stage macOS GPUI app & DMG
-        if: startsWith(matrix.platform, 'macos-')
+      - name: Stage macOS NSH app & DMG
         shell: bash
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          UPDATER_PUBLIC_KEY: ${{ secrets.TAURI_SIGNING_PUBLIC_KEY }}
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.prepare.outputs.version }}
         run: |
           set -euo pipefail
-          mkdir -p .ci-keys
-          printf '%s\n' "${TAURI_SIGNING_PRIVATE_KEY}" > .ci-keys/updater.key
-          python3 -c '
-          import re, pathlib
-          txt = pathlib.Path("apps/desktop/Cargo.toml").read_text()
-          pub = re.search(r"^updater_pubkey\s*=\s*\"([^\"]+)\"", txt, re.M).group(1)
-          pathlib.Path(".ci-keys/updater.key.pub").write_text(pub + "\n")
-          '
-          chmod 600 .ci-keys/updater.key .ci-keys/updater.key.pub
-          APPLE_SIGNING_IDENTITY="-" python3 -B support/release/release.py build-macos --key .ci-keys/updater.key --target "${TARGET}"
-          rm -rf .ci-keys
+          KEY_DIR=$(mktemp -d "${RUNNER_TEMP}/cursor-byok-keys.XXXXXX")
+          trap 'rm -rf "$KEY_DIR"' EXIT
+          chmod 700 "${KEY_DIR}"
+          KEY_FILE="${KEY_DIR}/updater.key"
+          umask 077
+          printf '%s\n' "${TAURI_SIGNING_PRIVATE_KEY}" > "${KEY_FILE}"
+          chmod 600 "${KEY_FILE}"
+          APPLE_SIGNING_IDENTITY="-" python -B support/release/release.py build-macos --key "${KEY_FILE}" --target "${TARGET}"
 
-      - name: Stage Windows GPUI portable archive
-        if: matrix.platform == 'windows-x86_64'
-        shell: pwsh
-        env:
-          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
-          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
-          TARGET: ${{ matrix.target }}
-        run: |
-          cargo build --release --locked --package cursor-byok-desktop --target $env:TARGET
-          New-Item -ItemType Directory -Force .ci-keys | Out-Null
-          Set-Content -Path .ci-keys/updater.key -Value $env:TAURI_SIGNING_PRIVATE_KEY -NoNewline
-          $toml = Get-Content apps/desktop/Cargo.toml -Raw
-          $pub = ([regex]::Match($toml, '(?m)^updater_pubkey\s*=\s*"([^"]+)"')).Groups[1].Value
-          Set-Content -Path .ci-keys/updater.key.pub -Value "$pub`n" -NoNewline
-          python3 -B support/release/release.py build-windows --key .ci-keys/updater.key --exe "target/$env:TARGET/release/cursor-byok-desktop.exe"
-          Remove-Item -Recurse -Force .ci-keys
-
-      - name: Stage Linux GPUI tarball
-        if: matrix.platform == 'linux-x86_64'
+      - name: Check staged NSH files and record Cargo declarations and SHA-256
+        id: evidence
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
-          VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           set -euo pipefail
-          cargo build --release --locked --package cursor-byok-desktop --target "${TARGET}"
-          mkdir -p "target/publish/${VERSION}"
-          tar -czf "target/publish/${VERSION}/cursor-byok-${VERSION}-linux-x86_64.tar.gz" \
-            -C "target/${TARGET}/release" cursor-byok-desktop \
-            -C "${GITHUB_WORKSPACE}" LICENSE THIRD-PARTY-LICENSES.md
+          directory=$(python -B support/release/evidence.py desktop --target "$TARGET" \
+            --staged --commit "$EXPECTED_COMMIT" | tr -d '\r')
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-${{ matrix.platform }}
+          path: |
+            ${{ steps.evidence.outputs.directory }}/evidence.json
+            ${{ steps.evidence.outputs.directory }}/SHA256SUMS
+          if-no-files-found: error
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:

@@ -1,162 +1,175 @@
 # 发布到自己的更新渠道
 
-更新包放在阿里云 OSS 上，应用内置的更新地址指向它。每次发布的流程是：构建并签名 → 暂存 → 生成清单 → 上传并验证。
+Cursor BYOK 桌面端采用单一 NSH 应用架构（`apps/desktop/` + 进程内原生扩展 `ext/cursor-byok-native` + 内嵌网关库 `server/`）。正式签名、凭据使用、数据恢复和对外发布须经仓库维护者明确授权后执行。
 
-```
-Mac（持有私钥）                                     Windows（不接触私钥）
-├── make release-macos   构建并签名 macOS 更新包      └── 构建 exe 和安装包，拷回 Mac
+更新包托管在阿里云 OSS 上，更新渠道配置与签名公钥集中在 `support/release/channel.json`。手动发布流程为：构建并签名 → 暂存 → 生成清单并验签 → 上传并匿名回读验证。GitHub Actions 的矩阵构建仅归档构建产物与离线证据，不执行 OSS 发布。
+
+```text
+Mac（持有更新私钥）                                 Windows（不接触私钥）
+├── make release-macos   构建并签名 macOS 更新包      └── 构建 NSH exe（及可选安装包），拷回 Mac
 ├── make release-windows 打包 Windows 更新包并签名
 └── make release-publish 生成清单、上传、匿名读回验证
 ```
 
+## 发行配置与离线证据
+
+发行前须保持以下清单与版本一致，由 [check-release.mjs](.github/scripts/check-release.mjs) 和 [desktop-identity.mjs](.github/scripts/desktop-identity.mjs) 自动校验：
+
+```text
+cursor-byok/
+├── apps/desktop/
+│   ├── nsh.json                                # name="Cursor BYOK", id="dev.cursorbyok.desktop", version, build, singleInstance=true
+│   └── ext/cursor-byok-native/Cargo.toml       # cursor-byok-native 版本，精确锁定 =nsh-core 并依赖 ../../../../server
+├── server/Cargo.toml                           # cursor-server 库版本（与根 Cargo.lock 一致）
+├── support/release/channel.json                # updater_endpoints（/latest.json）、updater_pubkey、bundle_resources
+├── protocols/cursor/{agent_v1,aiserver_v1,run_inference}.proto
+└── .github/release-notes/<版本>.md             # 首行必须为 "# Cursor BYOK v<版本>"
+```
+
+在仓库根目录执行以下命令可生成离线依赖与许可声明证据（使用 Python 3.9+、Git、Rust 和已有 Cargo 缓存，不签名、不读取私钥、不联网、不上传）：
+
+```sh
+node .github/scripts/check-release.mjs
+python3 -B support/release/evidence.py server
+python3 -B support/release/evidence.py desktop
+```
+
+[清单工具](support/release/evidence.py)默认按 `rustc -vV` 的宿主目标解析；交叉构建须显式传入 `--target`。每次运行创建一个新目录并在标准输出打印其相对路径：
+
+```text
+target/
+├── evidence/<组件>-<目标>-<随机标识>/  # 不进入安装包或 OSS 目录
+│   ├── evidence.json                  # 版本、来源、工具链、输入摘要、依赖和许可声明
+│   └── SHA256SUMS                     # 仅 --staged：暂存安装包与签名文件的 SHA-256 摘要
+└── publish/<版本>/                    # release.py 暂存的发布产物；清单工具只读
+```
+
+| 组件参数 | 解析根包 | 锁文件 |
+| --- | --- | --- |
+| `server` | `cursor-server` | `Cargo.lock` |
+| `desktop` | `cursor-byok-native`（桌面原生桥接层） | `apps/desktop/ext/cursor-byok-native/Cargo.lock` |
+
+[依赖枚举](support/release/inventory.py)使用 `cargo tree --frozen` 的单包、单目标、默认特性及 `normal,build` 边，包含根包，排除仅开发依赖。缓存不足时直接失败，不回退联网。
+
+### 复核单平台暂存产物
+
+[发行工作流](.github/workflows/release.yml)目前在 GitHub Actions 矩阵中构建 `macos-aarch64` 与 `macos-x86_64`，在打包后、归档前单独运行 `--staged` 复核（不向该步骤传入签名凭据），将 `evidence-<平台>` 与 `release-<平台>` 分开归档；Windows x64 通过 `support/release/build-windows.ps1` 在 Windows 主机构建后拷回 Mac 执行 `make release-windows` 打包与签名。
+
+| 平台与构建方式 | 必需文件（省略 `cursor-byok-<版本>-`） | 可选 |
+| --- | --- | --- |
+| macOS Apple Silicon（CI `macos-aarch64` / 本机） | `macos-aarch64.app.tar.gz`、同名 `.sig`、`macos-arm64.dmg` | 无 |
+| macOS Intel（CI `macos-x86_64` / 本机） | `macos-x86_64.app.tar.gz`、同名 `.sig`、`macos-x64.dmg` | 无 |
+| Windows x64（Windows 主机 `build-windows.ps1` + Mac 签名） | `windows-amd64.zip`、同名 `.sig` | `windows-x64-setup.exe` |
+
+在已有该平台暂存产物的构建机上复核：
+
+```sh
+directory=$(python3 -B support/release/evidence.py desktop --target "$TARGET" --staged --commit "$EXPECTED_COMMIT") || exit 1
+checksums="$PWD/$directory/SHA256SUMS"
+(cd "target/publish/$VERSION" && shasum -a 256 -c "$checksums")
+```
+
 ## 一次性准备
 
-### 签名密钥
+### 1. 更新包签名密钥
 
-在 Mac 上执行，会要求输入并确认一个口令：
+在持有私钥的 Mac 上执行：
 
 ```bash
 mkdir -p ~/.config/cursor-byok && chmod 700 ~/.config/cursor-byok
 python3 support/release/release.py keygen --key ~/.config/cursor-byok/updater-private.key
 ```
 
-- 私钥文件全文和口令存一份到密码管理器。丢了它们，就再也无法给已安装的客户端发更新。
-- 公钥写在 `apps/desktop/Cargo.toml` 的 `[package.metadata.cursor_byok]` `updater_pubkey`。运行 `python3 support/release/release.py keycheck`，不一致时它会直接打印应该填的值。
-- 不想要口令的话，在命令里加 `--ci`，生成不带口令的密钥，之后构建时不需要再输入任何东西。
-- 私钥不要放进仓库目录、聊天记录或阿里云。这个目录里有 AI 代理在读写文件。
+- 将私钥文件全文（以及已有加密私钥的口令）备份到密码管理器；丢失私钥将无法向已安装客户端签发受信任更新包。
+- 对应公钥（Base64）保存在 `support/release/channel.json` 的 `updater_pubkey`。运行 `python3 support/release/release.py keycheck` 会直接从私钥推导出公钥并与 `channel.json` 核对（不信任 `.pub` 文件），不一致时会直接打印应填入的值；`build-macos` / `build-windows` 生成 `.sig` 后也会立即用 `updater_pubkey` 验签。
+- `release.py keygen` 默认生成无口令 minisign 密钥对；若使用带口令加密的既有 minisign 私钥，构建与 `keycheck` 时通过环境变量 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 提供口令。
+- 严禁将私钥放入仓库目录、聊天记录或云端存储。
 
-### 用开发者证书签名并公证（可选）
+### 2. Apple 开发者证书签名与公证（可选）
 
-没有这一节的内容时，macOS 应用只做 ad-hoc 签名，在别的 Mac 上第一次打开需要手动放行。放上材料后，`make release-macos` 会用 Developer ID 签名、提交 Apple 公证并把票据装订进应用和 DMG，之后第一次打开就能直接打开。
+未提供 `signing/` 材料时，macOS 应用使用 `-`（ad-hoc）签名；放上材料后，`make release-macos` 会使用 Developer ID 签名、提交 Apple 公证并将票据装订进 `.app` 和 `.dmg`：
 
-```
+```text
 signing/                        # 已被 .gitignore 忽略，绝不提交
-├── build.keychain-db           # 专用钥匙串，里面是 Developer ID Application 证书和私钥
-├── keychain.password           # 这个钥匙串的密码
-└── notary.env                  # 公证凭据：APPLE_ID、APPLE_APP_SPECIFIC_PASSWORD、APPLE_TEAM_ID
+├── build.keychain-db           # 专用钥匙串，含 Developer ID Application 证书与私钥
+├── keychain.password           # 该钥匙串密码
+└── notary.env                  # 公证凭据：APPLE_ID、APPLE_PASSWORD（或专用密码）、APPLE_TEAM_ID
 ```
 
-工具只在进行构建的那段时间里解锁这个钥匙串、把它临时加进钥匙串搜索列表，构建结束后恢复原状并重新锁上。身份从钥匙串里自动查找，不需要写死名字；`notary.env` 缺失时只签名、不公证。环境里已经设置了 `APPLE_SIGNING_IDENTITY` 时，以环境里的为准。
+### 3. 阿里云 OSS 与上传凭据
 
-这张证书签过的所有应用共用它的信誉：证书一旦失效或被吊销，这些应用在用户电脑上都会打不开。用公司的证书签新应用之前，先确认已经获得批准。
-
-### OSS
-
-1. 新建 bucket `cursor-byok`（华南1 广州）。新 bucket 默认开启"阻止公共访问"，它优先于读写权限：先在 bucket 的"权限控制"里把它关掉，再把读写权限设为**公共读**。只改读写权限的话，匿名访问仍然返回 403。bucket 里只有公开的安装包。
-2. 建一个 RAM 用户，只授予这个 bucket 的读写权限，为它创建 AccessKey。
-3. bucket 名和地域决定了应用里的更新地址：`apps/desktop/Cargo.toml` 的 `updater_endpoints` 和 `apps/desktop/src/update/mod.rs` 里的 `MACOS_UPDATE_ENDPOINT` / `PORTABLE_UPDATE_ENDPOINT`。换 bucket 或地域时两处一起改。
-
-### 上传用的凭据和依赖
-
-AccessKey 可放在已被 `.gitignore` 忽略的 `signing/oss.env`（与 `signing/notary.env` 同目录），或通过环境变量提供：
+1. 新建 bucket（如 `cursor-byok`，华南 1 广州），关闭「阻止公共访问」并将读写权限设为**公共读**。
+2. 创建仅拥有该 bucket 读写权限的 RAM 用户与 AccessKey。
+3. 更新地址配置在 `support/release/channel.json` 的 `updater_endpoints`（指向 `https://<bucket>.<endpoint>/latest.json`）。
+4. AccessKey 可保存在已被 `.gitignore` 忽略的 `signing/oss.env`（`chmod 600`）或通过环境变量导出：
 
 ```bash
-# signing/oss.env（chmod 600，绝不提交）
 OSS_ACCESS_KEY_ID=...
 OSS_ACCESS_KEY_SECRET=...
 ```
 
-`oss2` 用于上传，`cryptography` 用于在生成清单前验证签名。
+发布脚本依赖 Python 包 `cryptography`（签名与验签）和 `oss2`（上传）。
 
-## 每次发布
+## 每次发布流程
 
-1. **改版本号并写发布说明。** `apps/desktop/Cargo.toml` 与 `Cargo.lock` 里的桌面版本保持一致，并新建 `.github/release-notes/<版本>.md`，首行是 `# Cursor BYOK v<版本>`。这份文件的内容会作为更新说明写进清单。版本号只能递增。
-2. **macOS。** 在 Mac 上执行 `make release-macos`。它会先确认本地私钥和 `apps/desktop/Cargo.toml` 里的公钥是同一对，再通过 Cargo 构建 GPUI 应用包、签名（有开发者证书时还会公证，要等 Apple 审核，通常几分钟），最后检查产物的签名，结果暂存到 `target/publish/<版本>/`。
-3. **Windows。** 在 Windows 上构建，这一步不需要私钥：
+`make release-macos`、`make release-windows`、`make release-publish` 都会先运行 `cargo test --locked --package cursor-server --lib store::migrations::` 验证 SQLite 迁移与自动备份保护；测试失败会在签名和上传前中止，`--force` 也不能跳过。
+
+1. **更新版本号与发布说明**：更新 `apps/desktop/nsh.json` 的 `version`（如需同步调整 `build` 或 `server/Cargo.toml` 版本，确保 `Cargo.lock` 同步），并新建 `.github/release-notes/<版本>.md`，首行写 `# Cursor BYOK v<版本>`。先运行：
+
+   ```bash
+   node .github/scripts/check-release.mjs --tag v<版本>
+   make check
+   ```
+
+2. **构建并签名 macOS 包**：在 Mac 上运行 `make release-macos`（无桌面会话时可加 `MACOS_INSTALLER=` 跳过 DMG；Intel 目标可传 `MACOS_TARGET=x86_64-apple-darwin`）。脚本使用 `nsh` 打包桌面应用、调用 `codesign`（及可选公证）、生成更新包签名并暂存到 `target/publish/<版本>/`。
+3. **构建并签名 Windows 包**：在 Windows 构建机上运行（无需私钥）：
 
    ```bat
    powershell -NoProfile -ExecutionPolicy Bypass -File support\release\build-windows.ps1
    ```
 
-   脚本按 `apps/desktop/Cargo.toml` 的版本执行 `cargo build --release --locked --package cursor-byok-desktop`，最后打印 exe 的路径与 SHA-256。
-
-   把 `target\release\cursor-byok-desktop.exe` 和 `target\release\bundle\nsis\*-setup.exe` 拷回 Mac，然后执行：
+   脚本读取 `apps/desktop/nsh.json` 版本号并执行 `nsh package --target windows --arch x64`，输出 `target\release\cursor-byok-desktop.exe` 及 SHA-256。将可执行文件（及可选安装器 `setup.exe`）拷回 Mac 后签名打包：
 
    ```bash
    make release-windows WINDOWS_EXE=/path/cursor-byok-desktop.exe WINDOWS_SETUP=/path/to/setup.exe
    ```
 
-   它会把 exe 和两个许可文件打成 zip，并在 Mac 上签名。
-4. **发布。** 先看会上传什么，再正式上传：
+4. **预览并发布到 OSS**：
 
    ```bash
    python3 support/release/release.py plan --dir target/publish
    make release-publish
    ```
 
-   这两步都会先根据暂存的产物重新生成 `latest.json` 和 `portable-latest.json`，并用应用里的公钥验证每个包的签名；签名对不上就直接停下。上传完成后，工具会以匿名方式把每个文件读一遍，确认公开可访问。
-5. **介绍页和教程。** 两个平台都发布后，按下面"介绍页和教程"一节改下载链接、重新截图、部署。
+   工具会根据暂存产物生成 `latest.json` 和 `portable-latest.json`，用 `support/release/channel.json` 中的公钥校验所有 `.sig`，上传到 OSS，并以匿名 HTTP 请求逐个读回验证公开可访问性。macOS 与 Windows 可分批发布：同一版本下内容未变的已上传文件会自动跳过。
 
-**macOS 和 Windows 可以分两次发布。** 比如先在这台 Mac 上发 macOS 部分，等 Windows 的文件到了再发剩下的。每次都是同一条 `make release-publish`：同一个版本下，已经在 OSS 上且内容没变的文件会被跳过，只上传新文件。Windows 的 exe 和安装包必须拿回持有私钥的 Mac 上签名（上一节的第 3 步），因为私钥不应该拷到别的机器。
+## 介绍页与在线文档站
 
-三个 `make` 命令背后都是 `support/release/release.py`，它每做一步会打印一行以 `==>` 开头的进度。
+`site/` 是手写静态产品介绍页，`apps/docs/` 是基于 Next.js + Fumadocs 的静态使用教程站（部署在介绍页下的 `docs/` 路径）：
 
-`make release-macos` 和 `make release-windows` 从环境变量 `TAURI_SIGNING_PRIVATE_KEY_PASSWORD` 读取私钥口令，不会弹出来询问。密钥没有口令就什么都不用设；有口令的话，运行前先执行 `export TAURI_SIGNING_PRIVATE_KEY_PASSWORD=...`。
-
-DMG 的生成要用到桌面会话（Finder 负责摆放图标），在终端里正常运行即可；在没有桌面的环境下可以加 `MACOS_INSTALLER=` 跳过 DMG，只生成更新包。
-
-Tauri 只有在被明确要求时才给 macOS 应用签名，所以工具总是会指定一个身份：有 `signing/` 材料时用其中的 Developer ID，否则用 `-`（ad-hoc），保证应用包被完整封印、能被系统校验。
-
-## 在别的 Mac 上安装
-
-- 支持 Apple Silicon（M 系列芯片）和 macOS 11 及以上。Intel Mac 不能运行这个包。
-- **用开发者证书签名并公证过的包，第一次就能直接打开。**
-- 只做了 ad-hoc 签名的包没有经过 Apple 公证，**第一次打开会被系统拦下**，提示无法验证开发者。这时打开"系统设置 → 隐私与安全性"，在"安全性"一栏点"仍要打开"，之后就能正常打开。用终端也可以：`xattr -dr com.apple.quarantine "/Applications/Cursor BYOK.app"`。
-
-## 介绍页和教程
-
-`site/` 是软件介绍页，手写的静态文件，没有构建步骤。`apps/docs/` 是使用教程，基于 Next.js，构建成静态文件。两者都部署在 `jianyun-idc` 上，教程在介绍页的 `docs/` 路径下面：
-
-```
-https://agent.yichuxue.com/cursor-byok/            # 介绍页，主入口
-https://agent.yichuxue.com/cursor-byok/docs/       # 使用教程，按浏览器语言进入中文或英文
-http://103.117.136.182:8089/                       # 备用入口，下面两个路径相同
+```text
+https://agent.yichuxue.com/cursor-byok/            # 产品介绍页（site/main.js 自动读取 OSS latest.json / portable-latest.json 填充版本与下载链接）
+https://agent.yichuxue.com/cursor-byok/docs/       # 在线使用教程（按浏览器语言进入中文或英文）
 ```
 
-应用状态栏的"使用教程"打开的就是教程地址，它写在 `apps/desktop/src/shell/status_bar.rs`（`TUTORIAL_URL`）里，换域名时两处一起改。
+桌面应用底栏的书本按钮直接打开内置离线三步接入指南（`apps/desktop/src/shell/UserGuide.tsx`），无需联网即可查看。
 
-```
-site/                                       # 行数含空行
-├── index.html                              # 内容与结构；下载链接和"当前版本"是没有 JavaScript 时的后备
-├── styles.css                              # 895 行：样式，浅色和深色跟随系统
-├── main.js                                 # 滚动显现、导航底边、标出当前系统，并按更新清单填写当前版本和安装包地址
-├── assets/                                 # 17 个文件，616 KB：截图（WebP，浅色和深色各一套）、图标、字体
-└── tools/                                  # 只在本机用，不部署
-    └── icons.mjs                           # 60 行：从 @iconify/json 生成 assets/icons.svg
-apps/docs/                                  # 行数含空行，改法见其中的 README.md
-├── content/docs/                           # 1057 行：教程正文，6 篇，中文 .mdx 和英文 .en.mdx 各一版
-├── app/[lang]/docs/                        # 61 行：页面与布局
-├── lib/                                    # 98 行：内容源、站点地址、导航
-├── public/                                 # 11 个文件，428 KB：logo、分享图、教程截图
-└── next.config.mjs                         # 37 行：静态导出和部署地址
-support/screenshots.mjs                     # 279 行：用桌面端的演示构建截界面图，介绍页和教程的截图都由它生成
+每次发布或更新文档后部署静态站点：
+
+```bash
+npm --prefix apps/docs run check
+rsync -rlp --exclude .DS_Store site/ jianyun-idc:/root/app/cursor-byok/
+rsync -rlp --delete apps/docs/out/ jianyun-idc:/root/app/cursor-byok/docs/
+ssh jianyun-idc 'rsync -a --delete /root/app/cursor-byok/ /var/www/cursor-byok/'
 ```
 
-每次发布后：
+## OSS 目录结构
 
-1. 介绍页不需要为新版本改 HTML。`site/main.js` 读取 `latest.json`（macOS）和 `portable-latest.json`（Windows）里的版本号，拼出 DMG 和 Setup 的地址。清单里的 `url` 是应用内更新包，不是给访客下载的安装包。没有 JavaScript 时，页面仍使用 `site/index.html` 里写死的上一版链接。
-2. 教程里的安装说明（系统要求、签名情况、更新方式）如果变了，中英文两版一起改。
-3. 界面有变化就重新截图：`node support/screenshots.mjs`。它需要本机装有 Google Chrome。
-4. 部署：
-
-   ```bash
-   npm --prefix apps/docs run build
-   rsync -rlp --exclude .DS_Store --exclude tools/ site/ jianyun-idc:/root/app/cursor-byok/
-   rsync -rlp --delete apps/docs/out/ jianyun-idc:/root/app/cursor-byok/docs/
-   ssh jianyun-idc 'rsync -a --delete /root/app/cursor-byok/ /var/www/cursor-byok/'
-   ```
-
-`/root/app/cursor-byok` 是服务器上的原件，教程在它的 `docs/` 子目录里。nginx 的 worker 读不到 `/root` 下的文件，所以实际服务的是同步到 `/var/www/cursor-byok` 的副本，改完原件要同步一次。对应的 nginx 配置有两处：`/etc/nginx/sites-available/cursor-byok` 是 8089 端口的独立站点，`orca-agent` 里的 `location ^~ /cursor-byok/` 是 `agent.yichuxue.com` 下的路径。改 nginx 配置时先备份，`nginx -t` 通过后再 reload。
-
-截图用的是桌面端演示构建里的模拟数据。
-
-## OSS 上的结构
-
-```
+```text
 oss://cursor-byok/
-├── latest.json                               # macOS 更新清单；地址固定，每次不缓存
-├── portable-latest.json                      # Windows 更新清单；地址固定，每次不缓存
-└── <版本>/                                    # 发布后不再变化，长期缓存
+├── latest.json                               # macOS 更新清单（Cache-Control: no-cache）
+├── portable-latest.json                      # Windows 更新清单（Cache-Control: no-cache）
+└── <版本>/                                    # 版本化产物（public, max-age=31536000, immutable）
     ├── cursor-byok-<版本>-macos-aarch64.app.tar.gz
     ├── cursor-byok-<版本>-macos-aarch64.app.tar.gz.sig
     ├── cursor-byok-<版本>-macos-arm64.dmg
@@ -165,8 +178,7 @@ oss://cursor-byok/
     └── cursor-byok-<版本>-windows-x64-setup.exe
 ```
 
-## 注意
+## 注意事项
 
-- **已经发出去的文件不能换掉。** 客户端会长期缓存一个版本的文件，所以工具只在 OSS 上没有这个文件、或者内容和线上一模一样时才上传；内容不一样会拒绝。确实要换就升版本号，`--force` 只留给还没被任何人下载过的特殊情况。
-- **更新地址和公钥是构建时写进应用的。** 改动之后必须重新构建，并让已安装的客户端重装一次，之后的自动更新才走新地址。
-- Intel Mac 需要加 `MACOS_TARGET=x86_64-apple-darwin`，这条路径还没有实际跑过。
+- **已发布的版本文件不可篡改**：版本化产物带有长期不可变缓存头；若远端已存在同名文件且字节不一致，`release.py` 会直接拒绝上传。需修复内容时请递增版本号。
+- **更新渠道与公钥在发布时固化**：更换 `support/release/channel.json` 中的地址或公钥后，已安装的旧版客户端需手动覆盖安装一次才能切换到新更新源。

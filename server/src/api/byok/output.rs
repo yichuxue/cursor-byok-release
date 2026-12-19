@@ -1,125 +1,337 @@
 use std::{
-    collections::{BTreeMap, HashSet},
-    convert::Infallible,
+    borrow::Cow,
+    collections::{HashMap, HashSet},
+    ops::Range,
 };
 
-use axum::{
-    response::{
-        sse::{Event, KeepAlive, Sse},
-        IntoResponse, Response,
-    },
-    Json,
-};
-use futures_util::StreamExt;
+use axum::Json;
 use serde_json::{json, Value};
-use tokio_util::sync::CancellationToken;
 
 use crate::{
-    model::Usage,
-    provider::{FinishReason, ModelEvent, ProviderStream},
-    Error, Result,
+    calls::Execution,
+    model::{gemini, Usage},
+    provider::{FinishReason, ModelEvent},
+    Result,
 };
 
 use super::protocol::Protocol;
 
-#[derive(Default)]
+mod json;
+mod stream;
+pub(super) use stream::streamed;
+
+#[cfg(test)]
+mod tests;
+
+const MAX_BLOCKS: usize = 4096;
+const MAX_OUTPUT_BYTES: usize = 16 * 1024 * 1024;
+
 struct ToolOutput {
+    chat_index: usize,
     id: String,
     name: String,
-    arguments: String,
+    input: Value,
+}
+
+impl ToolOutput {
+    fn chat(&self, arguments: &str, output: &Output) -> Value {
+        let mut call = json!({"id":self.id,"type":"function",
+            "function":{"name":self.name,"arguments":arguments}});
+        if let Some(signature) = output.gemini_signatures.get(&self.id) {
+            call["extra_content"] = json!({"google":{"thought_signature":signature}});
+        }
+        call
+    }
 }
 
 #[derive(Default)]
-struct Output {
-    text: String,
-    thinking: String,
-    tools: BTreeMap<usize, ToolOutput>,
+struct Block {
+    tool: Option<ToolOutput>,
+    data: String,
+    closed: bool,
+    truncated: bool,
+}
+
+impl Block {
+    fn item_id(&self, id: &str, index: usize) -> String {
+        match &self.tool {
+            Some(tool) => format!("fc_{}", tool.id),
+            None if index == 0 => format!("msg_{id}"),
+            None => format!("msg_{id}_{index}"),
+        }
+    }
+
+    fn response_item(&self, id: &str, index: usize, complete: bool) -> Value {
+        let item_id = self.item_id(id, index);
+        let status = if !complete {
+            "in_progress"
+        } else if self.truncated {
+            "incomplete"
+        } else {
+            "completed"
+        };
+        if let Some(tool) = &self.tool {
+            let arguments = if complete { self.data.as_str() } else { "" };
+            return json!({"type":"function_call","id":item_id,"call_id":tool.id,
+                "name":tool.name,"arguments":arguments,"status":status});
+        }
+        let content = if complete {
+            json!([{"type":"output_text","text":self.data,"annotations":[]}])
+        } else {
+            json!([])
+        };
+        json!({"type":"message","id":item_id,"status":status,"role":"assistant","content":content})
+    }
+
+    fn message_block(&self, complete: bool) -> Value {
+        if let Some(tool) = &self.tool {
+            let mut block = json!({"type":"tool_use","id":tool.id,"name":tool.name,"input":{}});
+            if complete {
+                block["input"] = tool.input.clone();
+            }
+            block
+        } else {
+            let text = if complete { self.data.as_str() } else { "" };
+            json!({"type":"text","text":text})
+        }
+    }
+}
+
+#[derive(Default)]
+pub(super) struct Output {
+    json_object: bool,
+    blocks: Vec<Block>,
+    open_text: Option<usize>,
+    tools: HashMap<usize, usize>,
+    call_ids: HashSet<String>,
+    bytes: usize,
+    gemini_signatures: serde_json::Map<String, Value>,
     usage: Option<Usage>,
-    finish: Option<FinishReason>,
 }
 
 impl Output {
-    fn update(&mut self, event: &ModelEvent) {
-        match event {
-            ModelEvent::TextDelta(delta) => self.text.push_str(delta),
-            ModelEvent::ThinkingDelta(delta) => self.thinking.push_str(delta),
+    pub(super) fn for_request(model: &crate::model::ModelSpec) -> Self {
+        Self {
+            json_object: gemini::json_object(model),
+            ..Self::default()
+        }
+    }
+
+    fn reserve(&mut self, bytes: usize) -> Result<(), &'static str> {
+        if bytes > MAX_OUTPUT_BYTES - self.bytes {
+            return Err("projected output exceeds 16 MiB");
+        }
+        self.bytes += bytes;
+        Ok(())
+    }
+
+    fn start(&mut self, tool: Option<ToolOutput>) -> Result<usize, &'static str> {
+        let index = self.blocks.len();
+        if index >= MAX_BLOCKS {
+            return Err("projected output exceeds 4096 blocks");
+        }
+        if tool.is_none() {
+            if self.open_text.is_some() {
+                return Err("overlapping provider text blocks");
+            }
+            self.open_text = Some(index);
+        }
+        self.blocks.push(Block {
+            tool,
+            ..Block::default()
+        });
+        Ok(index)
+    }
+
+    fn open_tool(&self, source: usize) -> Result<usize, &'static str> {
+        self.tools
+            .get(&source)
+            .copied()
+            .filter(|index| !self.blocks[*index].closed)
+            .ok_or("provider tool call is not open")
+    }
+
+    fn update(
+        &mut self,
+        protocol: Protocol,
+        event: ModelEvent,
+    ) -> Result<Range<usize>, &'static str> {
+        let changed = match event {
+            ModelEvent::TextStart => self.start(None)?,
+            ModelEvent::TextDelta(delta) => {
+                let index = match self.open_text {
+                    Some(index) => index,
+                    None => self.start(None)?,
+                };
+                self.reserve(delta.len())?;
+                self.blocks[index].data.push_str(&delta);
+                index
+            }
+            ModelEvent::TextEnd => {
+                let Some(index) = self.open_text.take() else {
+                    return Ok(0..0);
+                };
+                if self.json_object {
+                    return Ok(0..0);
+                }
+                self.blocks[index].closed = true;
+                index
+            }
             ModelEvent::ToolCallStart {
                 index,
                 call_id,
                 name,
             } => {
-                self.tools.insert(
-                    *index,
-                    ToolOutput {
-                        id: call_id.clone(),
-                        name: name.clone(),
-                        arguments: String::new(),
-                    },
-                );
+                if self.json_object {
+                    return Err("unexpected tool in JSON object response");
+                }
+                self.reserve(call_id.len() + name.len())?;
+                if self.tools.contains_key(&index) || !self.call_ids.insert(call_id.clone()) {
+                    return Err("duplicate provider tool call");
+                }
+                let preceding_text = self.open_text.take();
+                if let Some(text) = preceding_text {
+                    self.blocks[text].closed = true;
+                }
+                let position = self.start(Some(ToolOutput {
+                    chat_index: self.tools.len(),
+                    id: call_id,
+                    name,
+                    input: Value::Null,
+                }))?;
+                self.tools.insert(index, position);
+                return Ok(preceding_text.unwrap_or(position)..position + 1);
             }
             ModelEvent::ToolCallArgumentsDelta { index, delta } => {
-                if let Some(tool) = self.tools.get_mut(index) {
-                    tool.arguments.push_str(delta);
-                }
+                let position = self.open_tool(index)?;
+                self.reserve(delta.len())?;
+                self.blocks[position].data.push_str(&delta);
+                position
             }
-            ModelEvent::Usage(usage) => self.usage = Some(*usage),
-            ModelEvent::Done(reason) => self.finish = Some(*reason),
-            _ => {}
-        }
+            ModelEvent::ToolCallEnd { index } => {
+                let position = self.open_tool(index)?;
+                self.blocks[position].closed = true;
+                position
+            }
+            ModelEvent::ProviderReplayState(state) => {
+                if let Some(signatures) = gemini::tools::signatures(&state) {
+                    if signatures.len() > MAX_BLOCKS {
+                        return Err("too many provider tool signatures");
+                    }
+                    for (id, signature) in signatures {
+                        let value = signature
+                            .as_str()
+                            .ok_or("invalid provider tool signature")?;
+                        self.reserve(id.len() + value.len())?;
+                    }
+                    self.gemini_signatures = signatures.clone();
+                }
+                return Ok(0..0);
+            }
+            ModelEvent::Usage(usage) if usage != Usage::default() => {
+                crate::calls::usage::merge_report(self.usage.get_or_insert_default(), usage);
+                return Ok(0..0);
+            }
+            ModelEvent::Done(reason) => {
+                if self.json_object {
+                    if reason == FinishReason::Length {
+                        if let Some(last) = self.blocks.last_mut() {
+                            last.truncated = true;
+                        }
+                    } else if reason != FinishReason::Stop || !json::valid_object(&self.text()) {
+                        return Err("provider did not return a complete JSON object");
+                    }
+                }
+                for block in &mut self.blocks {
+                    block.closed = true;
+                    if let (Protocol::Messages, Some(tool)) = (protocol, &mut block.tool) {
+                        tool.input = serde_json::from_str::<Value>(&block.data)
+                            .ok()
+                            .filter(Value::is_object)
+                            .ok_or("Messages tool input must be a JSON object")?;
+                    }
+                }
+                return Ok(0..self.blocks.len());
+            }
+            _ => return Ok(0..0),
+        };
+        Ok(changed..changed + 1)
     }
 
-    fn json(&self, protocol: Protocol, id: &str, model: &str) -> Value {
-        let usage = self.usage_json(protocol);
-        let finish = match self.finish.unwrap_or(FinishReason::Stop) {
-            FinishReason::Stop => "stop",
-            FinishReason::Length => "length",
-            FinishReason::ToolUse => "tool_calls",
+    fn text(&self) -> Cow<'_, str> {
+        let mut blocks = self.blocks.iter().filter(|block| block.tool.is_none());
+        let Some(first) = blocks.next() else {
+            return Cow::Borrowed("");
         };
+        let Some(second) = blocks.next() else {
+            return Cow::Borrowed(&first.data);
+        };
+        let mut text = String::with_capacity(self.bytes);
+        text.push_str(&first.data);
+        text.push_str(&second.data);
+        text.extend(blocks.map(|block| block.data.as_str()));
+        Cow::Owned(text)
+    }
+
+    fn json(&self, protocol: Protocol, id: &str, model: &str, reason: FinishReason) -> Value {
+        let usage = self.usage_json(protocol);
         match protocol {
-            Protocol::Chat => json!({"id":id,"object":"chat.completion","created":0,"model":model,
-                "choices":[{"index":0,"message":{"role":"assistant","content":self.text,
-                    "tool_calls":self.tools.values().map(|tool| json!({"id":tool.id,"type":"function",
-                        "function":{"name":tool.name,"arguments":tool.arguments}})).collect::<Vec<_>>()},"finish_reason":finish}],
-                "usage":usage}),
-            Protocol::Responses => {
-                let mut items = Vec::new();
-                if !self.text.is_empty() {
-                    items.push(json!({"id":format!("msg_{id}"),"type":"message","status":"completed",
-                    "role":"assistant","content":[{"type":"output_text","text":self.text,"annotations":[]}]}));
-                }
-                items.extend(self.tools.values().map(|tool| json!({"type":"function_call","id":format!("fc_{}",tool.id),
-                    "call_id":tool.id,"name":tool.name,"arguments":tool.arguments,"status":"completed"})));
-                json!({"id":id,"object":"response","created_at":0,"status":"completed","model":model,
-                    "output":items,"output_text":self.text,
+            Protocol::Chat => {
+                let calls = self
+                    .blocks
+                    .iter()
+                    .filter_map(|block| {
+                        block.tool.as_ref().map(|tool| tool.chat(&block.data, self))
+                    })
+                    .collect::<Vec<_>>();
+                json!({"id":id,"object":"chat.completion","created":0,"model":model,
+                    "choices":[{"index":0,"message":{"role":"assistant","content":self.text(),
+                        "tool_calls":calls},"finish_reason":chat_finish_reason(reason)}],
                     "usage":usage})
             }
-            Protocol::Messages => {
-                let mut content = Vec::new();
-                if !self.text.is_empty() {
-                    content.push(json!({"type":"text","text":self.text}));
+            Protocol::Responses => {
+                let items = self
+                    .blocks
+                    .iter()
+                    .enumerate()
+                    .map(|(index, block)| block.response_item(id, index, true))
+                    .collect::<Vec<_>>();
+                let mut response = json!({"id":id,"object":"response","created_at":0,"status":"completed","model":model,
+                    "output":items,"output_text":self.text(),
+                    "usage":usage});
+                if reason == FinishReason::Length {
+                    response["status"] = json!("incomplete");
+                    response["incomplete_details"] = json!({"reason":"max_output_tokens"});
                 }
-                content.extend(self.tools.values().map(|tool| {
-                    json!({"type":"tool_use","id":tool.id,"name":tool.name,
-                    "input":serde_json::from_str::<Value>(&tool.arguments).unwrap_or(json!({}))})
-                }));
+                response
+            }
+            Protocol::Messages => {
+                let content = self
+                    .blocks
+                    .iter()
+                    .map(|block| block.message_block(true))
+                    .collect::<Vec<_>>();
                 json!({"id":id,"type":"message","role":"assistant","model":model,"content":content,
-                    "stop_reason":if self.tools.is_empty() { match self.finish { Some(FinishReason::Length) => "max_tokens", _ => "end_turn" } } else { "tool_use" },
+                    "stop_reason":messages_stop_reason(reason),
                     "stop_sequence":null,"usage":usage})
             }
         }
     }
 
     fn usage_json(&self, protocol: Protocol) -> Value {
-        let usage = self.usage.unwrap_or_default();
-        let input = usage
-            .context_input_tokens
-            .or(usage.input_tokens)
-            .unwrap_or(0);
-        let output = usage.output_tokens.unwrap_or(0);
+        let Some(usage) = self.usage else {
+            return Value::Null;
+        };
+        let input = match (usage.cache_read_tokens, usage.cache_write_tokens) {
+            (None, None) => usage.context_input_tokens.or(usage.input_tokens),
+            _ => usage.context_input_tokens,
+        };
+        let output = usage.output_tokens;
+        let total = usage.total_tokens;
         match protocol {
             Protocol::Chat => {
                 let mut value = json!({"prompt_tokens":input,"completion_tokens":output,
-                    "total_tokens":usage.total_tokens.unwrap_or(input.saturating_add(output))});
+                    "total_tokens":total});
                 if let Some(cached) = usage.cache_read_tokens {
                     value["prompt_tokens_details"] = json!({"cached_tokens":cached});
                 }
@@ -130,7 +342,7 @@ impl Output {
             }
             Protocol::Responses => {
                 let mut value = json!({"input_tokens":input,"output_tokens":output,
-                    "total_tokens":usage.total_tokens.unwrap_or(input.saturating_add(output))});
+                    "total_tokens":total});
                 if let Some(cached) = usage.cache_read_tokens {
                     value["input_tokens_details"] = json!({"cached_tokens":cached});
                 }
@@ -140,14 +352,13 @@ impl Output {
                 value
             }
             Protocol::Messages => {
-                let uncached =
-                    usage
-                        .context_input_tokens
-                        .map_or(usage.input_tokens.unwrap_or(0), |total| {
-                            total
-                                .saturating_sub(usage.cache_read_tokens.unwrap_or(0))
-                                .saturating_sub(usage.cache_write_tokens.unwrap_or(0))
-                        });
+                let uncached = usage
+                    .context_input_tokens
+                    .map_or(usage.input_tokens, |total| {
+                        total
+                            .checked_sub(usage.cache_read_tokens.unwrap_or_default())?
+                            .checked_sub(usage.cache_write_tokens.unwrap_or_default())
+                    });
                 let mut value = json!({"input_tokens":uncached,"output_tokens":output});
                 if let Some(cached) = usage.cache_read_tokens {
                     value["cache_read_input_tokens"] = json!(cached);
@@ -163,282 +374,30 @@ impl Output {
 
 pub(super) async fn complete(
     protocol: Protocol,
-    mut stream: ProviderStream,
+    call: Execution,
     id: &str,
     model: &str,
+    mut output: Output,
 ) -> Result<Json<Value>> {
-    let mut output = Output::default();
-    while let Some(event) = stream.next().await {
-        output.update(&event?);
-    }
-    if output.finish.is_none() {
-        return Err(Error::Provider(
-            "model stream ended without completion".into(),
-        ));
-    }
-    Ok(Json(output.json(protocol, id, model)))
+    let completion = call
+        .run(|event| output.update(protocol, event).map(|_| ()))
+        .await?;
+    output.usage = completion.usage.or(output.usage);
+    Ok(Json(output.json(protocol, id, model, completion.reason)))
 }
 
-struct CancelOnDrop(CancellationToken);
-impl Drop for CancelOnDrop {
-    fn drop(&mut self) {
-        self.0.cancel();
+fn chat_finish_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "stop",
+        FinishReason::Length => "length",
+        FinishReason::ToolUse => "tool_calls",
     }
 }
 
-pub(super) fn streamed(
-    protocol: Protocol,
-    mut provider: ProviderStream,
-    cancellation: CancellationToken,
-    id: String,
-    model: String,
-) -> Response {
-    let events = async_stream::stream! {
-        let _cancel = CancelOnDrop(cancellation);
-        let mut output = Output::default();
-        if matches!(protocol, Protocol::Chat) {
-            yield Ok::<Event, Infallible>(Event::default().data(chat_chunk(&id, &model, json!({"role":"assistant"}), Value::Null).to_string()));
-        } else if matches!(protocol, Protocol::Responses) {
-            yield Ok(Event::default().event("response.created").data(json!({"type":"response.created","response":{"id":id,"status":"in_progress","model":model}}).to_string()));
-            yield Ok(Event::default().event("response.in_progress").data(json!({"type":"response.in_progress","response":{"id":id,"status":"in_progress","model":model}}).to_string()));
-        } else {
-            yield Ok(Event::default().event("message_start").data(json!({"type":"message_start","message":{"id":id,"type":"message","role":"assistant","model":model,"content":[],"usage":{"input_tokens":0,"output_tokens":0}}}).to_string()));
-        }
-        let mut text_started = false;
-        let mut text_closed = false;
-        let mut closed_tools = HashSet::new();
-        while let Some(result) = provider.next().await {
-            match result {
-                Ok(event) => {
-                    if matches!(event, ModelEvent::TextDelta(_)) && !text_started && !matches!(protocol, Protocol::Chat) {
-                        for (name, value) in stream_events(protocol, &ModelEvent::TextStart, &id, &model, &output, &mut text_started) {
-                            yield Ok(Event::default().event(name).data(value.to_string()));
-                        }
-                    }
-                    if matches!(event, ModelEvent::Done(_)) {
-                        if text_started && !text_closed {
-                            for (name, value) in stream_events(protocol, &ModelEvent::TextEnd, &id, &model, &output, &mut text_started) {
-                                yield Ok(Event::default().event(name).data(value.to_string()));
-                            }
-                        }
-                        for index in output.tools.keys().filter(|index| !closed_tools.contains(*index)).copied().collect::<Vec<_>>() {
-                            for (name, value) in stream_events(protocol, &ModelEvent::ToolCallEnd { index }, &id, &model, &output, &mut text_started) {
-                                yield Ok(Event::default().event(name).data(value.to_string()));
-                            }
-                        }
-                    }
-                    output.update(&event);
-                    for (name, value) in stream_events(protocol, &event, &id, &model, &output, &mut text_started) {
-                        yield Ok(Event::default().event(name).data(value.to_string()));
-                    }
-                    if matches!(event, ModelEvent::TextEnd | ModelEvent::Done(_)) {
-                        text_closed = true;
-                    }
-                    if let ModelEvent::ToolCallEnd { index } = event {
-                        closed_tools.insert(index);
-                    }
-                }
-                Err(error) => {
-                    yield Ok(Event::default().event("error").data(json!({"error":{"message":error.to_string(),"type":"upstream_error"}}).to_string()));
-                    return;
-                }
-            }
-        }
-        if output.finish.is_some() && matches!(protocol, Protocol::Chat) {
-            yield Ok(Event::default().data("[DONE]"));
-        }
-    };
-    Sse::new(events)
-        .keep_alive(KeepAlive::default())
-        .into_response()
-}
-
-fn chat_chunk(id: &str, model: &str, delta: Value, finish: Value) -> Value {
-    json!({"id":id,"object":"chat.completion.chunk","created":0,"model":model,
-        "choices":[{"index":0,"delta":delta,"finish_reason":finish}]})
-}
-
-fn stream_events(
-    protocol: Protocol,
-    event: &ModelEvent,
-    id: &str,
-    model: &str,
-    output: &Output,
-    text_started: &mut bool,
-) -> Vec<(&'static str, Value)> {
-    match protocol {
-        Protocol::Chat => match event {
-            ModelEvent::TextDelta(delta) => vec![(
-                "message",
-                chat_chunk(id, model, json!({"content":delta}), Value::Null),
-            )],
-            ModelEvent::ToolCallStart {
-                index,
-                call_id,
-                name,
-            } => vec![(
-                "message",
-                chat_chunk(
-                    id,
-                    model,
-                    json!({"tool_calls":[{"index":index,"id":call_id,"type":"function","function":{"name":name,"arguments":""}}]}),
-                    Value::Null,
-                ),
-            )],
-            ModelEvent::ToolCallArgumentsDelta { index, delta } => vec![(
-                "message",
-                chat_chunk(
-                    id,
-                    model,
-                    json!({"tool_calls":[{"index":index,"function":{"arguments":delta}}]}),
-                    Value::Null,
-                ),
-            )],
-            ModelEvent::Done(reason) => {
-                let finish = match reason {
-                    FinishReason::Stop => "stop",
-                    FinishReason::Length => "length",
-                    FinishReason::ToolUse => "tool_calls",
-                };
-                let mut events = vec![("message", chat_chunk(id, model, json!({}), json!(finish)))];
-                if output.usage.is_some() {
-                    events.push((
-                        "message",
-                        json!({"id":id,"object":"chat.completion.chunk","created":0,"model":model,
-                            "choices":[],"usage":output.usage_json(protocol)}),
-                    ));
-                }
-                events
-            }
-            _ => Vec::new(),
-        },
-        Protocol::Responses => match event {
-            ModelEvent::TextStart if !*text_started => {
-                *text_started = true;
-                vec![
-                    (
-                        "response.output_item.added",
-                        json!({"type":"response.output_item.added","output_index":0,"item":{"type":"message","id":format!("msg_{id}"),"status":"in_progress","role":"assistant","content":[]}}),
-                    ),
-                    (
-                        "response.content_part.added",
-                        json!({"type":"response.content_part.added","output_index":0,"content_index":0,"part":{"type":"output_text","text":"","annotations":[]}}),
-                    ),
-                ]
-            }
-            ModelEvent::TextDelta(delta) => vec![(
-                "response.output_text.delta",
-                json!({"type":"response.output_text.delta","delta":delta,"output_index":0,"content_index":0}),
-            )],
-            ModelEvent::TextEnd if *text_started => vec![
-                (
-                    "response.output_text.done",
-                    json!({"type":"response.output_text.done","text":output.text,"output_index":0,"content_index":0}),
-                ),
-                (
-                    "response.content_part.done",
-                    json!({"type":"response.content_part.done","output_index":0,"content_index":0,"part":{"type":"output_text","text":output.text,"annotations":[]}}),
-                ),
-                (
-                    "response.output_item.done",
-                    json!({"type":"response.output_item.done","output_index":0,"item":{"type":"message","id":format!("msg_{id}"),"status":"completed","role":"assistant","content":[{"type":"output_text","text":output.text,"annotations":[]}]}}),
-                ),
-            ],
-            ModelEvent::ToolCallStart {
-                index,
-                call_id,
-                name,
-            } => vec![(
-                "response.output_item.added",
-                json!({"type":"response.output_item.added","output_index":index + usize::from(*text_started),"item":{"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":name,"arguments":"","status":"in_progress"}}),
-            )],
-            ModelEvent::ToolCallArgumentsDelta { index, delta } => vec![(
-                "response.function_call_arguments.delta",
-                json!({"type":"response.function_call_arguments.delta","output_index":index + usize::from(*text_started),"delta":delta}),
-            )],
-            ModelEvent::ToolCallEnd { index } => {
-                let tool = output.tools.get(index);
-                let arguments = tool.map(|tool| tool.arguments.as_str()).unwrap_or_default();
-                let call_id = tool.map(|tool| tool.id.as_str()).unwrap_or_default();
-                vec![
-                    (
-                        "response.function_call_arguments.done",
-                        json!({"type":"response.function_call_arguments.done","output_index":index + usize::from(*text_started),"arguments":arguments}),
-                    ),
-                    (
-                        "response.output_item.done",
-                        json!({"type":"response.output_item.done","output_index":index + usize::from(*text_started),"item":{"type":"function_call","id":format!("fc_{call_id}"),"call_id":call_id,"name":tool.map(|tool| tool.name.as_str()).unwrap_or("tool"),"arguments":arguments,"status":"completed"}}),
-                    ),
-                ]
-            }
-            ModelEvent::Done(_) => vec![(
-                "response.completed",
-                json!({"type":"response.completed","response":output.json(protocol,id,model)}),
-            )],
-            _ => Vec::new(),
-        },
-        Protocol::Messages => match event {
-            ModelEvent::TextStart => {
-                if *text_started {
-                    Vec::new()
-                } else {
-                    *text_started = true;
-                    vec![(
-                        "content_block_start",
-                        json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}}),
-                    )]
-                }
-            }
-            ModelEvent::TextDelta(delta) => {
-                let mut events = Vec::new();
-                if !*text_started {
-                    *text_started = true;
-                    events.push(("content_block_start",json!({"type":"content_block_start","index":0,"content_block":{"type":"text","text":""}})));
-                }
-                events.push(("content_block_delta",json!({"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":delta}})));
-                events
-            }
-            ModelEvent::TextEnd => {
-                if *text_started {
-                    vec![(
-                        "content_block_stop",
-                        json!({"type":"content_block_stop","index":0}),
-                    )]
-                } else {
-                    Vec::new()
-                }
-            }
-            ModelEvent::ToolCallStart {
-                index,
-                call_id,
-                name,
-            } => vec![(
-                "content_block_start",
-                json!({"type":"content_block_start","index":index + usize::from(*text_started),"content_block":{"type":"tool_use","id":call_id,"name":name,"input":{}}}),
-            )],
-            ModelEvent::ToolCallArgumentsDelta { index, delta } => vec![(
-                "content_block_delta",
-                json!({"type":"content_block_delta","index":index + usize::from(*text_started),"delta":{"type":"input_json_delta","partial_json":delta}}),
-            )],
-            ModelEvent::ToolCallEnd { index } => vec![(
-                "content_block_stop",
-                json!({"type":"content_block_stop","index":index + usize::from(*text_started)}),
-            )],
-            ModelEvent::Done(reason) => {
-                let stop = match reason {
-                    FinishReason::Stop => "end_turn",
-                    FinishReason::Length => "max_tokens",
-                    FinishReason::ToolUse => "tool_use",
-                };
-                vec![
-                    (
-                        "message_delta",
-                        json!({"type":"message_delta","delta":{"stop_reason":stop,"stop_sequence":null},"usage":output.usage_json(protocol)}),
-                    ),
-                    ("message_stop", json!({"type":"message_stop"})),
-                ]
-            }
-            _ => Vec::new(),
-        },
+fn messages_stop_reason(reason: FinishReason) -> &'static str {
+    match reason {
+        FinishReason::Stop => "end_turn",
+        FinishReason::Length => "max_tokens",
+        FinishReason::ToolUse => "tool_use",
     }
 }

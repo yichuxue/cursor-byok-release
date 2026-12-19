@@ -1,9 +1,6 @@
 [workspace]
 members = [
     "server",
-    "apps/desktop",
-    "crates/semble-core",
-    "support/benchmarks/semble",
 ]
 resolver = "2"
 

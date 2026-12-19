@@ -1,0 +1,22 @@
+{
+  "name": "Cursor BYOK",
+  "id": "dev.cursorbyok.desktop",
+  "version": "2.0.3",
+  "build": 1,
+  "singleInstance": true,
+  "window": {
+    "title": "Cursor BYOK",
+    "defaultSize": { "width": 960, "height": 640 },
+    "minSize": { "width": 820, "height": 558 }
+  },
+  "dependencies": {
+    "cursor-byok-native": { "path": "ext/cursor-byok-native" }
+  },
+  "capabilities": {
+    "application": true,
+    "statusBar": true,
+    "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 }
+  },
+  "theme": "theme.json",
+  "locales": ["zh-CN", "en-US", "pt-BR"]
+}

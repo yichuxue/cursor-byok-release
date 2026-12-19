@@ -1,0 +1,10 @@
+{
+  "updater_endpoints": [
+    "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json"
+  ],
+  "updater_pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDI3MDc3MjlERDc3QzJGMTcKUldRWEwzelhuWElISjVEOVoxdTk3T25QNWJQeHg0QnNpcnltYTRnZ0pJM20rb0FGbzBXNXVGTHIK",
+  "bundle_resources": [
+    "LICENSE",
+    "THIRD-PARTY-LICENSES.md"
+  ]
+}

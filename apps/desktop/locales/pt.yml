@@ -1,0 +1,669 @@
+setup:
+  add: Adicione o primeiro modelo
+  addHint: Adicione um canal para o provedor e busque os modelos ou insira um ID manualmente. Salvar não envia um teste.
+  enable: Escolha um modelo
+  enableHint: Edite um canal, selecione um modelo e salve. Não é preciso definir um padrão para testar.
+  enableAction: Gerenciar canais
+  key: Informar chave de API do canal
+  keyHint: Edite o canal do modelo e informe uma chave de API antes de testar.
+  choose: Clique em Testar ao lado do modelo e confira o provedor antes de enviar. Não é preciso definir um padrão.
+  test: Teste um modelo
+  testHint: Escolha um modelo salvo e confira o teste. O envio exige sua confirmação e o provedor pode cobrar pela solicitação.
+  testAction: Ver opções de teste
+  scope: Teste uma resposta em texto, chamada de ferramenta ou imagem. Os testes verificam apenas o provedor; confie no certificado CA local nas Configurações do sistema antes de ativar a integração do Cursor.
+  trustCa: Abra %{page} para inicializar e confiar no certificado CA local e depois ative a integração do Cursor.
+  switchOn: Teste concluído. Ative “%{name}” na barra de status para usar os modelos habilitados no seletor do Cursor.
+  cursorReady: A integração do Cursor está ativa. Escolha os modelos habilitados diretamente no seletor do Cursor.
+  retry: Confira o registro antes de testar de novo. O provedor pode ter recebido a solicitação. Um novo teste exige confirmação.
+usage:
+  history: Ver chamadas por status
+  openStatus: "Ver as chamadas com o status %{status} nesta seleção (%{count})"
+  requests: Chamadas LLM
+  input: Tokens de entrada
+  output: Tokens de saída
+  reasoning: Tokens de raciocínio
+  cached: Leituras do cache
+  uncached: Entrada sem cache
+  cacheWrite: Gravação em cache
+  heatmap: Atividade nos últimos 365 dias
+  less: Menos
+  more: Mais
+  noData: Sem uso no período
+  total: Total de tokens
+  tokens: Uso de tokens
+  oneToken: "%{value} token"
+  manyTokens: "%{value} tokens"
+  prompt: Prompt %{value}
+  generated: Saída %{value}
+  hitRate: Acerto de cache
+  high: Alto
+  normal: Médio
+  read: Leitura de cache %{value}
+  results: "Sucessos: %{success} / Falhas: %{failed}"
+  otherResults: "Canceladas: %{cancelled} · Interrompidas: %{interrupted} · Em andamento: %{running}"
+  partial: "Chamadas sem entrada não armazenada em cache ou sem saída · %{count}"
+  unreported: Total indisponível
+  successRate: "%{value} de sucesso"
+  cost: Custo estimado
+  cacheCost: Cache %{value}
+  saving: Economia com cache %{value}
+  pricing: Preços na data da chamada
+  unpriced: Sem estimativa · %{count}
+  tokenHint: Cada chamada usa o total registrado, quando disponível. O provedor pode informar o total ou o gateway pode calculá-lo. Os componentes são contados à parte. — indica valor desconhecido e * indica soma parcial.
+  hitHint: Leitura do cache dividida pela soma da leitura do cache e da entrada sem cache. Só entram chamadas com ambos os dados (%{known}/%{total}). * indica cobertura parcial. Não há taxa se o denominador for zero.
+  callHint: Taxa de sucesso = sucessos / (sucessos + falhas). Clique para ver os registros.
+  costHint: A estimativa usa os preços locais vigentes em cada chamada. Chamadas sem preço ou dados de uso ficam de fora. Confira o valor cobrado na fatura do provedor.
+  viewAll: Ver chamadas desta seleção
+  openMetric: "Ver chamadas incluídas em %{metric} (%{included} de %{total})"
+  failed: Erro ao carregar o uso
+
+range:
+  hour: Última hora
+  today: Hoje
+  tenMinutes: Últimos 10 min
+  week: Última semana
+  month: Último mês
+  custom: Personalizar
+  start: Início
+  end: Fim
+  invalid: Insira um intervalo em ordem, no formato YYYY-MM-DD HH:mm, com até 365 dias.
+  apply: Aplicar
+  fourHours: Últimas 4 horas
+  day: Últimas 24 horas
+  models: Modelos (vazio inclui todos)
+
+log:
+  editScope: Datas e modelos
+  scopeHint: Deixe as duas datas em branco para filtrar todo o histórico por modelo. Ou informe os horários locais de início e fim, até 365 dias. O horário de término não é incluído.
+  scopeUnavailable: "Modelo indisponível · %{id}"
+  scopeChanged: Desmarque os modelos indisponíveis ou cancele para manter os filtros atuais.
+  selection: "%{start} a %{end} · %{models}"
+  historySelection: "Todo o histórico · %{models}"
+  allModels: Todos os modelos
+  clearScope: Limpar datas e modelos
+  metricIncluded: "Chamadas incluídas em %{metric}"
+  metricMissing: "Chamadas excluídas de %{metric}"
+  showMissing: Ver excluídas
+  showIncluded: Ver incluídas
+  clearMetric: Limpar filtro da métrica
+  showSend: "%{model} · %{host} · %{status}. Ver detalhes da chamada"
+  requested: Modelo solicitado
+  selectionReason: Seleção do modelo
+  runBinding: ID vinculado no handshake do Cursor
+  invocationModel: A inferência especificou o mesmo ID do handshake
+  clientAlias: Correspondência única do alias do handshake
+  publicName: Nome público único na API externa
+  testTarget: Modelo indicado para o teste
+  testTool: Modelo indicado para o teste de chamada de ferramenta
+  testImage: Teste de entrada de imagem
+  commitSetting: Configurações de commit do Git
+  reviewModel: Modelo especificado na solicitação de revisão
+  preparedRun: Modelo já vinculado pelo servidor neste turno
+  reported: Modelo informado
+  destination: Host de destino
+  http: Status HTTP
+  firstByte: Tempo até o 1º byte
+  firstText: Tempo até o 1º texto
+  finishReason: Motivo do término
+  finishStop: Fim normal
+  finishLength: Limite de saída atingido
+  finishToolUse: Chamada de ferramenta
+  totalTime: Duração total
+  requestParameters: Parâmetros da solicitação
+  requestParametersHint: Os parâmetros registrados podem diferir dos usados pelo provedor.
+  reasoningEffort: Esforço de raciocínio
+  fastMode: Modo rápido
+  contextWindow: Janela de contexto do gateway (tokens)
+  fastMarked: Com indicação
+  fastUnmarked: Sem indicação
+  details: Detalhes da chamada
+  close: Fechar
+  usage: Uso
+  reportedInput: Tokens de entrada informados
+  recordedTotal: Total registrado
+  overviewTotal: Total na visão geral
+  recordedTotalHint: A visão geral usa o total registrado. Ele pode ser informado pelo provedor ou calculado pelo gateway com base na entrada e na saída. A soma das partes pode diferir do total.
+  derivedTotalHint: Sem total registrado, a visão geral soma os valores conhecidos sem contar a entrada informada duas vezes.
+  partialTotalHint: "* indica uma soma parcial. — indica um valor desconhecido. A entrada informada não é contada duas vezes."
+  cacheSampleHint: A taxa de acerto exige valores de entrada sem cache e de leitura do cache. Se a soma for zero, a taxa não é calculada.
+  invalidInputHint: Os dados de entrada e cache são incompatíveis. A visão geral os exclui do detalhamento e mantém o total, se registrado.
+  attempts: Tentativas de envio
+  identifiers: IDs
+  callId: ID da chamada
+  sessionId: ID da sessão
+  openCall: Ver chamada
+  sessionHistory: Ver chamadas da sessão
+  noSessionId: Não foi registrado um ID de sessão separado.
+  selectAll: Selecionar tudo
+  identifierHint: Selecione um ID e use o comando Copiar do sistema.
+  selectedId: "%{label} selecionado. Pressione %{shortcut} para copiar."
+  export: Exportar JSON
+  exportTitle: Exportar metadados de chamadas
+  exportSave: Salvar exportação
+  exportHint: Exporta todas as páginas que correspondem aos filtros no momento do clique. Inclui metadados de chamadas e tentativas, com null para uso desconhecido. Exclui conteúdo, anexos, chaves, cabeçalhos e erros originais.
+  exportLimits: Até 100.000 chamadas, 100 tentativas por chamada, 64 MiB no total e 256 KiB por registro. Todas as omissões são contabilizadas.
+  exportRunning: Escolhendo um local ou exportando…
+  exportStopping: Cancelando exportação…
+  exportCancelled: Exportação cancelada. O arquivo de destino permanece inalterado.
+  exportFailed: A exportação falhou. O arquivo de destino permanece inalterado. Verifique o local e tente novamente.
+  exportCancelFailed: Não foi possível cancelar a exportação. Tente cancelar novamente.
+  exportDone: Foram salvas %{calls} chamadas e %{attempts} tentativas em %{file}.
+  exportPartial: Exportação truncada. Foram salvas %{calls} de %{total} chamadas e %{attempts} tentativas. Outras %{omitted} tentativas nas chamadas exportadas foram omitidas. Arquivo salvo como %{file}.
+  exportEmptyPartial: Exportação truncada. Das %{total} chamadas encontradas, nenhuma foi salva em %{file}.
+  exportReasonRecord: Um registro excede 256 KiB. A exportação parou antes dele. Consulte o histórico de solicitações.
+  exportReasonBytes: O arquivo ultrapassaria 64 MiB. Restrinja os filtros e exporte em lotes.
+  exportReasonCalls: Limite de 100.000 chamadas atingido. Restrinja os filtros e exporte em lotes.
+  exportReasonAttempts: São exportadas até 100 tentativas por chamada. Veja as demais no histórico de solicitações.
+  exportReasonUnknown: Motivo do corte desconhecido. Verifique o arquivo exportado.
+  exportDismiss: Fechar resultado da exportação
+  attemptNumber: "Tentativa %{number}"
+  attemptTimeline: Linha do tempo (hora local)
+  attemptCreated: Tentativa criada
+  attemptSent: Início do envio
+  attemptResponse: Resposta recebida
+  attemptFirstEvent: Primeiro evento
+  attemptFirstText: Primeiro texto
+  attemptFinished: Término
+  attemptBeforeSend: Falhou antes do envio
+  attemptCancelledBeforeSend: Cancelada antes do envio
+  attemptStarted: Envio iniciado, sem resposta registrada
+  attemptResponded: Resposta recebida, veja o resultado acima
+  attemptUnknown: Estado de envio desconhecido
+  attemptModelRevoked: Acesso ao modelo revogado
+  attemptConfiguration: Erro de configuração
+  attemptProvider: Erro do provedor ou de conexão
+  attemptStore: Erro de armazenamento local
+  attemptCapacity: O gateway local interrompeu a chamada ao atingir um limite de recursos, de tamanho da fila ou de tamanho de evento.
+  attemptInternal: Erro interno
+  attemptTimeout: Tempo limite da chamada excedido
+  attemptDetails: Modelo e resposta
+  attemptOutputLimit: Limite de saída solicitado (tokens)
+  attemptPlugin: Plugin
+  attemptUsage: Uso e custo estimado
+  attemptUnpriced: Faltam preços ou dados de uso para estimar o custo desta tentativa.
+  attemptsFailed: Não foi possível carregar as tentativas
+  attemptsLoading: Carregando tentativas de envio…
+  attemptsEmpty: Não há tentativas registradas. Isso não permite determinar se uma solicitação foi enviada.
+  attemptsOfficial: Os registros oficiais do Cursor não incluem tentativas de envio a modelos locais.
+  unpriced: Faltam o preço ou os dados de uso desta chamada.
+  callPrice: Estimativa local na hora da chamada. Confira a cobrança na fatura do provedor.
+  callRates: Preços na chamada · %{unit}
+  missingRates: Os preços desta chamada não foram registrados.
+  missingCostInput: Para estimar o custo, é preciso saber quantos tokens de entrada sem cache foram usados.
+  missingCostOutput: Para estimar o custo, é preciso saber quantos tokens de saída foram usados.
+  missingCostUsage: Para estimar o custo, é preciso saber quantos tokens de entrada sem cache e de saída foram usados.
+  officialCost: Os registros oficiais do Cursor não incluem uma estimativa local de custo.
+  costUnavailable: Não há estimativa de custo disponível para esta chamada.
+  sendState: Status do envio
+  beforeSend: A solicitação falhou antes de ser enviada ao provedor.
+  cancelledBeforeSend: A solicitação foi cancelada antes do envio ao provedor.
+  sendStarted: O envio começou, mas não há resposta registrada. O provedor pode ter recebido a solicitação.
+  responseReceived: O provedor respondeu. A resposta pode indicar um erro e não garante sucesso.
+  unknownSend: O registro não indica se a solicitação foi enviada ou se houve resposta.
+  retryBeforeSend: Corrija a configuração e tente novamente manualmente.
+  retryAfterCancellation: Se necessário, inicie uma nova chamada manualmente.
+  retryCheckProvider: Confirme com o provedor antes de tentar novamente; pode haver cobrança duplicada.
+  retryRunning: Aguarde a solicitação terminar; não a reenvie.
+  search: Modelo, origem, ID da chamada ou da sessão
+  searchMode: Modo de busca
+  searchAll: Todos os campos
+  searchCallId: ID exato da chamada
+  searchSessionId: ID exato da sessão
+  requireCallId: Digite o ID completo da chamada.
+  requireSessionId: Digite o ID completo da sessão.
+  all: Todas
+  running: Em andamento
+  completed: Concluídas
+  error: Com falha
+  cancelled: Canceladas
+  interrupted: Interrompidas
+  singleCompleted: Concluída
+  singleCancelled: Cancelada
+  singleInterrupted: Interrompida
+  empty: Nenhuma solicitação registrada
+  noResults: Nenhuma solicitação corresponde aos filtros
+  reset: Limpar todos os filtros
+  model: Modelo
+  time: Horário
+  duration: Duração
+  status: Status
+  range: "%{from}–%{to} de %{total}"
+  pageSize: Solicitações por página
+  perPage: "%{count} por página"
+  previous: Página anterior
+  next: Próxima página
+  loading: Carregando solicitações…
+  failed: Não foi possível carregar o histórico de solicitações
+  source: Origem
+  allSources: Todas as origens
+  modelTest: Teste de modelo
+  gitCommit: Commit do Git
+  agentReview: Revisão do agente
+  cursorInference: Inferência do Cursor
+  cursorEditor: Rota do editor Cursor
+
+models:
+  geminiLimit: A API externa aceita texto e imagens incorporadas para o Gemini. O Chat externo também aceita ferramentas de função e assinaturas de pensamento. Teste texto, chamadas de ferramenta e imagens separadamente. O Cursor Agent não é compatível.
+  search: Buscar modelos ou canais
+  searchHint: Modelo ou canal
+  clear: Limpar busca
+  reset: Limpar filtros
+  noResults: Nenhum modelo corresponde aos filtros
+  noDefault: Sem modelo padrão
+  history: Ver todas as solicitações
+  testHistory: Histórico de testes
+  test: Testar %{name}
+  dismiss: Fechar resultado do teste
+  empty: Nenhum modelo adicionado
+  name: Nome de exibição
+  model: ID do modelo
+  table: Modelos de %{name}
+  actions: Ações
+  protocol: Protocolo
+  url: URL do serviço
+  apiKey: Chave de API
+  cancel: Cancelar
+  save: Salvar
+  saving: Salvando…
+  defaultModel: Modelo padrão
+  setDefault: Definir padrão
+  clearDefault: "Remover padrão agora · %{name}"
+  savedKeyNote: O gerenciador de credenciais do sistema protege sua chave de API. Ela não será salva em texto simples.
+
+credentials:
+  unavailable: O gerenciador de credenciais do sistema está indisponível. Desbloqueie-o, verifique as permissões de acesso e tente novamente. As credenciais não serão salvas em texto simples.
+
+modelBatch:
+  action: Em lote
+  title: Ativar ou desativar modelos de canais
+  hint: Só os modelos marcados mudam. A ordem é mantida. Mudar o filtro limpa a seleção. Remova o padrão antes de desativá-lo.
+  enabled: Ativos · %{count}
+  disabled: Inativos · %{count}
+  all: Marcar resultados
+  clear: Limpar seleção
+  enable: Ativar selecionados
+  disable: Desativar selecionados
+  stale: Um canal ou o modelo padrão mudou. Cancele e reabra esta janela.
+  failed: Alterações não salvas. Tente novamente ou cancele e atualize a lista de modelos.
+
+modelOrder:
+  action: Ordenar
+  title: Ordem global dos modelos
+  hint: Inclui os modelos ativos de todos os canais. Salvar a ordem não altera o modelo padrão.
+  up: "Mover %{name} para cima"
+  down: "Mover %{name} para baixo"
+  save: Salvar ordem
+  failed: Não foi possível salvar a ordem. Tente novamente ou cancele e atualize os modelos.
+  stale: A lista ou a ordem dos modelos mudou. Cancele e abra esta janela novamente.
+
+modelTest:
+  details: Detalhes
+  title: Detalhes do teste do modelo
+  stableId: "ID do modelo: %{id}"
+  kind: Tipo de teste
+  text: Texto
+  tool: Chamada de ferramenta
+  toolTitle: Detalhes do teste de chamada de ferramenta
+  confirmTool: "Envie um único pedido de %{probe} ao provedor. O teste não executa a ferramenta nem verifica o Cursor Agent. Pode haver cobrança."
+  toolMetricsHint: "O modelo retornou %{probe}. O teste não executou a ferramenta nem verificou outras ferramentas ou o Cursor Agent. A média usa o tempo total."
+  toolStatus:
+    testing: Testando chamada de ferramenta…
+    stopping: Parando teste de ferramenta…
+    cancelled: Teste de ferramenta cancelado
+    ok: Teste de ferramenta bem-sucedido
+    failed: Falha no teste de ferramenta
+  image: Entrada de imagem
+  imageTitle: Detalhes do teste de entrada de imagem
+  confirmImage: Uma única solicitação envia ao provedor apenas um PNG com quatro blocos de cor gerado no dispositivo e uma pergunta fixa. O teste não lê seus arquivos nem verifica o Cursor Agent. Pode haver cobrança.
+  imageMetricsHint: A resposta foi a esperada apenas para este PNG gerado. Outras imagens e o Cursor Agent não foram testados. A média usa o tempo total.
+  imageStatus:
+    testing: Testando entrada de imagem…
+    stopping: Parando teste de imagem…
+    cancelled: Teste de imagem cancelado
+    ok: Teste de imagem bem-sucedido
+    failed: Falha no teste de imagem
+  firstEvent: Primeira resposta válida
+  throughput: Taxa média de saída
+  estimated: "%{value} (estimado)"
+  metricsHint: Só a resposta em texto foi verificada. Ferramentas, imagens, limite de contexto e Cursor Agent não foram testados. O raciocínio conta como resposta inicial. A média usa o tempo total.
+  cancelled: Solicitações já enviadas podem gerar cobranças e não podem ser desfeitas. Confira as tentativas de envio antes de repetir o teste.
+  close: Fechar
+
+pricing:
+  action: Preços
+  edit: "Preços do modelo · %{name}"
+  global: Preços globais
+  globalEdit: Definir preços globais
+  globalHint: Modelos sem preço próprio usam os preços globais, que começam nos valores padrão. “Personalizar” e “Não estimar” não mudam.
+  globalScope: Só afeta novas solicitações. Salvar preserva as estimativas anteriores e não envia solicitações ao modelo.
+  globalMissing: Os preços globais são desconhecidos. Preencha e salve os quatro preços.
+  globalLoading: Carregando preços globais…
+  globalLoadFailed: Não foi possível carregar os preços globais. Tente novamente.
+  globalSaveFailed: Não foi possível salvar os preços globais. Confira os valores e tente novamente.
+  inherit: Usar preços globais
+  unknown: Não estimar
+  custom: Personalizar
+  unit: USD por milhão de tokens
+  input: Entrada
+  output: Saída
+  cacheRead: Leitura de cache
+  cacheWrite: Gravação em cache
+  inheritHint: Se você não definir preços globais, valem os preços padrão. Se os preços globais ficarem indisponíveis, não haverá estimativa.
+  noGlobal: Os preços globais estão indisponíveis. Os custos deste modelo não são estimados.
+  unknownHint: Não estima os custos deste modelo, mesmo se houver preços globais. Isso não significa que o uso seja gratuito.
+  customHint: Preencha os quatro preços. Use 0 para itens gratuitos e ponto como separador decimal.
+  scope: Só afeta novas solicitações deste modelo neste canal. Salvar não altera estimativas anteriores nem envia solicitações.
+  invalid: Insira 0 ou um número positivo, como 0.25. Não use espaços, separadores de milhar nem expoentes.
+  loading: Carregando preços do modelo…
+  loadFailed: Não foi possível carregar os preços do modelo. Tente novamente.
+  saveFailed: Não foi possível salvar os preços do modelo. Confira os valores e tente novamente.
+
+limits:
+  action: Limites
+  edit: "Limites do modelo · %{name}"
+  context: Janela de contexto (tokens)
+  output: Saída máxima (tokens)
+  hint: Deixe o campo em branco para usar o comportamento padrão. Os parâmetros definidos explicitamente pelo cliente têm prioridade. Estas configurações não verificam os recursos do modelo.
+  scope: Só afeta novas solicitações deste modelo neste canal. Salvar não envia solicitações ao modelo.
+  invalid: Deixe o campo em branco ou digite um número inteiro de 1 a 2147483647 usando apenas os dígitos de 0 a 9.
+  exceeds: A saída máxima não pode exceder a janela de contexto.
+  loading: Carregando limites do modelo…
+  loadFailed: Não foi possível carregar os limites do modelo. Tente novamente.
+  saveFailed: Não foi possível salvar os limites do modelo. Tente novamente.
+  conflict: Verifique se há conflitos com as configurações antigas ou os parâmetros extras.
+  stale: As configurações do modelo mudaram. Cancele e reabra esta janela.
+
+channels:
+  create: Adicionar canal
+  edit: Editar canal
+  close: Fechar
+  saveFailed: Não foi possível salvar o canal. Verifique as configurações e tente novamente.
+  editNamed: Editar %{name}
+  table: Canais
+  title: Canal
+  serviceHost: Domínio do serviço
+  modelCountHeader: Modelos
+  operations: Ações
+  toggleNamed: Alternar modelos de %{name}
+  unassigned: Canal não associado
+  noEnabledModels: Nenhum modelo ativo
+  name: Nome do canal (opcional)
+  nameHint: Usa o domínio do serviço por padrão
+  invalidUrl: Insira uma URL HTTP ou HTTPS sem credenciais, parâmetros ou fragmento.
+  endpointUrl: Informe a URL base do serviço, não um endpoint completo de modelos ou inferência.
+  keyRequired: Informe uma chave de API.
+  keepKey: Deixe em branco para manter a chave de API atual
+  newKey: A URL ou o protocolo mudou. Informe a chave de API novamente.
+  rotateKey: Deixe em branco para manter a chave de API atual ou informe uma nova para substituí-la.
+  resetKeys: O endereço ou protocolo mudou. Informe a chave de API para este destino.
+  noKey: Nenhuma chave de API configurada para este canal. Edite o canal para adicionar uma.
+  stale: O canal mudou. Feche e reabra o editor para conferir o destinatário antes de continuar.
+  fetch: Buscar modelos
+  loading: Buscando…
+  fetchNote: Usa sua chave nesta URL para listar modelos, sem enviar conversas.
+  specs: Detalhes
+  specsNote: Declaração do provedor · Não verificada
+  specsHint: Apenas os dados desta consulta são exibidos. Os limites do modelo não serão alterados.
+  specsWindow: "Janela de contexto: %{tokens} tokens"
+  specsInput: "Entrada máxima: %{tokens} tokens"
+  specsOutput: "Saída máxima: %{tokens} tokens"
+  specsImageYes: "Entrada de imagens: Sim"
+  specsImageNo: "Entrada de imagens: Não"
+  start: Busque a lista e selecione os modelos para ativar no app.
+  failed: Falha ao buscar modelos. Confira a URL e a chave ou insira o ID manualmente.
+  empty: O canal não retornou modelos. Insira o ID manualmente.
+  models: Escolher modelos
+  selected: "Seleção: %{count}"
+  selectOne: Selecione pelo menos um modelo.
+  search: Buscar por ID do modelo
+  manual: Inserir ID
+  addId: Adicionar
+  pendingId: Pressione Enter ou clique em Adicionar para incluir este ID de modelo, ou limpe o campo antes de salvar.
+  disableNote: Desmarcar um modelo o desativa, mas mantém o histórico de solicitações.
+
+guide:
+  title: Guia de uso
+  connection: Encaminha solicitações de modelos personalizados do Cursor por um proxy HTTPS local em 127.0.0.1 com certificado CA local confiável e restaura os ajustes ao desativar.
+  model: Em %{page}, adicione um canal, salve e ative um modelo. O teste verifica apenas a conexão com o provedor e pode gerar cobranças. Confira o destino antes de enviar.
+  proxy: Em %{page}, inicialize o certificado CA local e confie nele no chaveiro ou repositório do sistema; em seguida, ative “%{toggle}” na barra de status.
+  useInCursor: Escolha o modelo no Cursor e confira as chamadas
+  history: Escolha um modelo habilitado no seletor do Cursor para conversar ou usar o Agent e confira tentativas de envio, uso de tokens e custo estimado em %{page}.
+  close: Fechar
+
+nav:
+  development: Dev · Base separada
+  default: Padrão
+  unset: Não definido
+  overview: Visão geral
+  models: Modelos
+  calls: Registro de solicitações
+  settings: Configurações do sistema
+  scrollbar: "Barra de rolagem: %{name}"
+  open: Abrir Cursor BYOK
+  refresh: Atualizar
+  loading: Iniciando o gateway…
+  databaseError: Não foi possível ler ou atualizar o banco de dados local. Nenhum banco vazio foi usado no lugar dele. Feche outras instâncias do Cursor BYOK, verifique o espaço livre e tente novamente.
+  error: Falha na operação. Verifique as configurações e tente novamente.
+  retry: Tentar novamente
+  quit: Sair
+
+diagnostics:
+  title: Diagnóstico local
+  scope: Salva versões, estado de execução, resumo da estrutura do banco e contagens de chamadas, tentativas de envio e categorias de erro das últimas 24 horas.
+  privacy: Gera um arquivo JSON local sem envio automático. Não lê chaves, conteúdo, anexos, cabeçalhos ou logs brutos. Não inclui endereços de serviço, nomes de modelos ou identificadores de sessões e chamadas.
+  limits: As amostras de latência abrangem até as últimas 5.000 chamadas personalizadas encerradas e incluem o tempo da rede e do provedor. CPU, memória, interação da interface e estabilidade de 72 horas não foram medidas.
+  generate: Salvar relatório de diagnóstico
+  saveTitle: Salvar relatório de diagnóstico local
+  save: Salvar relatório
+  cancel: Cancelar diagnóstico
+  running: Escolhendo um local ou gerando diagnóstico…
+  stopping: Cancelando diagnóstico…
+  completed: Relatório de diagnóstico salvo em %{file}. Revise o conteúdo antes de compartilhar.
+  cancelled: Diagnóstico cancelado. O arquivo de destino permanece inalterado.
+  failed: Não foi possível gerar o diagnóstico. O arquivo de destino permanece inalterado. Verifique se o gateway foi iniciado e se o local permite gravação e tente novamente.
+  cancelFailed: Não foi possível cancelar o diagnóstico. Tente cancelar novamente.
+
+storage:
+  title: Limpeza de estatísticas por período
+  readOnly: A prévia é somente leitura. Confirme a limpeza separadamente em até 120 segundos. Se a prévia expirar ou o escopo mudar, gere outra prévia.
+  scope: Escopo da prévia de limpeza
+  details: Apenas conteúdo detalhado
+  all: Todos os registros estatísticos
+  range: Período da prévia
+  entireHistory: Todo o histórico
+  olderThan: "Há %{days} dias"
+  before: "Registros principais criados antes de %{time}, sem incluir esse instante."
+  preview: Ver impacto
+  cancel: Cancelar prévia
+  running: Consultando impacto no armazenamento…
+  stopping: Cancelando prévia…
+  completed: Prévia somente leitura concluída. Nenhum dado foi excluído.
+  cancelled: Prévia cancelada. Os dados permanecem inalterados.
+  failed: Não foi possível consultar o impacto. Os dados permanecem inalterados. Verifique se o gateway iniciou e tente novamente.
+  cancelFailed: Não foi possível cancelar a prévia. Tente cancelar novamente.
+  cleanup: Revisar limpeza
+  confirmCleanup: Excluir permanentemente
+  back: Cancelar
+  cleaning: Limpando…
+  cleaned: Limpeza concluída para os registros da prévia.
+  cleanupFailed: Não foi possível confirmar o resultado da limpeza. Gere outra prévia. A limpeza não será repetida automaticamente.
+  stale: A prévia expirou ou os dados mudaram. Gere outra prévia.
+  noRecords: Não há registros para limpar neste período.
+  activeBlocked: Este período inclui registros ativos. Aguarde o fim das solicitações e gere outra prévia.
+  pastOnly: Todo o histórico permite apenas a prévia. Para limpar registros, escolha uma data de corte de 30, 90 ou 365 dias atrás.
+  confirmHint: Os registros afetados na prévia serão excluídos permanentemente. Não é possível desfazer a ação. As configurações e as conversas do Cursor não mudam. A limpeza pode não liberar espaço em disco.
+  matched: "%{calls} chamadas correspondentes · %{traces} rastreamentos correspondentes"
+  calls: Registros de chamadas
+  attempts: Tentativas de envio
+  requests: Registros de corpos de requisição
+  responseChunks: Blocos de resposta
+  traces: Registros de rastreamento
+  artifacts: Referências de anexos de rastreamento
+  blobs: Objetos de conteúdo
+  logicalBytes: "%{bytes} bytes de conteúdo lógico"
+  shared: "Itens mantidos (%{count}) · Anexos de versões anteriores e dados compartilhados, vinculados ou com outros usos"
+  active: "%{calls} chamadas ativas · %{attempts} tentativas ativas · %{traces} rastreamentos ativos correspondem ao filtro e continuam incluídos na prévia."
+  snapshot: Os resultados usam um único retrato somente leitura. Novas chamadas podem alterar o impacto. Consulte novamente quando necessário.
+  bytesHint: Os bytes lógicos incluem corpos de requisição, blocos de resposta e objetos de conteúdo removíveis. Cabeçalhos e metadados ficam excluídos. Isso não mede o espaço recuperável em disco.
+
+backups:
+  title: Backups de atualização do banco de dados
+  show: Ver lista de backups
+  hide: Ocultar lista
+  notice: A lista inclui apenas arquivos com nomes no padrão de backup de atualização. O conteúdo e a possibilidade de restauração não foram verificados. Backups antigos podem conter dados sensíveis.
+  time: Data e hora no nome (UTC)
+  version: Versão do banco antes da atualização
+  size: Tamanho do arquivo (bytes)
+  loading: Carregando lista de backups…
+  empty: Nenhum backup de atualização com nome correspondente.
+  failed: Não foi possível ler a lista de backups. Verifique o acesso à pasta de backups e tente novamente.
+  limit: O limite de busca de backups foi excedido. A lista completa está indisponível.
+
+commit:
+  title: Mensagens de commit do Git
+  edit: Configurar
+  scope: Configure o modelo, o prompt e o limite de diff usados pelo botão nativo de mensagem de commit do Cursor sem alterar o modelo padrão.
+  disclosure: Com a integração do Cursor ativa e um modelo selecionado, o botão de mensagem de commit do Cursor envia o prompt, o diff e commits recentes ao provedor desse modelo. Pode haver cobrança.
+  model: Modelo para mensagens de commit
+  disabled: Desativado · Sem encaminhamento ao Cursor
+  missing: Modelo indisponível. Escolha outro modelo ou desative a geração.
+  prompt: Prompt da mensagem de commit
+  builtIn: "Prompt integrado · %{language}"
+  reset: "Usar prompt integrado · %{language}"
+  promptInvalid: Digite até 64 KiB de texto ou limpe o campo para usar o prompt integrado.
+  limit: Limite de caracteres das alterações
+  limitHint: De 1.000 a 40.000 caracteres Unicode no total (padrão de 40.000), até 16.000 por bloco.
+  limitInvalid: Digite um número inteiro de 1.000 a 40.000.
+  loading: Carregando configurações de commit…
+  loadFailed: Não foi possível carregar as configurações de commit. Tente novamente.
+  saveFailed: Não foi possível salvar as configurações de commit. Verifique o modelo e tente novamente.
+
+recording:
+  title: Registro detalhado
+  loading: Verificando o registro detalhado…
+  enabled: O registro detalhado está ativo. O gateway pode salvar localmente o conteúdo das solicitações e respostas e rastrear solicitações ao serviço oficial do Cursor.
+  disabled: O registro detalhado está desativado. O gateway ainda registra o status e o uso conhecido das chamadas a modelos locais. Não cria novos rastreamentos de solicitações ao serviço oficial do Cursor.
+  history: Registros antigos podem conter o conteúdo de solicitações e respostas. Selecione “%{preview}” em Armazenamento para conferir o alcance da limpeza.
+  disable: Desativar registro detalhado
+  question: Desativar o registro detalhado?
+  impact: O gateway deixará de salvar o conteúdo de novas solicitações e respostas e de rastrear novas solicitações ao serviço oficial do Cursor. Ainda registrará o status e o uso conhecido das chamadas a modelos locais. Chamadas em andamento mantêm a configuração original. O histórico será preservado.
+  confirm: Desativar
+  saving: Desativando o registro detalhado e verificando o resultado…
+  loadFailed: Não foi possível consultar o registro detalhado. Tente novamente.
+  saveFailed: Não foi possível confirmar a desativação do registro detalhado. Uma nova tentativa apenas consulta a configuração atual.
+
+external:
+  title: API externa
+  inactive: Desativada
+  running: Em execução
+  starting: Iniciando…
+  stopping: Parando…
+  failed: Erro
+  scope: Apenas para aplicativos locais (127.0.0.1). Funciona independentemente da integração do Cursor.
+  routes: "Modelos /models · Chat /chat/completions · Responses /responses · Messages /messages · Authorization: Bearer <chave>"
+  open: Iniciar…
+  configure: Configurar
+  stop: Parar
+  select: Selecionar endereço
+  shortcut: "Pressione %{shortcut} para copiar o endereço"
+  startQuestion: Iniciar a API externa local?
+  configureQuestion: Configurar API externa local
+  disclosure: A API escuta apenas em 127.0.0.1. Qualquer aplicativo local com a chave pode usar todos os modelos públicos. Pode haver cobrança.
+  port: Porta (opcional)
+  automatic: Automática
+  portHint: Deixe em branco para seleção automática ou informe 1024–65535. Se a porta estiver em uso, a API não usará outra.
+  key: Chave de acesso exclusiva
+  keepKey: Em branco, mantém a chave salva
+  keyHint: Gere uma chave aleatória de 32 a 128 caracteres usando apenas A–Z, a–z, 0–9, sublinhados e hífens. Nunca use a chave de um provedor.
+  keepKeyHint: Deixe em branco para manter a chave salva nas credenciais do sistema ou digite uma nova chave de 32 a 128 caracteres (A–Z, a–z, 0–9, _, -) para trocá-la.
+  lifetime: A porta e o início automático são salvos localmente, e a chave fica nas credenciais do sistema. Parar desativa o início automático mantendo a porta e a chave salvas.
+  confirmStart: Iniciar API
+  confirmConfigure: Salvar e iniciar
+  portUnavailable: Porta indisponível. Escolha outra porta ou deixe o campo em branco.
+  invalid: Configuração inválida. Verifique a porta e digite novamente a chave de acesso exclusiva.
+  startFailed: Não foi possível confirmar a inicialização. Confira o status da API antes de tentar novamente.
+  stopFailed: Não foi possível confirmar a parada. A API ainda pode estar em execução. Confira o status antes de tentar novamente.
+  expired: O status da API mudou. Feche esta janela de confirmação e confira o status atual antes de confirmar novamente.
+
+cursorProxy:
+  title: Integração do Cursor
+  caReady: CA confiável
+  caUntrusted: CA não confiável
+  caMissing: CA ausente
+  caInvalid: CA inválida
+  initializeCa: Inicializar certificado
+  missingHint: Inicialize e confie no certificado CA local para ativar a integração do Cursor na barra de status.
+  invalidHint: O certificado CA local é inválido. Inicialize-o novamente e confie nele no sistema.
+  untrustedHint: Certificado gerado, mas ainda não confiável no sistema. Execute o comando abaixo no terminal e atualize.
+  readyOffHint: O certificado CA local é confiável. Ative o botão na barra de status para iniciar o proxy local e aplicar os ajustes do Cursor.
+  readyOnHint: Proxy local ativo. Escolha os modelos habilitados diretamente no seletor do Cursor.
+  requireTrust: Inicialize e confie no certificado CA local antes de ativar a integração do Cursor.
+  selectCommand: Selecionar comando
+  commandShortcut: "Pressione %{shortcut} para copiar o comando"
+  proxyUrl: Proxy local
+  settingsApplied: Ajustes do Cursor aplicados
+  settingsPending: Ajustes do Cursor não aplicados
+
+preflight:
+  scope: Verificação local · Não envia solicitações nem verifica a conexão com o Cursor Agent
+  supported: O gateway aceita este protocolo para solicitações do Agent
+  unsupported: O gateway não aceita este protocolo para solicitações do Agent
+  enabled: Chave de API salva · não verificada
+  blocked: Nenhuma chave de API configurada para este canal
+  unknown: Status da chave de API do canal desconhecido
+
+settings:
+  launchAtLogin: Iniciar ao fazer login
+  startup: Ao iniciar
+  startupWindow: Mostrar janela
+  startupBackground: Em segundo plano
+  startupHint: Vale para a próxima inicialização manual ou ao fazer login. Para mostrar a janela, use a bandeja ou abra o aplicativo novamente.
+  startupWriteFailed: Não foi possível salvar a opção de inicialização. Tente novamente.
+  loginDevelopment: Use o aplicativo instalado para gerenciar os itens de início de sessão.
+  loginPending: Verifique os itens de início de sessão nas configurações do sistema e atualize. Parar de aguardar não cancela a solicitação.
+  loginDismiss: Parar de aguardar
+  loginFailed: Não foi possível confirmar o início automático. Verifique as configurações do sistema e atualize.
+  loginSaving: Atualizando o início automático…
+  loginLoading: Verificando o início automático…
+  preferenceReadFailed: Não foi possível carregar esta preferência.
+  preferenceWriteFailed: A alteração foi aplicada temporariamente, mas não foi possível salvá-la.
+  saveDialogHint: Enquanto a janela de salvamento do sistema estiver aberta, use o botão Cancelar dessa janela. Outra operação do mesmo tipo poderá iniciar após fechá-la.
+  storage: Armazenamento
+  independent: Esta versão usa um banco de dados separado e não sincroniza dados com o app instalado.
+  installed: O aplicativo instalado mantém o banco de dados existente e faz uma cópia de segurança antes de atualizá-lo.
+  records: "%{calls} chamadas · %{traces} rastreamentos"
+  language: Idioma da interface
+  system: Seguir o sistema
+  localInference: Integração do Cursor
+  disableUnsaved: Não foi possível salvar a desativação. A inferência local pode voltar a ser ativada após reiniciar.
+  retryDisable: Tentar desativar novamente
+  editor: Editor
+  disabled: Desativado
+  trustRequired: Confiar na CA
+  pendingVerification: Aguardando
+  connected: Conectado
+  trustRequiredHint: O certificado CA local ainda não é confiável. Inicialize e confie nele nas Configurações do sistema.
+  pendingVerificationHint: O proxy local está pronto e aguardando a primeira solicitação do Cursor.
+  connectedHint: Solicitações do Cursor foram verificadas pelo proxy local.
+  unsupportedMode: Este modo não oferece suporte à inferência local.
+  cursorRunning: Cursor em execução
+  cursorStopped: Cursor não está em execução
+  cursorMultiple: Várias instâncias do Cursor
+  inferenceScope: Inicia o proxy HTTPS local e aplica os ajustes do Cursor para encaminhar os modelos selecionados aos seus canais. Desativar restaura os ajustes.
+  privacy: O registro de solicitações pode exibir metadados como o destino e os IDs da chamada e da sessão. Não exibe o corpo das solicitações nem as chaves de API.
+  theme: Aparência
+  light: Claro
+  dark: Escuro
+  version: Versão do aplicativo
+  test: Testar
+  chooseDefault: Escolha um modelo padrão em Modelos para testá-lo aqui.
+  confirm: O teste envia uma única solicitação ao provedor, só com texto fixo. Pode haver cobrança.
+  unknownRecipient: Não foi possível confirmar o destino do teste. Confira as configurações do provedor do modelo antes de enviar.
+  testing: Testando…
+  stop: Parar teste
+  stopping: Parando…
+  cancelled: Teste cancelado
+  cancel: Cancelar
+  ok: Teste bem-sucedido
+  failed: Falha no teste
+  send: Confirmar envio

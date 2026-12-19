@@ -1,148 +1,126 @@
 //! External OpenAI and Anthropic compatible API.
+mod access;
+mod capabilities;
 mod direct;
 mod models;
 mod output;
+mod projection;
 mod protocol;
 
 use std::sync::Arc;
 
 use axum::{
-    extract::State,
-    http::{header, HeaderMap, StatusCode},
+    extract::{Request, State},
+    http::{HeaderMap, StatusCode},
     response::{IntoResponse, Response},
     routing::{get, post},
-    Json, Router,
+    Extension, Json, Router,
 };
 use serde_json::{json, Value};
 use tokio_util::sync::CancellationToken;
 
-use crate::{
-    model::ModelInvocation, plugin::PluginRegistry, provider::Provider, store::Store, Error,
-};
+use crate::{calls::external, provider::Provider, store::Store, Error};
 
-use self::protocol::Protocol;
+use self::{access::Access, protocol::Protocol};
+pub(crate) use access::LocalAccess;
 pub use direct::NativeForwarder;
 
 #[derive(Clone)]
 struct ApiState {
     store: Store,
-    plugins: PluginRegistry,
     provider: Arc<dyn Provider>,
     native: Option<NativeForwarder>,
+    shutdown: CancellationToken,
+    access: Access,
 }
 
 pub fn router(
     store: Store,
-    plugins: PluginRegistry,
     provider: Arc<dyn Provider>,
     native: Option<NativeForwarder>,
+    shutdown: CancellationToken,
 ) -> Router {
+    routes(ApiState {
+        store,
+        provider,
+        native,
+        shutdown,
+        access: Access::Stored,
+    })
+}
+
+pub(crate) fn desktop_router(
+    store: Store,
+    provider: Arc<dyn Provider>,
+    native: NativeForwarder,
+    shutdown: CancellationToken,
+    access: LocalAccess,
+) -> Router {
+    routes(ApiState {
+        store,
+        provider,
+        native: Some(native),
+        shutdown,
+        access: Access::Local(access),
+    })
+}
+
+fn routes(state: ApiState) -> Router {
+    let endpoint = |protocol| post(invoke).layer(Extension(protocol));
     Router::new()
         .route("/byok/v1/models", get(list_models))
-        .route("/byok/v1/chat/completions", post(chat))
-        .route("/byok/v1/responses", post(responses))
-        .route("/byok/v1/messages", post(messages))
-        .with_state(ApiState {
-            store,
-            plugins,
-            provider,
-            native,
-        })
+        .route("/byok/v1/chat/completions", endpoint(Protocol::Chat))
+        .route("/byok/v1/responses", endpoint(Protocol::Responses))
+        .route("/byok/v1/messages", endpoint(Protocol::Messages))
+        .with_state(state)
 }
 
 fn api_error(status: StatusCode, message: impl std::fmt::Display) -> Response {
     (status, Json(json!({"error":{"message":message.to_string(),"type":if status.is_client_error() { "invalid_request_error" } else { "server_error" }}}))).into_response()
 }
 
-async fn authorized(
-    state: &ApiState,
-    headers: &HeaderMap,
-) -> std::result::Result<(), Box<Response>> {
-    let settings = state
-        .store
-        .external_api_settings()
-        .await
-        .map_err(|error| Box::new(api_error(StatusCode::INTERNAL_SERVER_ERROR, error)))?;
-    if !settings.enabled {
-        return Err(Box::new(api_error(
-            StatusCode::FORBIDDEN,
-            "external API is disabled",
-        )));
-    }
-    let supplied = headers
-        .get(header::AUTHORIZATION)
-        .and_then(|value| value.to_str().ok())
-        .and_then(|value| value.strip_prefix("Bearer "))
-        .or_else(|| {
-            headers
-                .get("x-api-key")
-                .and_then(|value| value.to_str().ok())
-        })
-        .unwrap_or_default();
-    if supplied.is_empty() || !constant_time_eq(supplied.as_bytes(), settings.api_key.as_bytes()) {
-        return Err(Box::new(api_error(
-            StatusCode::UNAUTHORIZED,
-            "invalid API key",
-        )));
-    }
-    Ok(())
-}
-
-fn constant_time_eq(left: &[u8], right: &[u8]) -> bool {
-    if left.len() != right.len() {
-        return false;
-    }
-    let difference = left
-        .iter()
-        .zip(right)
-        .fold(0_u8, |difference, (left, right)| {
-            difference | (left ^ right)
-        });
-    difference == 0
-}
-
 async fn list_models(State(state): State<ApiState>, headers: HeaderMap) -> Response {
-    if let Err(error) = authorized(&state, &headers).await {
+    if let Err(error) = state.authorize(&headers).await {
         return *error;
     }
-    match models::list(&state.store, &state.plugins).await {
-        Ok(models) => Json(models::response(&models)).into_response(),
+    match models::list(&state.store, None).await {
+        Ok((models, _)) => Json(models::response(&models, state.local())).into_response(),
+        Err(_) if state.local() => api_error(StatusCode::CONFLICT, "model catalog unavailable"),
         Err(error) => api_error(StatusCode::CONFLICT, error),
     }
 }
 
-async fn chat(
+async fn invoke(
     State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
+    Extension(protocol): Extension<Protocol>,
+    request: Request,
 ) -> Response {
-    generate(state, headers, body, Protocol::Chat).await
-}
-
-async fn responses(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    generate(state, headers, body, Protocol::Responses).await
-}
-
-async fn messages(
-    State(state): State<ApiState>,
-    headers: HeaderMap,
-    Json(body): Json<Value>,
-) -> Response {
-    generate(state, headers, body, Protocol::Messages).await
+    let (headers, body, permit) = match state.accept(request).await {
+        Ok(input) => input,
+        Err(response) => return *response,
+    };
+    let response = generate(state, headers, body, protocol).await;
+    match permit {
+        Some(permit) => access::hold(permit, response),
+        None => response,
+    }
 }
 
 async fn generate(
     state: ApiState,
     headers: HeaderMap,
-    body: Value,
+    mut body: Value,
     protocol: Protocol,
 ) -> Response {
-    if let Err(error) = authorized(&state, &headers).await {
-        return *error;
+    let local = state.local();
+    if local
+        && matches!(protocol, Protocol::Responses)
+        && body.get("background").is_some_and(|value| value != false)
+    {
+        return api_error(
+            StatusCode::BAD_REQUEST,
+            "background responses cannot be tracked or cancelled by this listener",
+        );
     }
     let Some(public_model_id) = body
         .get("model")
@@ -151,49 +129,79 @@ async fn generate(
     else {
         return api_error(StatusCode::BAD_REQUEST, "model is required");
     };
-    let models = match models::list(&state.store, &state.plugins).await {
-        Ok(models) => models,
+    let (models, binding) = match models::list(&state.store, Some(public_model_id)).await {
+        Ok(catalog) => catalog,
+        Err(_) if local => return api_error(StatusCode::CONFLICT, "model catalog unavailable"),
         Err(error) => return api_error(StatusCode::CONFLICT, error),
     };
-    let Some(model) = models
-        .iter()
-        .find(|model| model.public_id == public_model_id)
-    else {
+    if models.len() > 1 {
+        return api_error(
+            StatusCode::CONFLICT,
+            "ambiguous public model name; assign distinct provider names before sending",
+        );
+    }
+    let Some(model) = models.into_iter().next().filter(|model| model.selected) else {
         return api_error(StatusCode::NOT_FOUND, "model not found");
     };
-    if let Some(native) = &state.native {
-        match state.store.model(&model.internal_id).await {
-            Ok(Some(config)) if protocol.provider_type() == config.provider_type() => {
-                return match native.forward(protocol, &headers, body, &config).await {
-                    Ok(response) => response,
-                    Err(error) => api_error(StatusCode::BAD_GATEWAY, error),
-                };
-            }
-            Ok(_) => {}
-            Err(error) => return api_error(StatusCode::INTERNAL_SERVER_ERROR, error),
+    if local && !model.granted {
+        return api_error(StatusCode::FORBIDDEN, Error::ModelRevoked);
+    }
+    if state.shutdown.is_cancelled() {
+        return api_error(StatusCode::SERVICE_UNAVAILABLE, Error::Cancelled);
+    }
+    if let (Some(native), Some(binding)) = (&state.native, &binding) {
+        if protocol.provider_type() == binding.config.provider_type() {
+            return match native
+                .forward(protocol, &headers, body, binding, state.shutdown)
+                .await
+            {
+                Ok(response) if local => access::local_response(response),
+                Ok(response) => response,
+                Err(Error::Cancelled) => {
+                    api_error(StatusCode::SERVICE_UNAVAILABLE, Error::Cancelled)
+                }
+                Err(Error::ModelRevoked) => api_error(StatusCode::FORBIDDEN, Error::ModelRevoked),
+                Err(_) if local => api_error(StatusCode::BAD_GATEWAY, "model request failed"),
+                Err(error) => api_error(StatusCode::BAD_GATEWAY, error),
+            };
         }
     }
-    let parsed = match protocol::parse(protocol, &body) {
+    if local && matches!(protocol, Protocol::Responses) {
+        if let Some(fields) = body.as_object_mut() {
+            fields.remove("background");
+        }
+    }
+    let target = binding
+        .as_ref()
+        .map(|binding| binding.config.provider_type());
+    let parsed = match target {
+        Some(crate::model::ProviderType::Gemini) => capabilities::gemini(protocol, &body).await,
+        Some(provider) if protocol.provider_type() != provider => {
+            projection::parse(protocol, &body)
+        }
+        _ => protocol::parse(protocol, &body),
+    };
+    drop(body);
+    let parsed = match parsed {
         Ok(parsed) => parsed,
         Err(error) => return api_error(StatusCode::BAD_REQUEST, error),
     };
-    let id = format!("external-api:{}", uuid::Uuid::new_v4());
     let mut request = parsed.request;
-    request.model.model_id = model.internal_id.clone();
-    let invocation = ModelInvocation {
-        call_id: id.clone(),
-        run_id: id.clone(),
-        conversation_id: id.clone(),
-        provider_call_index: 0,
-        request,
-    };
-    let cancellation = CancellationToken::new();
-    let stream = state.provider.stream(invocation, cancellation.clone());
+    request.model.model_id = model.internal_id;
+    let output = output::Output::for_request(&request.model);
+    let provider = binding
+        .and_then(|binding| state.provider.bind_model(binding))
+        .unwrap_or(state.provider);
+    let (id, stream) =
+        external::projected(provider.as_ref(), request, state.shutdown.child_token());
     if parsed.stream {
-        output::streamed(protocol, stream, cancellation, id, parsed.public_model_id)
+        output::streamed(protocol, stream, id, parsed.public_model_id, output, local)
     } else {
-        match output::complete(protocol, stream, &id, &parsed.public_model_id).await {
+        match output::complete(protocol, stream, &id, &parsed.public_model_id, output).await {
             Ok(response) => response.into_response(),
+            Err(Error::Cancelled) => api_error(StatusCode::SERVICE_UNAVAILABLE, Error::Cancelled),
+            Err(Error::ModelRevoked) => api_error(StatusCode::FORBIDDEN, Error::ModelRevoked),
+            Err(_) if local => api_error(StatusCode::BAD_GATEWAY, "model request failed"),
             Err(Error::Protocol(message)) => api_error(StatusCode::BAD_REQUEST, message),
             Err(error) => api_error(StatusCode::BAD_GATEWAY, error),
         }

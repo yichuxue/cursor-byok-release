@@ -1,4 +1,4 @@
-//! Routes model requests to built-in configurations or stable plugin model IDs.
+//! Routes model requests to configured built-in model providers.
 use std::{sync::Arc, time::Duration};
 
 use async_stream::try_stream;
@@ -7,20 +7,20 @@ use tokio_util::sync::CancellationToken;
 
 use crate::{
     config::{ProviderConfig, ProviderKind},
-    model::{ModelInvocation, ModelLatency, NewLlmCall, ProviderType},
-    plugin::{PluginRegistry, ADAPTER_ID_PREFIX},
-    store::Store,
+    model::{ModelConfig, ModelInvocation, NewLlmCall, ProviderType},
+    store::{ModelBinding, Store},
     Error, Result,
 };
 
 use super::{
-    normalize::NormalizedProvider, recorder::CancelOnDrop, AnthropicProvider, CallRecorder,
-    OpenAiChatProvider, OpenAiResponsesProvider, Provider, ProviderStream,
+    AnthropicProvider, CallRecorder, CallScope, GeminiProvider, OpenAiChatProvider,
+    OpenAiResponsesProvider, Provider, ProviderStream,
 };
 
+#[derive(Clone)]
 pub struct ProviderRouter {
+    binding: Option<Arc<ModelBinding>>,
     store: Store,
-    plugins: PluginRegistry,
     clients: crate::network::NetworkClients,
     request_timeout: Duration,
     stream_idle_timeout: Duration,
@@ -29,14 +29,13 @@ pub struct ProviderRouter {
 impl ProviderRouter {
     pub fn new(
         store: Store,
-        plugins: PluginRegistry,
         clients: crate::network::NetworkClients,
         request_timeout: Duration,
         stream_idle_timeout: Duration,
     ) -> Self {
         Self {
+            binding: None,
             store,
-            plugins,
             clients,
             request_timeout,
             stream_idle_timeout,
@@ -45,71 +44,68 @@ impl ProviderRouter {
 }
 
 impl Provider for ProviderRouter {
+    fn bind_model(&self, model: ModelBinding) -> Option<Arc<dyn Provider>> {
+        Some(Arc::new(Self {
+            binding: Some(Arc::new(model)),
+            ..self.clone()
+        }))
+    }
+
     fn stream(
         &self,
         invocation: ModelInvocation,
         cancellation: CancellationToken,
     ) -> ProviderStream {
+        self.stream_in_scope(invocation, cancellation, CallScope::default())
+    }
+
+    fn stream_in_scope(
+        &self,
+        invocation: ModelInvocation,
+        cancellation: CancellationToken,
+        scope: CallScope,
+    ) -> ProviderStream {
         let store = self.store.clone();
-        let plugins = self.plugins.clone();
         let clients = self.clients.clone();
         let request_timeout = self.request_timeout;
         let stream_idle_timeout = self.stream_idle_timeout;
+        let binding = self.binding.clone();
         Box::pin(try_stream! {
             let selected = invocation.request.model.model_id.clone();
-            // 两条分支只负责装配 Recorder 与 Provider 流;
-            // 事件消费(空闲超时看门狗、记录、错误规范化)对两者完全一致。
-            let (recorder, _cancel_on_drop, mut stream): (CallRecorder, CancelOnDrop, ProviderStream) =
-                if selected.starts_with(ADAPTER_ID_PREFIX) {
-                    // 插件模型与内置模型走完全相同的流程:资源选择与将来的
-                    // 负载均衡都在插件 Provider 内部。
-                    let plan = plugins.plan_model(&selected).await?;
-                    let recorder = start_recorder(&store, &invocation, &selected, &plan.model.display_name, ProviderType::Plugin, &plan.request_url, &plan.model.model_id).await?;
-                    let guard = recorder.cancel_on_drop();
-                    let mut routed = invocation.clone();
-                    routed.request.model.display_name = Some(plan.model.display_name.clone());
-                    if let Some(tokens) = plan.model.max_output_tokens {
-                        routed.request.model.max_output_tokens.get_or_insert(tokens);
-                    }
-                    let provider: Arc<dyn Provider> = Arc::new(NormalizedProvider::new(Arc::new(PluginModelProvider {
-                        registry: plugins.clone(),
-                        recorder: recorder.clone(),
-                    })));
-                    (recorder, guard, provider.stream(routed, cancellation.clone()))
-                } else {
-                    let mut routed = invocation.clone();
-                    let model = store.model(&selected).await?.ok_or_else(|| Error::Provider(format!("unknown model: {selected}")))?;
-                    let provider_type = model.provider_type();
-                    let request_url = model.request_url()?;
-                    model.configure(&mut routed.request.model);
-                    routed.request.model.extra_params =
-                        super::request_template::render_json_strings(
-                            model.extra_params(),
-                            &invocation.conversation_id,
-                        );
-                    routed.request.model.model_id = model.model_id.clone();
-                    let recorder = start_recorder(&store, &invocation, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id).await?;
-                    let guard = recorder.cancel_on_drop();
-                    let config = ProviderConfig {
-                        kind: provider_kind(provider_type),
-                        request_url,
-                        api_key: model.api_key.clone(),
-                        custom_headers: if model.custom_headers_enabled {
-                            custom_headers(
-                                &model.custom_headers,
-                                &invocation.conversation_id,
-                            )?
-                        } else {
-                            reqwest::header::HeaderMap::new()
-                        },
-                        max_output_tokens: model.max_output_tokens(),
-                        request_timeout,
-                        allowed_body_fields: None,
-                    };
-                    let client = clients.provider_client(request_timeout).await?;
-                    let provider = build_observed(&config, recorder.clone(), client)?;
-                    (recorder, guard, provider.stream(routed, cancellation.clone()))
-                };
+            if binding.as_ref().is_some_and(|model| model.config.model_hash != selected) {
+                Err(Error::Protocol("Model differs from the bound destination".into()))?;
+            }
+            let mut routed = invocation;
+            let binding = match binding {
+                Some(binding) => binding,
+                None => Arc::new(store.model_binding(&selected).await?.ok_or(Error::ModelRevoked)?),
+            };
+            let model = &binding.config;
+            let provider_type = model.provider_type();
+            let request_url = model.request_url()?;
+            apply_request_options(model, &mut routed)?;
+            model.configure(&mut routed.request.model);
+            routed.request.model.model_id = model.model_id.clone();
+            let call = new_call(&routed, &model.model_hash, &model.display_name, provider_type, &request_url, &model.model_id);
+            let (recorder, api_key) = scope.start_model(&store, call, &binding, &cancellation).await?;
+            let prepared = tokio::select! {
+                biased;
+                _ = cancellation.cancelled() => Err(Error::Cancelled),
+                error = recorder.revocation() => Err(error),
+                result = prepare_provider(
+                    model, api_key, request_url, &routed.conversation_id, &clients,
+                    request_timeout, &recorder,
+                ) => result,
+            };
+            let provider = match prepared {
+                Ok(provider) => provider,
+                Err(error) => {
+                    let error = if recorder.redacts_provider_errors() { redacted_provider_error(error, request_timeout) } else { error };
+                    recorder.failed(&error).await?;
+                    Err(error)?
+                }
+            };
+            let mut stream = provider.stream(routed, cancellation.clone());
 
             let stream_started = std::time::Instant::now();
             tracing::debug!(
@@ -121,10 +117,16 @@ impl Provider for ProviderRouter {
             let mut last_event_time = std::time::Instant::now();
             let mut event_count: u64 = 0;
             loop {
-                let event = match next_provider_event(&mut stream, stream_idle_timeout).await {
+                let next = tokio::select! {
+                    biased;
+                    error = recorder.revocation() => Ok(Some(Err(error))),
+                    result = next_provider_event(&mut stream, stream_idle_timeout) => result,
+                };
+                let event = match next {
                     Ok(Some(event)) => event,
                     Ok(None) => break,
                     Err(_) => {
+                        drop(stream);
                         let elapsed_ms = stream_started.elapsed().as_millis() as u64;
                         let error = stream_idle_timeout_error(stream_idle_timeout);
                         tracing::warn!(
@@ -134,7 +136,9 @@ impl Provider for ProviderRouter {
                             idle_timeout_ms = stream_idle_timeout.as_millis() as u64,
                             "provider stream idle timeout"
                         );
-                        Err(error)
+                        scope.fail("timeout", &error.to_string()).await?;
+                        Err(error)?;
+                        return;
                     }
                 };
                 let now = std::time::Instant::now();
@@ -157,7 +161,12 @@ impl Provider for ProviderRouter {
                         yield event;
                     }
                     Err(error) => {
-                        let error = normalize_provider_stream_error(error, request_timeout);
+                        let timed_out = matches!(&error, Error::Http(source) if source.is_timeout());
+                        let error = if recorder.redacts_provider_errors() {
+                            redacted_provider_error(error, request_timeout)
+                        } else {
+                            normalize_provider_stream_error(error, request_timeout)
+                        };
                         tracing::debug!(
                             error = %error,
                             elapsed_ms,
@@ -165,7 +174,11 @@ impl Provider for ProviderRouter {
                             event_count,
                             "provider stream error"
                         );
-                        recorder.failed(&error).await?;
+                        if timed_out {
+                            scope.fail("timeout", &error.to_string()).await?;
+                        } else {
+                            recorder.failed(&error).await?;
+                        }
                         Err(error)?;
                     }
                 }
@@ -173,6 +186,55 @@ impl Provider for ProviderRouter {
             finish_stream(&recorder, &cancellation).await?;
         })
     }
+}
+
+fn apply_request_options(model: &ModelConfig, invocation: &mut ModelInvocation) -> Result<()> {
+    let configured_limit = model.configured_output_limit()?;
+    let mut defaults = super::request_template::render_json_strings(
+        model.extra_params(),
+        &invocation.conversation_id,
+    );
+    let spec = &mut invocation.request.model;
+    if spec.max_output_tokens.is_none() {
+        spec.max_output_tokens = configured_limit;
+    }
+    let options = defaults
+        .as_object_mut()
+        .ok_or_else(|| Error::Config("model extra params must be an object".into()))?;
+    let client = spec
+        .extra_params
+        .as_object_mut()
+        .ok_or_else(|| Error::Protocol("request options must be an object".into()))?;
+    options.append(client);
+    spec.extra_params = defaults;
+    model.filter_overrides(spec);
+    Ok(())
+}
+
+async fn prepare_provider(
+    model: &ModelConfig,
+    api_key: String,
+    request_url: String,
+    conversation_id: &str,
+    clients: &crate::network::NetworkClients,
+    request_timeout: Duration,
+    recorder: &CallRecorder,
+) -> Result<Arc<dyn Provider>> {
+    let config = ProviderConfig {
+        kind: provider_kind(model.provider_type()),
+        request_url,
+        api_key,
+        custom_headers: if model.custom_headers_enabled {
+            custom_headers(&model.custom_headers, conversation_id)?
+        } else {
+            reqwest::header::HeaderMap::new()
+        },
+        max_output_tokens: model.max_output_tokens(),
+        request_timeout,
+        allowed_body_fields: None,
+    };
+    let client = clients.provider_client(request_timeout).await?;
+    build_observed(&config, recorder.clone(), client)
 }
 
 fn event_name(event: &super::ModelEvent) -> &'static str {
@@ -195,37 +257,34 @@ fn event_name(event: &super::ModelEvent) -> &'static str {
     }
 }
 
-async fn start_recorder(
-    store: &Store,
+fn new_call(
     invocation: &ModelInvocation,
     model_hash: &str,
     display_name: &str,
     provider_type: ProviderType,
     request_url: &str,
     model_id: &str,
-) -> Result<CallRecorder> {
-    CallRecorder::start(
-        store.clone(),
-        NewLlmCall {
-            call_id: invocation.call_id.clone(),
-            run_id: invocation.run_id.clone(),
-            conversation_id: invocation.conversation_id.clone(),
-            provider_call_index: invocation.provider_call_index.min(i64::MAX as u64) as i64,
-            model_hash: model_hash.into(),
-            provider_type,
-            provider_url: request_url.into(),
-            request_type: provider_type,
-            request_url: request_url.into(),
-            model_id: model_id.into(),
-            display_name: display_name.into(),
-            reasoning_effort: invocation.request.model.reasoning.effort.clone(),
-            fast: invocation.request.model.latency == ModelLatency::Fast,
-            message_count: invocation.request.history.len(),
-            tool_count: invocation.request.prompt.tools.len(),
-            detailed: false,
-        },
-    )
-    .await
+) -> NewLlmCall {
+    NewLlmCall {
+        call_id: invocation.call_id.clone(),
+        run_id: invocation.run_id.clone(),
+        conversation_id: invocation.conversation_id.clone(),
+        provider_call_index: invocation.provider_call_index.min(i64::MAX as u64) as i64,
+        selection_reason: invocation.selection_reason,
+        model_hash: model_hash.into(),
+        provider_type,
+        provider_url: request_url.into(),
+        request_type: provider_type,
+        request_url: request_url.into(),
+        model_id: model_id.into(),
+        display_name: display_name.into(),
+        reasoning_effort: None,
+        fast: false,
+        context_window_tokens: invocation.request.model.context_window_tokens,
+        message_count: invocation.request.history.len(),
+        tool_count: invocation.request.prompt.tools.len(),
+        detailed: false,
+    }
 }
 
 async fn finish_stream(recorder: &CallRecorder, cancellation: &CancellationToken) -> Result<()> {
@@ -241,30 +300,12 @@ async fn finish_stream(recorder: &CallRecorder, cancellation: &CancellationToken
     }
 }
 
-/// 插件模型的 Provider 实现;对路由与规范化层完全等同于内置 Provider。
-struct PluginModelProvider {
-    registry: PluginRegistry,
-    recorder: CallRecorder,
-}
-
-impl Provider for PluginModelProvider {
-    fn stream(
-        &self,
-        invocation: ModelInvocation,
-        cancellation: CancellationToken,
-    ) -> ProviderStream {
-        self.registry
-            .stream_model(invocation, cancellation, self.recorder.clone())
-    }
-}
-
 fn provider_kind(provider_type: ProviderType) -> ProviderKind {
     match provider_type {
         ProviderType::OpenAiChat => ProviderKind::OpenAiChat,
         ProviderType::OpenAiResponses => ProviderKind::OpenAiResponses,
         ProviderType::Anthropic => ProviderKind::Anthropic,
-        // 内置模型的 provider_type 只来自 ModelType,不可能是插件。
-        ProviderType::Plugin => unreachable!("plugin models never use built-in provider configs"),
+        ProviderType::Gemini => ProviderKind::Gemini,
     }
 }
 
@@ -289,6 +330,20 @@ fn request_timeout_error(request_timeout: Duration) -> Error {
         request_timeout.as_secs(),
         request_timeout.as_secs() / 60
     ))
+}
+
+fn redacted_provider_error(error: Error, request_timeout: Duration) -> Error {
+    match error {
+        Error::Cancelled | Error::ModelRevoked | Error::CredentialsUnavailable => error,
+        Error::Http(source) if source.is_timeout() => request_timeout_error(request_timeout),
+        Error::Http(source) => Error::Provider(match source.status() {
+            Some(status) => format!("model request failed (HTTP {status})"),
+            None => "provider transport failed".into(),
+        }),
+        Error::Config(_) => Error::Config("invalid model request configuration".into()),
+        Error::Database(_) | Error::Store(_) => Error::Store("model request storage failed".into()),
+        _ => Error::Provider("provider returned an invalid response".into()),
+    }
 }
 
 fn normalize_provider_stream_error(error: Error, request_timeout: Duration) -> Error {
@@ -320,13 +375,16 @@ pub(crate) fn custom_headers(
         .ok_or_else(|| Error::Config("custom headers must be an object".into()))?;
     let mut headers = reqwest::header::HeaderMap::new();
     for (name, value) in object {
+        if crate::model::is_sensitive_header(name) {
+            continue;
+        }
         let name = reqwest::header::HeaderName::from_bytes(name.as_bytes())
-            .map_err(|error| Error::Config(format!("invalid custom header name: {error}")))?;
+            .map_err(|_| Error::Config("invalid custom header name".into()))?;
         let value = value
             .as_str()
             .ok_or_else(|| Error::Config("custom header values must be strings".into()))?;
         let value = reqwest::header::HeaderValue::from_str(value)
-            .map_err(|error| Error::Config(format!("invalid custom header value: {error}")))?;
+            .map_err(|_| Error::Config("invalid custom header value".into()))?;
         headers.insert(name, value);
     }
     Ok(headers)
@@ -352,6 +410,8 @@ fn build_inner(
     let client = match client {
         Some(client) => client,
         None => reqwest::Client::builder()
+            .retry(reqwest::retry::never())
+            .redirect(reqwest::redirect::Policy::none())
             .timeout(config.request_timeout)
             .build()?,
     };
@@ -365,13 +425,28 @@ fn build_inner(
         ProviderKind::Anthropic => {
             Arc::new(AnthropicProvider::new(client, config.clone()).with_recorder(recorder))
         }
+        ProviderKind::Gemini => {
+            Arc::new(GeminiProvider::new(client, config.clone()).with_recorder(recorder))
+        }
     };
-    Ok(Arc::new(NormalizedProvider::new(provider)))
+    Ok(provider)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn model_header_templates_cannot_override_the_selected_grant() {
+        let template = serde_json::json!({
+            "Authorization": "unused", "PROXY-AUTHORIZATION": "unused",
+            "X-API-Key": "unused", "X-Goog-Api-Key": "unused", "api-key": "unused",
+            "Cookie": "unused", "set-cookie": "unused", "x-project": "project"
+        });
+        let headers = custom_headers(&template, "fixture").unwrap();
+        assert_eq!(headers.len(), 1);
+        assert_eq!(headers["x-project"], "project");
+    }
 
     #[test]
     fn renders_cursor_conversation_id_in_custom_header_values() {
@@ -400,6 +475,65 @@ mod tests {
         let result = next_provider_event(&mut stream, Duration::from_millis(1)).await;
 
         assert!(result.is_err());
+    }
+
+    #[tokio::test]
+    async fn idle_timeout_releases_the_attempt_lock_before_finishing_the_call() {
+        use crate::{
+            model::{ModelRequest, ModelSpec, PromptSpec, SendState},
+            network::NetworkClients,
+        };
+
+        let directory = tempfile::tempdir().unwrap();
+        let root = directory.path();
+        let store = Store::connect(&format!("sqlite://{}", root.join("test.db").display()))
+            .await
+            .unwrap();
+        store.set_detailed_logging(true).await.unwrap();
+        let input = serde_json::from_value(serde_json::json!({
+            "type": "openai", "model_id": "test", "display_name": "Test", "tooltip_data": "Test",
+            "base_url": "http://127.0.0.1:0", "api_key": "fixture", "openai_endpoint": "/v1/chat/completions"
+        }))
+        .unwrap();
+        let model = store.create_model(&input).await.unwrap();
+        let clients = NetworkClients::new(store.clone());
+        let request_timeout = Duration::from_secs(10);
+        clients.provider_client(request_timeout).await.unwrap();
+        let router = ProviderRouter::new(
+            store.clone(),
+            clients,
+            request_timeout,
+            Duration::from_millis(50),
+        );
+        let invocation = crate::calls::model_test(ModelRequest {
+            model: ModelSpec::new(model.model_hash),
+            prompt: PromptSpec {
+                instructions: "test".into(),
+                tools: Vec::new(),
+            },
+            history: Vec::new(),
+        });
+        let call_id = invocation.call_id.clone();
+        let mut changes = store.call_changes.subscribe();
+        let mut stream = router.stream(invocation, CancellationToken::new());
+        let block_request_write = async {
+            changes.changed().await.unwrap();
+            let _write = store.writes.lock().await;
+            tokio::time::sleep(Duration::from_millis(250)).await;
+        };
+        let (_, event) = tokio::time::timeout(Duration::from_secs(3), async {
+            tokio::join!(biased; block_request_write, stream.next())
+        })
+        .await
+        .expect("idle timeout waited on the supplier's own attempt lock");
+        let error = event.unwrap().unwrap_err();
+        assert!(matches!(error, Error::Provider(message) if message.contains("idle timeout")));
+        let call = store.llm_call(&call_id).await.unwrap().unwrap();
+        assert_eq!(call.status, "error");
+        assert_eq!(call.error_kind.as_deref(), Some("timeout"));
+        assert_eq!(call.send_state, SendState::FailedBeforeSend);
+        assert!(call.request_started_at_ms.is_none());
+        assert!(store.llm_call_request(&call_id).await.unwrap().is_none());
     }
 
     #[test]

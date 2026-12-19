@@ -1,87 +1,85 @@
 ---
-title: Installation
-description: Download Cursor BYOK, complete local initialization, and verify it is running.
+title: Installation & System Settings
+description: Install Cursor BYOK, trust the local CA certificate, and configure the persistent External API, Git commit model, and background tray behavior.
 icon: Download
 ---
 
 ## Download the app
 
-Go to the [download page](https://agent.yichuxue.com/cursor-byok/#download) and download the installer for your system:
+Visit the [download page](https://agent.yichuxue.com/cursor-byok/#download) and download the installer for your platform:
 
-- **macOS**: Apple Silicon (M-series chips) on macOS 11 or later. The installer is signed with a Developer ID and notarized by Apple, so it opens directly.
-- **Windows**: 64-bit Windows 10 or later. The installer is not code-signed, so SmartScreen warns on first run: choose **More info**, then **Run anyway**.
+- **macOS**: Apple Silicon (M-series chips) running macOS 11 or later. Developer ID signed and Apple-notarized builds open directly.
+- **Windows**: 64-bit Windows 10 or later. If SmartScreen prompts on first launch, click **More info → Run anyway**.
 
-There are no installers for Intel Macs or Linux.
+Linux and Intel Mac users can build and run from source following [Call Auditing & Source Verification](./development.mdx).
 
-## First launch
+## First launch & Cursor integration
 
 <Steps>
 
 <Step>
 
-### Open model configuration
+### Initialize and trust the local CA certificate
 
-After launching the app, open **Cursor** under **Models** in the sidebar. If the local CA has not been initialized, the page shows an initialization entry.
+Open **System settings** in the top bar and locate the **Cursor integration** card. The local root CA is generated and stored exclusively on your machine to terminate local HTTPS proxy traffic from Cursor:
 
-</Step>
-
-<Step>
-
-### Initialize the local CA
-
-Click **Initialize CA**. The local CA is used to inspect HTTPS requests from Cursor on your device; its files never leave your machine.
-
-When the system asks for authorization, follow the instructions shown in the app to complete the trust step in your terminal, then return to the app and click **I've initialized it — refresh**.
+- If the status reads **CA missing** or **CA invalid**, click **Initialize certificate**.
+- When the status shows **CA untrusted**, a terminal trust command appears on the card. Click **Select command**, copy it with your OS shortcut (`⌘C` on macOS, `Ctrl+C` on Windows/Linux — the app never writes to your clipboard automatically), and run it in a terminal.
+- Refresh the view and confirm the card displays **CA trusted**.
 
 </Step>
 
 <Step>
 
-### Add your first model
+### Add a channel and enable models
 
-Click **Add model** in the top-right corner, choose the OpenAI or Anthropic type or pick a preset, fill in the upstream service parameters, and save. See [Model Configuration](./model-configuration.mdx) for details on each field.
-
-</Step>
-
-<Step>
-
-### Run the connectivity test
-
-Click **Test** on the model card. Once the test passes, the model appears in Cursor's model list.
+Open **Models**, click **Add channel**, configure the protocol, service base URL, and API key, and select or manually add at least one model. See [Channels & Models](./model-configuration.mdx) for details.
 
 </Step>
 
 <Step>
 
-### Completely restart Cursor after an upgrade or first setup
+### Turn on Cursor takeover
 
-After upgrading Cursor or configuring a model for the first time, **quit Cursor completely and restart it once**. Closing only the window is not enough; make sure the Cursor process has stopped before opening it again.
+Toggle **Cursor takeover** in the bottom status bar:
+
+- If the local CA is not trusted yet, the app prevents takeover from starting and scrolls straight to **System settings → Cursor integration** so you can trust the certificate first.
+- Once trusted, turning on the switch starts the `127.0.0.1` HTTPS proxy and applies Cursor proxy settings (**Cursor settings applied**). The status bar shows **Pending** until the first custom model request flows through the proxy, then updates to **Connected**.
+- Turning off the switch or quitting Cursor BYOK automatically restores Cursor's original proxy settings.
 
 </Step>
 
 <Step>
 
-### Start a new conversation
+### Restart Cursor completely and open a new conversation
 
-After Cursor restarts, start a new conversation and select your configured model from the model list. Do not continue a conversation opened before setup, and do not select **Auto**.
+After first setup, **quit Cursor completely and restart it**, start a new conversation, and choose your enabled model from Cursor's model picker.
 
 </Step>
 
 </Steps>
 
-## Verify the installation
+## System settings reference
 
-After configuration, confirm that:
+### Persistent local External API (`/byok/v1/*`)
 
-- The model configuration page no longer shows the CA initialization prompt.
-- At least one model passes the connectivity test.
-- Cursor BYOK stays running.
-- Cursor has been quit completely and restarted once.
-- You started a new conversation instead of continuing one opened before setup.
-- The configured display name shows up in Cursor's model list.
+Under **System settings → External API**, you can expose your enabled models to other local CLI tools and apps on `127.0.0.1`, completely independent of the **Cursor takeover** switch:
 
-If any of these steps fail, head to [Frequently Asked Questions](./faq.mdx).
+- **Loopback routes & auth**: Listens strictly on `127.0.0.1:<port>` and serves `/byok/v1/models`, `/byok/v1/chat/completions`, `/byok/v1/responses`, and `/byok/v1/messages`. Requests must supply `Authorization: Bearer <key>` or `x-api-key`.
+- **Port & separate access key**: Leave the port blank for automatic assignment or specify `1024`–`65535` (if a fixed port is occupied, the listener fails cleanly instead of binding a different port). Generate a dedicated 32–128 character random key (`A–Z`, `a–z`, `0–9`, `_`, `-`); never reuse an upstream provider key.
+- **Persistence & auto-start**: The port and auto-start state are saved locally, while the access key is stored in your OS credential store. When enabled, the External API automatically resumes listening the next time Cursor BYOK starts. Click **Configure** to change the port or rotate the key (leave the key field blank to keep the saved key), or click **Stop** to shut down the listener and disable auto-start while keeping your saved port and key for next time.
 
-## Updates
+### Git commit message model
 
-The app checks for updates regularly while it is running. When a new version is found, an **Update** button appears at the top: rest the pointer on it to read the release notes, click it and confirm to download, and the app restarts on its own once the update is installed. You can also click **Check for updates** in **System settings**. You do not need to delete existing model configurations before updating.
+Under **System settings → Git commit messages**, click **Configure** to customize Cursor's native Git commit message button without altering your default model:
+
+- **Commit message model**: Pick any enabled model (all four built-in protocols, including Gemini, are supported), or choose **Off** so commit message requests pass straight through to official Cursor.
+- **Commit message prompt**: Enter a custom prompt (up to 64 KiB) or restore the built-in prompt for your current language.
+- **Diff character limit**: Set a limit between `1,000` and `40,000` Unicode characters (default `40,000`, up to `16,000` per block).
+
+### Startup behavior, system tray & login items
+
+- **Language & appearance**: Switch immediately between system default, Simplified Chinese, English, and Brazilian Portuguese, as well as light and dark themes.
+- **Launch at login**: Installed builds can register or remove the OS login item under **Launch at login**.
+- **Startup behavior**: Choose **Show window** (default) or **Run in background**. In background mode, the next launch starts the gateway silently in the system tray; click the tray icon or **Open Cursor BYOK** to open the window (if the gateway encounters a startup error before you open the window, the window opens automatically so you can inspect the error and retry).
+- **Closing vs quitting**: Closing the main window pauses UI subscriptions while keeping the gateway, Cursor proxy, and External API running in the tray. Choose **Quit** from the tray menu to shut down the gateway and restore Cursor settings.

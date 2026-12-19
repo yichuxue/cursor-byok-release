@@ -1,4 +1,3 @@
-claude-server.tar
 .DS_Store
 dist
 .task
@@ -10,29 +9,26 @@ cursor-server.db-shm
 cursor-server.db-wal
 gen/
 logs.zip
-frontend/bindings
-dist
 node_modules
 *.tsbuildinfo
-cursor-server.tar
 /target/
 /server/target/
 /server/*.db
 /server/*.db-shm
 /server/*.db-wal
-server-node/cursor.tar
-server-go/cursor.tar
-server-go/log/
+*.db.backups/
+*.db.lock
 .cursor-local-assistant
 .cursor-local-assistant-v2
 .cursor-app-formatted/
 # Developer ID signing material for macOS releases: a keychain and passwords.
 /signing/
 proto/extensions-cursor-app/
-cursor-tab-server/cursor-tab-server-linux-amd64.tar
-/scripts/cursor-proto/proto/*
-!/scripts/cursor-proto/proto/agent_v1.proto
-!/scripts/cursor-proto/proto/aiserver_v1.proto
 # Local AI / design review scratch state, never committed.
+.agent/
 .zcode/
+/.impeccable/
 /apps/desktop/.impeccable/
+/apps/desktop/**/.nsh/
+/apps/desktop/target/
+/apps/desktop/ext/cursor-byok-native/target/

@@ -26,7 +26,7 @@ npm --prefix apps/docs run dev
 - 在 `content/docs` 中维护 `.mdx`。每篇都有中文和英文两版，改了一版要同步改另一版。
 - 在 `content/docs/meta.json` 和 `meta.en.json` 中维护侧边栏标题与页面顺序。
 - 站内链接要带语言前缀，例如 `/zh/docs/installation`；同一篇里指向另一篇的相对链接（`./model-configuration.mdx`）不用。
-- 截图由仓库根目录的 `support/screenshots.mjs` 从桌面端的演示构建生成，不要手工替换。
+- 文档配图存放在 `public/images/docs/`，更新截图时需同步检查中英文两版正文引用。
 - 下载页和介绍页的地址写在正文里。换域名时在仓库里搜索 `agent.yichuxue.com`。
 
 ## 检查与构建

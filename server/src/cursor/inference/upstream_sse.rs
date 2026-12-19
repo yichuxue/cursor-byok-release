@@ -22,7 +22,8 @@ pub struct UpstreamRewrite {
     byok: Vec<pb::RunInferenceSubagentModelPolicy>,
     catalog: OfficialCatalog,
     token: TokenKey,
-    ready_rewritten: bool,
+    ready_processed: bool,
+    ended: bool,
 }
 
 impl UpstreamRewrite {
@@ -36,36 +37,43 @@ impl UpstreamRewrite {
             byok,
             catalog,
             token,
-            ready_rewritten: false,
+            ready_processed: false,
+            ended: false,
         }
     }
 
     pub fn ingest(&mut self, chunk: Bytes) -> Result<Vec<Bytes>> {
         let mut out = Vec::new();
         for (flags, payload, envelope) in self.decoder.push(chunk)? {
+            if self.ended {
+                return Err(crate::Error::Protocol(
+                    "unexpected frame after Connect end stream".into(),
+                ));
+            }
+            let raw = self.decoder.decode_payload(flags, payload)?;
             if flags & connect::END_STREAM_FLAG != 0 {
+                self.decoder.finish()?;
+                connect::decode_end_stream(&raw)?;
+                self.ended = true;
                 out.push(envelope);
                 continue;
             }
-            if self.ready_rewritten {
+            if self.ready_processed {
                 out.push(envelope);
                 continue;
             }
-            let raw = match connect::decompress_payload(flags, payload) {
-                Ok(value) => value,
-                Err(error) => {
-                    warn!(%error, "upstream_sse: decompress failed, forwarding frame unchanged");
-                    out.push(envelope);
-                    continue;
-                }
-            };
-            let had_run_ready = contains_run_ready_field(raw.as_ref());
             match patch_run_inference_server_message(raw.as_ref(), &self.byok) {
                 Ok(ServerPatch::Unchanged) => {
                     out.push(envelope);
                 }
+                Ok(ServerPatch::CatalogOnly(config)) => {
+                    self.harvest_from_config(&config);
+                    self.ready_processed = true;
+                    out.push(envelope);
+                }
                 Ok(ServerPatch::Patched(patched)) => {
                     self.harvest_from_config(&patched.raw_config);
+                    self.ready_processed = true;
                     info!(
                         appended_byok = patched.appended_byok,
                         harvested_official = patched.raw_config.models.len(),
@@ -75,7 +83,6 @@ impl UpstreamRewrite {
                     match compress_if_needed(flags, &patched.body) {
                         Ok(body) => {
                             out.push(encode_connect_frame(flags, body));
-                            self.ready_rewritten = true;
                         }
                         Err(error) => {
                             warn!(
@@ -83,18 +90,17 @@ impl UpstreamRewrite {
                                 "upstream_sse: RunReady recompress failed, forwarding frame unchanged"
                             );
                             out.push(envelope);
-                            self.ready_rewritten = true;
                         }
                     }
                 }
                 Err(error) => {
-                    if had_run_ready {
+                    if contains_run_ready_field(raw.as_ref()) {
                         warn!(
                             %error,
                             "upstream_sse: RunReady wire patch failed, forwarding frame unchanged"
                         );
                         out.push(envelope);
-                        self.ready_rewritten = true;
+                        self.ready_processed = true;
                     } else {
                         warn!(
                             %error,
@@ -106,6 +112,14 @@ impl UpstreamRewrite {
             }
         }
         Ok(out)
+    }
+
+    pub fn finish(&self) -> Result<()> {
+        self.decoder.finish()?;
+        if !self.ended {
+            return Err(crate::Error::Protocol("missing Connect end stream".into()));
+        }
+        Ok(())
     }
 
     fn harvest_from_config(&self, config: &pb::RunInferenceSubagentModelConfig) {
@@ -178,14 +192,14 @@ fn compress_if_needed(flags: u8, body: &[u8]) -> Result<Bytes> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::cursor::inference::subagent_models::summary_policies;
     use crate::cursor::inference::upstream_wire::{
         append_length_delimited_field, byok_digest, decode_varint, encode_length_delimited_field,
         encode_varint, salt_config_fingerprint, scan_fields, PROMPT_METADATA_TAG_SUBAGENT_CONFIG,
         RUN_READY_TAG_CONFIG_FINGERPRINT, RUN_READY_TAG_PROMPT_METADATA, SERVER_TAG_RUN_READY,
         WIRE_LEN,
     };
-    use crate::cursor::tools::subagent_models::byok_policies;
-    use crate::model::{ModelConfig, ModelType};
+    use crate::model::{ModelSummary, ModelType, ProviderType};
     use bytes::BufMut;
     use flate2::{write::GzEncoder, Compression};
     use prost::Message;
@@ -441,6 +455,38 @@ mod tests {
     }
 
     #[test]
+    fn corrupt_gzip_is_rejected_on_either_side_of_run_ready() {
+        let broken = encode_connect_frame(connect::COMPRESSION_FLAG, Bytes::from_static(b"bad"));
+        for after_ready in [false, true] {
+            let byok = vec![pb::RunInferenceSubagentModelPolicy {
+                slug: "local".into(),
+                ..Default::default()
+            }];
+            let mut rewrite = UpstreamRewrite::new(byok, OfficialCatalog::new(), [0; 32]);
+            if after_ready {
+                rewrite.ingest(gzip_frame(&ready_message())).unwrap();
+            }
+            assert_eq!(rewrite.ready_processed, after_ready);
+            let error = rewrite.ingest(broken.clone()).unwrap_err();
+            assert!(error.to_string().contains("gzip"));
+        }
+    }
+
+    #[test]
+    fn accepts_exactly_one_complete_terminal_frame() {
+        let mut rewrite = UpstreamRewrite::new(vec![], OfficialCatalog::new(), [0; 32]);
+        let terminal = connect::encode_end_stream();
+        assert!(rewrite.ingest(terminal.slice(..3)).unwrap().is_empty());
+        assert!(rewrite.finish().is_err());
+        assert_eq!(
+            rewrite.ingest(terminal.slice(3..)).unwrap(),
+            std::slice::from_ref(&terminal)
+        );
+        rewrite.finish().unwrap();
+        assert!(rewrite.ingest(terminal).is_err());
+    }
+
+    #[test]
     fn patches_grok_like_run_ready_when_full_prost_decode_fails() {
         let frame = grok_like_undecodable_server_message();
         let byok = vec![
@@ -548,6 +594,34 @@ mod tests {
             ..Default::default()
         }]);
         assert_ne!(digest, digest_b);
+    }
+
+    #[test]
+    fn harvests_official_run_ready_without_local_models_or_reencoding() {
+        let unknown_fields = grok_like_undecodable_server_message();
+        let mut encoder = GzEncoder::new(Vec::new(), Compression::none());
+        encoder.write_all(&unknown_fields[5..]).unwrap();
+        let gzip =
+            encode_connect_frame(connect::COMPRESSION_FLAG, encoder.finish().unwrap().into());
+        for frame in [
+            connect::encode_message(&ready_message()).unwrap(),
+            unknown_fields,
+            gzip,
+        ] {
+            let catalog = OfficialCatalog::new();
+            let token = [1; 32];
+            let mut rewrite = UpstreamRewrite::new(vec![], catalog.clone(), token);
+            let split = frame.len() - 1;
+            assert!(rewrite.ingest(frame.slice(..split)).unwrap().is_empty());
+            assert!(catalog.get(token).is_empty());
+            let output = rewrite.ingest(frame.slice(split..)).unwrap();
+            assert_eq!(output, vec![frame]);
+            assert!(catalog.is_official_slug(token, "official"));
+            assert!(catalog.get([2; 32]).is_empty());
+            let end = connect::encode_end_stream();
+            assert_eq!(rewrite.ingest(end.clone()).unwrap(), vec![end]);
+            rewrite.finish().unwrap();
+        }
     }
 
     #[test]
@@ -693,33 +767,15 @@ mod tests {
         "gpt-5.2",
     ];
 
-    fn deepseek_byok() -> ModelConfig {
-        ModelConfig {
+    fn deepseek_byok() -> ModelSummary {
+        ModelSummary {
             model_hash: "8c1030decdf858d7".into(),
-            sort_order: 0,
             display_name: "Deepseek V4.1 Flash (TT Switch)".into(),
-            group_name: None,
             model_type: ModelType::OpenAi,
-            base_url: "http://127.0.0.1:15721".into(),
-            use_full_url: false,
-            api_key: "PROXY_MANAGED".into(),
-            tooltip_data: "0.11x".into(),
             model_id: "ttsw-codex-deepseek-v4.1-flash".into(),
-            reasoning_effort: None,
-            openai_endpoint: "/v1/responses".into(),
-            openai_extra_params_enabled: false,
-            openai_extra_params: serde_json::json!({}),
-            custom_headers_enabled: false,
-            custom_headers: serde_json::json!({}),
-            anthropic_extra_params_enabled: false,
-            anthropic_extra_params: serde_json::json!({}),
+            provider_type: ProviderType::OpenAiResponses,
             context_window_tokens: None,
-            max_completion_tokens: None,
-            anthropic_max_tokens: None,
-            anthropic_thinking_effort: None,
-            thinking_budget_tokens: None,
-            created_at_ms: 0,
-            updated_at_ms: 0,
+            is_default: false,
         }
     }
 
@@ -747,10 +803,10 @@ mod tests {
         frame: &Bytes,
         catalog: &OfficialCatalog,
         token: TokenKey,
-        models: &[ModelConfig],
+        models: &[ModelSummary],
     ) -> Bytes {
         let reserved = catalog.slug_set(token);
-        let byok = byok_policies(models, &reserved);
+        let byok = summary_policies(models, &reserved);
         let mut rewrite = UpstreamRewrite::new(byok, catalog.clone(), token);
         let mut out = rewrite.ingest(frame.clone()).unwrap();
         assert_eq!(out.len(), 1);

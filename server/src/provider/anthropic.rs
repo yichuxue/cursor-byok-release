@@ -1,24 +1,41 @@
 //! Implements the Anthropic provider adapter.
 use async_stream::try_stream;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{json, Value};
 
 use crate::{
+    calls::usage::StreamUsage,
     config::ProviderConfig,
-    model::{ContentPart, ModelInvocation, ProjectedContent, ProjectedMessage, Role, Usage},
+    model::{
+        estimate_context_tokens, ContentPart, ModelInvocation, ModelRequest, ProjectedContent,
+        ProjectedMessage, ProviderType, Role, Usage,
+    },
     Error, Result,
 };
 
 use super::{
-    attempt::{send_once, Attempt},
-    map_sse_error, merge_extra_params, provider_event_error,
-    recorder::recorded_headers,
-    CallRecorder, FinishReason, ModelEvent, Provider, ProviderStream,
+    attempt::{response_events, send_once, Attempt},
+    merge_extra_params, provider_event_error, CallRecorder, FinishReason, ModelEvent, Provider,
+    ProviderStream,
 };
 
 const DEFAULT_MAX_OUTPUT_TOKENS: u64 = 65_000;
+
+pub(crate) fn output_tokens(request: &ModelRequest, configured: Option<u64>) -> Result<u64> {
+    if let Some(tokens) = request.model.max_output_tokens.or(configured) {
+        return Ok(tokens);
+    }
+    let Some(window) = request.model.context_window_tokens else {
+        return Ok(DEFAULT_MAX_OUTPUT_TOKENS);
+    };
+    let input = estimate_context_tokens(&request.prompt, &request.history);
+    window
+        .checked_sub(input)
+        .filter(|remaining| *remaining > 0)
+        .map(|remaining| remaining.min(DEFAULT_MAX_OUTPUT_TOKENS))
+        .ok_or_else(|| Error::Config("no room for Anthropic output in the context window".into()))
+}
 
 pub struct AnthropicProvider {
     client: reqwest::Client,
@@ -51,7 +68,11 @@ impl Provider for AnthropicProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
+            if let Some(recorder) = &recorder {
+                recorder.preparing_request().await;
+            }
             let ModelInvocation { call_id, request, .. } = invocation;
+            let max_tokens = output_tokens(&request, config.max_output_tokens)?;
             let mut messages = anthropic_messages(&request.history)?;
             mark_cache_breakpoint(&mut messages);
             let system = if request.prompt.instructions.is_empty() {
@@ -63,8 +84,6 @@ impl Provider for AnthropicProvider {
                     "cache_control": {"type": "ephemeral"}
                 }])
             };
-            let max_tokens = request.model.max_output_tokens.or(config.max_output_tokens)
-                .unwrap_or(DEFAULT_MAX_OUTPUT_TOKENS);
             let mut body = json!({
                 "model": request.model.model_id, "system": system, "messages": messages,
                 "max_tokens": max_tokens, "stream": true
@@ -83,15 +102,10 @@ impl Provider for AnthropicProvider {
             }
             apply_model(&mut body, &request.model)?;
             merge_extra_params(&mut body, &request.model.extra_params)?;
-            let request_headers = recorded_headers(
-                &config,
-                &[("content-type", "application/json"), ("anthropic-version", "2023-06-01")],
-            );
-            if let Some(recorder) = &recorder {
-                recorder.request(request_headers.clone(), &body).await?;
-            }
+            let recorder = recorder.map(|recorder| recorder.with_request_parameters(&body));
             let attempt = send_once(
                 "Anthropic",
+                true,
                 || client.post(&config.request_url)
                     .header("x-api-key", &config.api_key).header("anthropic-version", "2023-06-01")
                     .headers(config.custom_headers.clone())
@@ -101,34 +115,29 @@ impl Provider for AnthropicProvider {
             ).await?;
             let Attempt::Response(response) = attempt else { return };
             yield ModelEvent::Start { model_call_id: call_id };
-            let chunk_recorder = recorder.clone();
-            let chunks = response.bytes_stream()
-                .map(|chunk| chunk.map_err(Error::from))
-                .then(move |chunk| {
-                    let recorder = chunk_recorder.clone();
-                    async move {
-                        let chunk = chunk?;
-                        if let Some(recorder) = recorder { recorder.response_chunk(&chunk).await?; }
-                        Ok::<_, Error>(chunk)
-                    }
-                });
-            let source = chunks.eventsource();
+            let source = response_events(response, recorder.as_ref());
             futures_util::pin_mut!(source);
             let mut block_types = std::collections::BTreeMap::<usize, String>::new();
             let mut thinking_text = std::collections::HashMap::<usize, String>::new();
             let mut thinking_signatures = std::collections::HashMap::<usize, String>::new();
             let mut thinking_blocks = Vec::new();
+            let strict_finish = recorder.as_ref().is_some_and(CallRecorder::requires_explicit_finish);
+            let mut invalid_finish = false;
             let mut finish = None;
             let mut saw_tool = false;
-            let mut terminal = false;
-            let mut final_usage = None::<Usage>;
+            let mut usage = StreamUsage::default();
+            let mut rejection = super::OutputRejection::default();
             while let Some(event) = tokio::select! {
+                biased;
                 _ = cancellation.cancelled() => { return; }
                 event = source.next() => event,
             } {
-                let event = event.map_err(|error| map_sse_error("Anthropic", error))?;
-                let value: Value = serde_json::from_str(&event.data)?;
-                if let Some(error) = provider_event_error("Anthropic", &value) {
+                let event = event?;
+                let value = super::response_object("Anthropic", event.data.as_bytes())?;
+                if let Some(update) = value.pointer("/message/usage").or_else(|| value.get("usage")).filter(|value| value.is_object()) {
+                    usage.observe(recorder.as_ref(), ProviderType::Anthropic, anthropic_usage(update)).await?;
+                }
+                if let Some(error) = provider_event_error("Anthropic", Some(&event.event), &value) {
                     Err(error)?;
                 }
                 let data_kind = value.get("type").and_then(Value::as_str);
@@ -136,17 +145,26 @@ impl Provider for AnthropicProvider {
                     "" | "message" => data_kind.unwrap_or(event.event.as_str()),
                     kind => kind,
                 };
+                if rejection.observe(ProviderType::Anthropic, Some(kind), &value) {
+                    if kind == "message_stop" {
+                        rejection.check()?;
+                    }
+                    continue;
+                }
+                if let Some(recorder) = &recorder { recorder.observe_response_model(&value).await; }
                 match kind {
-                    "message_start" => if let Some(usage) = value.pointer("/message/usage") {
-                        merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
-                    },
                     "content_block_start" => {
                         let index = required_u64(&value, "index")? as usize;
                         let block = value.get("content_block").unwrap_or(&Value::Null);
                         let kind = required_string(block, "type")?;
                         block_types.insert(index, kind.into());
                         match kind {
-                            "text" => yield ModelEvent::TextStart,
+                            "text" => {
+                                yield ModelEvent::TextStart;
+                                if let Some(text) = block.get("text").and_then(Value::as_str).filter(|text| !text.is_empty()) {
+                                    yield ModelEvent::TextDelta(text.into());
+                                }
+                            }
                             "thinking" => {
                                 thinking_text.insert(index, String::new());
                                 thinking_signatures.insert(index, String::new());
@@ -208,24 +226,27 @@ impl Provider for AnthropicProvider {
                         }
                     }
                     "message_delta" => {
-                        if let Some(usage) = value.get("usage") {
-                            merge_usage(final_usage.get_or_insert_default(), anthropic_usage(usage));
+                        let reason = &value["delta"]["stop_reason"];
+                        if strict_finish && !reason.is_null() && (finish.is_some() || !matches!(reason.as_str(), Some("end_turn" | "stop_sequence"))) {
+                            invalid_finish = true;
                         }
-                        finish = match value.pointer("/delta/stop_reason").and_then(Value::as_str) {
+                        finish = match reason.as_str() {
                             Some("tool_use") => Some(FinishReason::ToolUse),
                             Some("max_tokens" | "model_context_window_exceeded") => Some(FinishReason::Length),
-                            Some("end_turn" | "stop_sequence" | "pause_turn" | "refusal") => Some(FinishReason::Stop),
+                            Some("end_turn" | "stop_sequence") => Some(FinishReason::Stop),
                             None => finish,
                             Some(_) => Some(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop }),
                         };
                     }
                     "message_stop" => {
+                        if strict_finish && (finish.is_none() || invalid_finish) {
+                            Err(Error::Provider("Anthropic requires an explicit stop".into()))?;
+                        }
                         for (index, kind) in std::mem::take(&mut block_types) {
                             for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
                                 yield event;
                             }
                         }
-                        terminal = true;
                         if !thinking_blocks.is_empty() {
                             yield ModelEvent::ProviderReplayState(
                                 crate::model::ProviderReplayState {
@@ -234,8 +255,8 @@ impl Provider for AnthropicProvider {
                                 },
                             );
                         }
-                        if let Some(usage) = final_usage {
-                            yield ModelEvent::Usage(usage);
+                        if let Some(measured) = usage.snapshot() {
+                            yield ModelEvent::Usage(measured);
                         }
                         let finish = match finish {
                             Some(FinishReason::Length) => FinishReason::Length,
@@ -244,35 +265,12 @@ impl Provider for AnthropicProvider {
                             None => FinishReason::Stop,
                         };
                         yield ModelEvent::Done(finish);
+                        return;
                     }
                     _ => {}
                 }
             }
-            if !terminal && finish.is_some() {
-                for (index, kind) in std::mem::take(&mut block_types) {
-                    for event in close_anthropic_block(index, &kind, &mut thinking_text, &mut thinking_signatures, &mut thinking_blocks) {
-                        yield event;
-                    }
-                }
-                if !thinking_blocks.is_empty() {
-                    yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
-                        provider_kind: "anthropic".into(),
-                        value: json!({"blocks": std::mem::take(&mut thinking_blocks)}),
-                    });
-                }
-                if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
-                terminal = true;
-                let finish = match finish {
-                    Some(FinishReason::Length) => FinishReason::Length,
-                    _ if saw_tool => FinishReason::ToolUse,
-                    Some(finish) => finish,
-                    None => FinishReason::Stop,
-                };
-                yield ModelEvent::Done(finish);
-            }
-            if !terminal {
-                Err(Error::Provider("Anthropic stream ended without message_stop".into()))?;
-            }
+            Err(Error::Provider("Anthropic stream ended without message_stop".into()))?;
         })
     }
 }
@@ -319,29 +317,6 @@ fn apply_model(body: &mut Value, model: &crate::model::ModelSpec) -> Result<()> 
         object.insert("output_config".into(), json!({"effort":effort}));
     }
     Ok(())
-}
-
-fn merge_usage(total: &mut Usage, update: Usage) {
-    merge_usage_field(&mut total.input_tokens, update.input_tokens);
-    merge_usage_field(&mut total.context_input_tokens, update.context_input_tokens);
-    merge_usage_field(&mut total.output_tokens, update.output_tokens);
-    merge_usage_field(&mut total.total_tokens, update.total_tokens);
-    merge_usage_field(&mut total.cache_read_tokens, update.cache_read_tokens);
-    merge_usage_field(&mut total.cache_write_tokens, update.cache_write_tokens);
-    merge_usage_field(&mut total.reasoning_tokens, update.reasoning_tokens);
-    if let Some(request_tokens) = total
-        .context_input_tokens
-        .zip(total.output_tokens)
-        .and_then(|(input, output)| input.checked_add(output))
-    {
-        total.total_tokens = Some(request_tokens);
-    }
-}
-
-fn merge_usage_field(total: &mut Option<u64>, update: Option<u64>) {
-    if let Some(update) = update {
-        *total = Some(total.map_or(update, |current| current.max(update)));
-    }
 }
 
 fn anthropic_messages(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
@@ -512,6 +487,33 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_required_output_default_reserves_input_without_changing_explicit_limits() {
+        let mut request = ModelRequest {
+            model: crate::model::ModelSpec::new("test"),
+            prompt: crate::model::PromptSpec {
+                instructions: "test".into(),
+                tools: Vec::new(),
+            },
+            history: Vec::new(),
+        };
+        assert_eq!(
+            output_tokens(&request, None).unwrap(),
+            DEFAULT_MAX_OUTPUT_TOKENS
+        );
+        request.model.context_window_tokens = Some(8_192);
+        assert_eq!(output_tokens(&request, None).unwrap(), 8_191);
+        assert_eq!(output_tokens(&request, Some(64)).unwrap(), 64);
+        request.model.max_output_tokens = Some(2_048);
+        assert_eq!(output_tokens(&request, Some(64)).unwrap(), 2_048);
+        request.model.max_output_tokens = None;
+        request.model.context_window_tokens = Some(1);
+        assert!(matches!(
+            output_tokens(&request, None),
+            Err(Error::Config(_))
+        ));
+    }
+
+    #[test]
     fn cached_tokens_are_included_once_in_anthropic_context_input() {
         let usage = anthropic_usage(&serde_json::json!({
             "input_tokens": 10,
@@ -525,23 +527,24 @@ mod tests {
         assert_eq!(usage.output_tokens, Some(5));
     }
 
-    #[test]
-    fn streamed_anthropic_usage_includes_cached_input_in_total() {
-        let mut usage = Usage::default();
-        merge_usage(
-            &mut usage,
-            anthropic_usage(&serde_json::json!({
+    #[tokio::test]
+    async fn streamed_anthropic_usage_includes_cached_input_in_total() {
+        let mut stream = StreamUsage::default();
+        for report in [
+            serde_json::json!({
                 "input_tokens": 414,
                 "output_tokens": 0,
-                "cache_read_input_tokens": 100_352,
                 "cache_creation_input_tokens": 0
-            })),
-        );
-        merge_usage(
-            &mut usage,
-            anthropic_usage(&serde_json::json!({"output_tokens": 191})),
-        );
-
+            }),
+            serde_json::json!({"cache_read_input_tokens": 100_352}),
+            serde_json::json!({"output_tokens": 191}),
+        ] {
+            stream
+                .observe(None, ProviderType::Anthropic, anthropic_usage(&report))
+                .await
+                .unwrap();
+        }
+        let usage = stream.snapshot().unwrap();
         assert_eq!(usage.input_tokens, Some(414));
         assert_eq!(usage.cache_read_tokens, Some(100_352));
         assert_eq!(usage.cache_write_tokens, Some(0));

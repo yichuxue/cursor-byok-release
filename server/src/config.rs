@@ -4,31 +4,37 @@ use std::{env, fs, net::SocketAddr, path::PathBuf, time::Duration};
 #[cfg(unix)]
 use std::os::unix::fs::PermissionsExt;
 
-use crate::{Error, Result};
+use crate::{store::Credentials, Error, Result};
 
 const DATA_DIR_NAME: &str = ".cursor-byok-v3";
 const DATABASE_FILE_NAME: &str = "cursor-byok.db";
-const V0049_DATA_DIR_NAME: &str = ".cursor-local-assistant-v2";
-const V0049_CONFIG_FILE_NAME: &str = "config.yaml";
 const DEFAULT_PROVIDER_REQUEST_TIMEOUT: Duration = Duration::from_secs(60 * 60);
 const DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT: Duration = Duration::from_secs(30 * 60);
 
 pub fn managed_data_dir() -> Result<PathBuf> {
+    private_data_dir(default_data_dir()?)
+}
+
+fn default_data_dir() -> Result<PathBuf> {
+    if let Some(path) = env::var_os("CURSOR_DATA_DIR") {
+        let path = PathBuf::from(path);
+        if !path.is_absolute() || path.parent().is_none() {
+            return Err(Error::Config(
+                "CURSOR_DATA_DIR must be an absolute application directory".into(),
+            ));
+        }
+        return Ok(path.join(DATA_DIR_NAME));
+    }
     let home_dir = dirs::home_dir()
         .ok_or_else(|| Error::Config("cannot resolve user home directory".into()))?;
-    let data_dir = home_dir.join(DATA_DIR_NAME);
+    Ok(home_dir.join(DATA_DIR_NAME))
+}
+
+fn private_data_dir(data_dir: PathBuf) -> Result<PathBuf> {
     fs::create_dir_all(&data_dir)?;
     #[cfg(unix)]
     fs::set_permissions(&data_dir, fs::Permissions::from_mode(0o700))?;
     Ok(data_dir)
-}
-
-pub fn v0049_config_path() -> Result<PathBuf> {
-    let home_dir = dirs::home_dir()
-        .ok_or_else(|| Error::Config("cannot resolve user home directory".into()))?;
-    Ok(home_dir
-        .join(V0049_DATA_DIR_NAME)
-        .join(V0049_CONFIG_FILE_NAME))
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,6 +42,7 @@ pub enum ProviderKind {
     OpenAiChat,
     OpenAiResponses,
     Anthropic,
+    Gemini,
 }
 
 #[derive(Clone)]
@@ -53,67 +60,32 @@ pub struct ProviderConfig {
 pub struct Config {
     pub listen_addr: SocketAddr,
     pub database_url: String,
+    pub(crate) credentials: Credentials,
     pub provider_request_timeout: Duration,
     pub provider_stream_idle_timeout: Duration,
-    pub use_persisted_ports: bool,
-    /// 面向用户的应用版本;桌面壳会覆盖为自身版本,用于插件 minAppVersion 门控。
     pub app_version: String,
 }
 
 impl Config {
-    pub fn from_env() -> Result<Self> {
-        let listen_addr = env::var("CURSOR_LISTEN_ADDR")
-            .unwrap_or_else(|_| "127.0.0.1:3000".into())
-            .parse()
-            .map_err(|error| Error::Config(format!("invalid CURSOR_LISTEN_ADDR: {error}")))?;
-        let request_timeout = match env::var("CURSOR_PROVIDER_TIMEOUT_SECONDS") {
-            Ok(value) => Duration::from_secs(value.parse().map_err(|error| {
-                Error::Config(format!("invalid CURSOR_PROVIDER_TIMEOUT_SECONDS: {error}"))
-            })?),
-            Err(env::VarError::NotPresent) => DEFAULT_PROVIDER_REQUEST_TIMEOUT,
-            Err(error) => {
-                return Err(Error::Config(format!(
-                    "invalid CURSOR_PROVIDER_TIMEOUT_SECONDS: {error}"
-                )))
-            }
-        };
-        Ok(Self {
-            listen_addr,
-            database_url: database_url_from_env()?,
-            provider_request_timeout: request_timeout,
-            provider_stream_idle_timeout: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT,
-            use_persisted_ports: false,
-            app_version: env!("CARGO_PKG_VERSION").into(),
-        })
+    pub fn desktop() -> Result<Self> {
+        Self::desktop_in(default_data_dir()?)
     }
 
-    pub fn desktop() -> Result<Self> {
+    pub(crate) fn desktop_in(data_dir: PathBuf) -> Result<Self> {
         Ok(Self {
             listen_addr: "127.0.0.1:0"
                 .parse()
                 .expect("desktop listen address is static"),
-            database_url: default_database_url()?,
+            database_url: database_url_for_dir(&private_data_dir(data_dir)?)?,
+            #[cfg(not(test))]
+            credentials: Credentials::system(),
+            #[cfg(test)]
+            credentials: Credentials::fixture(),
             provider_request_timeout: DEFAULT_PROVIDER_REQUEST_TIMEOUT,
             provider_stream_idle_timeout: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT,
-            use_persisted_ports: true,
             app_version: env!("CARGO_PKG_VERSION").into(),
         })
     }
-}
-
-fn database_url_from_env() -> Result<String> {
-    match env::var("CURSOR_DATABASE_URL") {
-        Ok(database_url) => Ok(database_url),
-        Err(env::VarError::NotPresent) => default_database_url(),
-        Err(error) => Err(Error::Config(format!(
-            "invalid CURSOR_DATABASE_URL: {error}"
-        ))),
-    }
-}
-
-fn default_database_url() -> Result<String> {
-    let data_dir = managed_data_dir()?;
-    database_url_for_dir(&data_dir)
 }
 
 fn database_url_for_dir(data_dir: &std::path::Path) -> Result<String> {
@@ -121,7 +93,8 @@ fn database_url_for_dir(data_dir: &std::path::Path) -> Result<String> {
     let database_path = database_path
         .to_str()
         .ok_or_else(|| Error::Config("database path is not valid UTF-8".into()))?;
-    Ok(format!("sqlite://{database_path}"))
+    let encoded = database_path.replace('%', "%25").replace('?', "%3F");
+    Ok(format!("sqlite://{encoded}"))
 }
 
 #[cfg(test)]

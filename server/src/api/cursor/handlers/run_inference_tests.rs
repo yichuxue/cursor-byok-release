@@ -1,4 +1,21 @@
 //! Exercises the client-owned Agent inference handshake and model stream.
+#[path = "run_inference_tests/calls.rs"]
+mod calls;
+#[path = "run_inference_tests/compression.rs"]
+mod compression;
+#[path = "run_inference_tests/local_destinations.rs"]
+mod local_destinations;
+#[path = "run_inference_tests/selection.rs"]
+mod selection;
+#[path = "run_inference_tests/selection_catalog.rs"]
+mod selection_catalog;
+#[path = "run_inference_tests/subscriber_budget.rs"]
+mod subscriber_budget;
+#[path = "run_inference_tests/transport.rs"]
+mod transport;
+#[path = "run_inference_tests/upstream_budget.rs"]
+mod upstream_budget;
+
 use std::sync::{
     atomic::{AtomicUsize, Ordering},
     Arc, Mutex,
@@ -8,13 +25,10 @@ use super::CursorProxy;
 use crate::{
     cursor::{
         inference::{upstream_wire, InferenceRoute, InferenceService},
-        prompting::{PromptAssets, PromptCompiler},
         protocol::{
             connect,
             proto::{agent::v1 as agent, aiserver::v1 as ai, inference as pb},
         },
-        services::knowledge::KnowledgeService,
-        transport::TransportRegistry,
     },
     model::{
         ModelConfigInput, ModelInvocation, ModelRequest, ModelType, ProjectedContent, Usage,
@@ -73,7 +87,7 @@ async fn client_loop_receives_ready_text_tool_call_and_completion() {
         }),
         ModelEvent::Done(FinishReason::ToolUse),
     ]);
-    let (_router_directory, router) = router(store, provider.clone());
+    let router = router(store, provider.clone()).await;
     let request_id = "inference-test";
     append(
         &router,
@@ -317,11 +331,85 @@ async fn client_loop_receives_ready_text_tool_call_and_completion() {
 }
 
 #[tokio::test]
+async fn repeated_invocation_id_never_sends_a_second_request() {
+    use pb::run_inference_client_message::Message as Client;
+    use pb::run_inference_server_message::Message as Server;
+    let (_directory, store) = temp_store().await;
+    let model = store.create_model(&model_input()).await.unwrap();
+    let provider = FakeProvider::default();
+    provider.push(vec![ModelEvent::Done(FinishReason::Stop)]);
+    let router = router(store, provider.clone()).await;
+    let request_id = "inference-repeated-id";
+    let start = Client::RunRequest(pb::RunInferenceRunRequest {
+        conversation_id: "example".into(),
+        requested_model: Some(pb::InferenceRequestedModel {
+            model_id: model.model_hash,
+            ..Default::default()
+        }),
+        ..Default::default()
+    });
+    let invoke = Client::InvokeModel(pb::RunInferenceInvokeModel {
+        invocation_id: "one".into(),
+        request: Some(pb::InferenceStreamRequest::default()),
+        ..Default::default()
+    });
+    let finish = Client::FinishRun(pb::RunInferenceFinishRun::default());
+    for (seqno, message) in [start, invoke.clone(), invoke, finish]
+        .into_iter()
+        .enumerate()
+    {
+        append(
+            &router,
+            request_id,
+            seqno as i64,
+            pb::RunInferenceClientMessage {
+                message: Some(message),
+            },
+        )
+        .await;
+    }
+    let response = router
+        .oneshot(
+            Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(
+                    connect::encode_message(&agent::BidiRequestId {
+                        request_id: request_id.into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let frames = tokio::time::timeout(
+        std::time::Duration::from_secs(3),
+        axum::body::to_bytes(response.into_body(), 1_000_000),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    let ends = connect::decode_frames(&frames)
+        .unwrap()
+        .into_iter()
+        .filter(|(flags, _)| *flags == 0)
+        .filter_map(|(_, bytes)| {
+            pb::RunInferenceServerMessage::decode(bytes)
+                .unwrap()
+                .message
+        })
+        .filter(|message| matches!(message, Server::InvocationEnd(_)))
+        .count();
+    assert_eq!(provider.requests().len(), 1);
+    assert_eq!(ends, 1);
+}
+
+#[tokio::test]
 async fn plan_ask_and_debug_local_loops_complete_a_turn() {
     let (_directory, store) = temp_store().await;
     let model = store.create_model(&model_input()).await.unwrap();
     let provider = FakeProvider::default();
-    let (_router_directory, router) = router(store, provider.clone());
+    let router = router(store, provider.clone()).await;
     for mode in ["chat", "plan", "debug"] {
         complete_local_loop_turn(&router, &provider, &model.model_hash, mode).await;
     }
@@ -330,6 +418,7 @@ async fn plan_ask_and_debug_local_loops_complete_a_turn() {
 #[tokio::test]
 async fn client_loop_uses_run_request_selector_window_when_invoke_omits_context() {
     let (_directory, store) = temp_store().await;
+    let model = store.create_model(&model_input()).await.unwrap();
     let provider = FakeProvider::default();
     provider.push(vec![
         ModelEvent::Start {
@@ -346,9 +435,9 @@ async fn client_loop_uses_run_request_selector_window_when_invoke_omits_context(
         }),
         ModelEvent::Done(FinishReason::Stop),
     ]);
-    let (_router_directory, router) = router(store, provider.clone());
-    let request_id = "plugin-inference-window";
-    let model_id = "plugin:dev.cursorbyok.plugins.magpie/magpie/test/grok-4.6";
+    let router = router(store, provider.clone()).await;
+    let request_id = "selector-inference-window";
+    let model_id = model.model_hash.as_str();
     append(
         &router,
         request_id,
@@ -628,25 +717,13 @@ async fn complete_local_loop_turn(
     );
 }
 
-fn router(store: crate::store::Store, provider: FakeProvider) -> (tempfile::TempDir, axum::Router) {
-    let directory = tempfile::tempdir().unwrap();
-    let assets = PromptAssets::load(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("prompt/cursor")
-            .as_path(),
-    )
-    .unwrap();
-    let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
-    let proxy = CursorProxy::cursor(clients);
-    let knowledge = KnowledgeService::with_root(directory.path().join("rules")).unwrap();
-    (
-        directory,
-        super::router_with_proxy(registry, proxy, knowledge).0,
-    )
+async fn router(store: Store, provider: FakeProvider) -> axum::Router {
+    let (upstream, _hits, _server) = start_mock_upstream().await;
+    let (router, _service) = router_with_upstream(store, Arc::new(provider), upstream);
+    router
 }
 
-async fn temp_store() -> (tempfile::TempDir, Store) {
+pub(super) async fn temp_store() -> (tempfile::TempDir, Store) {
     let directory = tempfile::tempdir().unwrap();
     let url = format!("sqlite://{}", directory.path().join("test.db").display());
     let store = Store::connect(&url).await.unwrap();
@@ -654,7 +731,7 @@ async fn temp_store() -> (tempfile::TempDir, Store) {
 }
 
 #[derive(Clone, Default)]
-struct FakeProvider {
+pub(super) struct FakeProvider {
     requests: Arc<Mutex<Vec<ModelRequest>>>,
     events: Arc<Mutex<Vec<ModelEvent>>>,
 }
@@ -686,6 +763,56 @@ fn poison_prost(mut encoded: Vec<u8>) -> Vec<u8> {
     encoded
 }
 
+#[tokio::test]
+async fn cursor_router_keeps_local_namespaces_out_of_cursor_upstream() {
+    let (_directory, store) = temp_store().await;
+    let (upstream, hits, server) = start_mock_upstream().await;
+    let provider = Arc::new(FakeProvider::default());
+    let (router, inference) = router_with_upstream(store.clone(), provider, upstream);
+    for (method, path) in [
+        ("GET", "/__byok-api__"),
+        ("GET", "/__byok-api__/api/models"),
+        ("POST", "/__byok-api__/api/models"),
+        ("PUT", "/__byok-api__/api/settings/external-api"),
+        ("DELETE", "/__byok-api__/api/models/example"),
+        ("POST", "/__byok-api__/healthz"),
+        ("GET", "/__byok-api__/unknown?check=1"),
+        ("GET", "/byok"),
+        ("GET", "/byok/v1/models"),
+        ("POST", "/byok/v1/unknown"),
+    ] {
+        let request = Request::builder()
+            .method(method)
+            .uri(path)
+            .body(Body::from("local-only"))
+            .unwrap();
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(response.status(), StatusCode::NOT_FOUND, "{method} {path}");
+    }
+    let response = router
+        .clone()
+        .oneshot(
+            Request::get("/__byok-api__/healthz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    let request = Request::post("/aiserver.v1.ExampleService/Unknown")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(
+        router.oneshot(request).await.unwrap().status(),
+        StatusCode::OK
+    );
+    assert_eq!(hits.load(Ordering::SeqCst), 1);
+    inference.shutdown().await;
+    server.abort();
+    store.close().await;
+}
+
 async fn start_mock_upstream() -> (String, Arc<AtomicUsize>, tokio::task::JoinHandle<()>) {
     let hits = Arc::new(AtomicUsize::new(0));
     let counted = hits.clone();
@@ -706,24 +833,15 @@ async fn start_mock_upstream() -> (String, Arc<AtomicUsize>, tokio::task::JoinHa
     (url, hits, server)
 }
 
-fn router_with_upstream(
+pub(super) fn router_with_upstream(
     store: Store,
-    provider: FakeProvider,
+    provider: Arc<dyn Provider>,
     upstream: String,
-) -> (tempfile::TempDir, axum::Router, Arc<InferenceService>) {
-    let directory = tempfile::tempdir().unwrap();
-    let assets = PromptAssets::load(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("prompt/cursor")
-            .as_path(),
-    )
-    .unwrap();
+) -> (axum::Router, InferenceService) {
     let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(store, Arc::new(provider), PromptCompiler::new(assets));
     let proxy = CursorProxy::with_upstream(clients, upstream);
-    let knowledge = KnowledgeService::with_root(directory.path().join("rules")).unwrap();
-    let (router, inference) = super::router_with_proxy(registry, proxy, knowledge);
-    (directory, router, inference)
+    let api = super::router_with_proxy(store, provider, proxy);
+    (api.router, api.inference)
 }
 
 async fn append_raw(router: &axum::Router, body: Vec<u8>) {
@@ -795,13 +913,29 @@ async fn run_inference_sse_status(
         .status()
 }
 
+fn known_official(inference: &InferenceService) {
+    use crate::cursor::services::official_catalog::{OfficialCatalog, OfficialSlug};
+
+    inference.catalog().remember_run_ready(
+        OfficialCatalog::token_key(&Default::default()),
+        vec![OfficialSlug {
+            slug: "composer-2".into(),
+            advertised: true,
+            valid: true,
+            blocked: false,
+            legacy_aliases: vec!["composer-alias".into()],
+        }],
+    );
+}
+
 #[tokio::test]
-async fn fail_open_official_session_survives_prost_decode_failures() {
+async fn confirmed_official_session_survives_prost_decode_failures() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, inference) = router_with_upstream(store, provider, upstream);
-    let request_id = "fail-open-official";
+    let (router, inference) = router_with_upstream(store, Arc::new(provider), upstream);
+    known_official(&inference);
+    let request_id = "confirmed-official";
     let run = pb::RunInferenceClientMessage {
         message: Some(pb::run_inference_client_message::Message::RunRequest(
             pb::RunInferenceRunRequest {
@@ -822,7 +956,7 @@ async fn fail_open_official_session_survives_prost_decode_failures() {
     assert_eq!(hits.load(Ordering::SeqCst), 1);
     assert!(matches!(
         inference.route(request_id),
-        Some(InferenceRoute::Upstream)
+        Some(InferenceRoute::Upstream(_))
     ));
 
     assert_eq!(
@@ -861,44 +995,71 @@ async fn fail_open_official_session_survives_prost_decode_failures() {
     )
     .await;
     assert!(hits.load(Ordering::SeqCst) >= 4);
-    assert!(inference.route(request_id).is_none());
+    assert!(matches!(
+        inference.route(request_id),
+        Some(InferenceRoute::Upstream(_))
+    ));
 }
 
 #[tokio::test]
-async fn fail_open_unknown_bidi_append_and_poisoned_sse_request_id() {
+async fn unknown_or_incomplete_model_selection_never_forwards_the_prompt() {
     let (_directory, store) = temp_store().await;
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, inference) = router_with_upstream(store, provider, upstream);
-    let request_id = "fail-open-unknown";
-    let payload = poison_prost(
+    let (router, inference) = router_with_upstream(store, Arc::new(provider.clone()), upstream);
+    known_official(&inference);
+    let request_id = "unknown";
+    for body in [vec![0xff], vec![0x7a, 1, 0]] {
+        assert_eq!(
+            append_raw_expect_status(&router, body).await,
+            StatusCode::BAD_REQUEST
+        );
+    }
+    let run = |name: &str| {
         pb::RunInferenceClientMessage {
             message: Some(pb::run_inference_client_message::Message::RunRequest(
                 pb::RunInferenceRunRequest {
                     conversation_id: "conv-unknown".into(),
                     requested_model: Some(pb::InferenceRequestedModel {
-                        model_id: "gpt-5.6-sol-medium".into(),
+                        model_id: name.into(),
                         ..Default::default()
                     }),
                     ..Default::default()
                 },
             )),
         }
-        .encode_to_vec(),
-    );
-    let mut body = bidi_append_bytes(request_id, 0, payload);
-    upstream_wire::append_length_delimited_field(&mut body, 99, b"unknown-oneof");
-    append_raw(&router, body).await;
-    assert_eq!(hits.load(Ordering::SeqCst), 1);
-    assert!(matches!(
-        inference.route(request_id),
-        Some(InferenceRoute::Upstream)
-    ));
-    assert_eq!(
-        run_inference_sse_status(&router, request_id, true).await,
-        StatusCode::OK
-    );
-    assert!(hits.load(Ordering::SeqCst) >= 2);
+        .encode_to_vec()
+    };
+    let missing_start = pb::RunInferenceClientMessage {
+        message: Some(pb::run_inference_client_message::Message::InvokeModel(
+            pb::RunInferenceInvokeModel {
+                invocation_id: "early".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    for (sequence, payload) in [
+        (0, run("unknown-model")),
+        (0, poison_prost(run("unknown-model"))),
+        (1, missing_start.encode_to_vec()),
+    ] {
+        let body = bidi_append_bytes(request_id, sequence, payload);
+        assert_eq!(
+            append_raw_expect_status(&router, body).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(inference.route(request_id).is_none());
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 0);
+    assert!(provider.requests().is_empty());
+    for name in ["composer-2", "composer-alias", "auto"] {
+        append_raw(&router, bidi_append_bytes(name, 0, run(name))).await;
+        assert!(matches!(
+            inference.route(name),
+            Some(InferenceRoute::Upstream(_))
+        ));
+    }
+    assert_eq!(hits.load(Ordering::SeqCst), 3);
 }
 
 #[tokio::test]
@@ -907,7 +1068,7 @@ async fn local_byok_corrupted_run_request_returns_400_without_upstream_leak() {
     let model = store.create_model(&model_input()).await.unwrap();
     let provider = FakeProvider::default();
     let (upstream, hits, _server) = start_mock_upstream().await;
-    let (_router_dir, router, _inference) = router_with_upstream(store, provider, upstream);
+    let (router, _inference) = router_with_upstream(store, Arc::new(provider), upstream);
     let request_id = "fail-closed-local";
     let run = pb::RunInferenceClientMessage {
         message: Some(pb::run_inference_client_message::Message::RunRequest(

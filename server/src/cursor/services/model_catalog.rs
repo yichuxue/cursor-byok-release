@@ -1,4 +1,7 @@
 //! Publishes the configured model catalog to Cursor.
+#[cfg(test)]
+mod scope_tests;
+
 use axum::{
     body::{Body, Bytes},
     extract::{Extension, State},
@@ -9,11 +12,45 @@ use prost::Message;
 
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
-    cursor::{protocol::proto::agent::v1 as agent, transport::TransportRegistry},
+    cursor::protocol::{connect, proto::agent::v1 as agent},
     model::{format_token_count, parse_token_count, resolve_default_model_id, ModelConfig},
-    plugin::PluginModelDescriptor,
+    store::Store,
     Error, Result,
 };
+
+const REQUEST_LIMIT: usize = 64 * 1024;
+const MAX_UNARY_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CATALOG_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
+
+async fn consume_body(request: Request<Body>) -> Result<()> {
+    axum::body::to_bytes(request.into_body(), MAX_UNARY_BODY_BYTES)
+        .await
+        .map_err(|error| Error::Protocol(format!("cannot read request body: {error}")))?;
+    Ok(())
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct AvailableModelsRequest {
+    #[prost(bool, tag = "9")]
+    for_automations: bool,
+    #[prost(int32, tag = "10")]
+    scope: i32,
+    #[prost(string, optional, tag = "13")]
+    admin_settings_group_public_id: Option<String>,
+}
+
+fn require_user_scope(body: &[u8]) -> Result<()> {
+    let request = connect::decode_unary_limited::<AvailableModelsRequest>(body, REQUEST_LIMIT)?;
+    if request.for_automations
+        || !matches!(request.scope, 0 | 1)
+        || request.admin_settings_group_public_id.is_some()
+    {
+        return Err(Error::Protocol(
+            "Expected a user model catalog request".into(),
+        ));
+    }
+    Ok(())
+}
 
 #[derive(Clone, PartialEq, Message)]
 struct AvailableModelsAddition {
@@ -21,6 +58,14 @@ struct AvailableModelsAddition {
     model_names: Vec<String>,
     #[prost(message, repeated, tag = "2")]
     models: Vec<AvailableModel>,
+    #[prost(message, optional, tag = "4")]
+    composer_model_config: Option<FeatureModelConfig>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct FeatureModelConfig {
+    #[prost(string, tag = "1")]
+    default_model: String,
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -41,6 +86,8 @@ struct AvailableModel {
     supports_images: Option<bool>,
     #[prost(bool, optional, tag = "14")]
     supports_max_mode: Option<bool>,
+    #[prost(int32, optional, tag = "15")]
+    context_token_limit: Option<i32>,
     #[prost(string, optional, tag = "17")]
     client_display_name: Option<String>,
     #[prost(string, optional, tag = "18")]
@@ -53,6 +100,8 @@ struct AvailableModel {
     is_recommended_for_background_composer: Option<bool>,
     #[prost(bool, optional, tag = "22")]
     supports_plan_mode: Option<bool>,
+    #[prost(bool, optional, tag = "23")]
+    is_user_added: Option<bool>,
     #[prost(string, optional, tag = "24")]
     inputbox_short_model_name: Option<String>,
     #[prost(bool, optional, tag = "25")]
@@ -220,7 +269,9 @@ const CONTEXTS: [(&str, &str); 5] = [
     ("800k", "800K"),
     ("1m", "1M"),
 ];
-const EFFORTS: [(&str, &str); 5] = [
+const EFFORTS: [(&str, &str); 7] = [
+    ("default", "Default"),
+    ("none", "Off"),
     ("low", "Low"),
     ("medium", "Medium"),
     ("high", "High"),
@@ -247,35 +298,51 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
 }
 
 pub async fn available_models(
-    State(registry): State<TransportRegistry>,
+    State(store): State<Store>,
     Extension(proxy): Extension<CursorProxy>,
     Extension(catalog): Extension<super::official_catalog::OfficialCatalog>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
-    };
+    let local_auth = crate::local_app::request_uses_local_cursor_token(request.headers());
+    let (parts, body) = request.into_parts();
+    let body = axum::body::to_bytes(body, REQUEST_LIMIT)
+        .await
+        .map_err(|_| Error::Protocol("Cannot read AvailableModels request".into()))?;
+    let scope = require_user_scope(&body);
+    let request = Request::from_parts(parts, Body::from(body));
+    if let Err(error) = scope {
+        if local_auth {
+            return Err(error);
+        }
+        return proxy::forward(Extension(proxy), request).await;
+    }
+    let models = store.models().await?;
     tracing::info!(
         model_count = models.len(),
-        plugin_model_count = plugin_models.len(),
         "appending BYOK models to Cursor AvailableModels"
     );
-    let mut available_models = models.iter().map(available_model).collect::<Vec<_>>();
-    available_models.extend(plugin_models.iter().map(available_plugin_model));
+    let composer_model_config = if local_auth {
+        let stored_default = store.default_model_id().await?;
+        default_model_id(&models, stored_default.as_deref())
+            .map(|default_model| FeatureModelConfig { default_model })
+    } else {
+        None
+    };
     let local = AvailableModelsAddition {
         model_names: models
             .iter()
             .map(|model| model.model_hash.clone())
-            .chain(plugin_models.iter().map(|model| model.id.clone()))
             .collect(),
-        models: available_models,
+        models: models.iter().map(available_model).collect(),
+        composer_model_config,
     }
     .encode_to_vec();
+    if local_auth {
+        return Ok(local_response(local));
+    }
     let token = super::official_catalog::OfficialCatalog::token_key(request.headers());
     let has_real_cursor_auth = request.headers().contains_key(header::AUTHORIZATION)
-        && !crate::local_app::request_uses_local_cursor_token(request.headers());
+        || request.headers().contains_key(header::COOKIE);
     let byok_hashes = models
         .iter()
         .map(|model| model.model_hash.clone())
@@ -291,34 +358,33 @@ pub async fn available_models(
         ),
         Err(error) => {
             tracing::warn!(%error, "Cursor AvailableModels upstream unavailable");
-            fallback_available_models(&catalog, token, &byok_hashes, local, has_real_cursor_auth)
+            fallback_available_models(&catalog, token, local, has_real_cursor_auth)
         }
     }
 }
 
 pub async fn usable_models(
-    State(registry): State<TransportRegistry>,
+    State(store): State<Store>,
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
-    };
+    let models = store.models().await?;
+    let agent_models = models
+        .iter()
+        .filter(|model| model.provider_type().supports_agent())
+        .collect::<Vec<_>>();
     tracing::info!(
-        model_count = models.len(),
-        plugin_model_count = plugin_models.len(),
+        model_count = agent_models.len(),
         "appending BYOK models to Cursor GetUsableModels"
     );
     let local = UsableModelsAddition {
-        models: models
-            .iter()
-            .map(usable_model)
-            .chain(plugin_models.iter().map(usable_plugin_model))
-            .collect(),
+        models: agent_models.into_iter().map(usable_model).collect(),
     }
     .encode_to_vec();
+    if crate::local_app::request_uses_local_cursor_token(request.headers()) {
+        consume_body(request).await?;
+        return Ok(local_response(local));
+    }
     match proxy::forward_buffered(&proxy, request).await {
         Ok(upstream) => merge_response(upstream, local),
         Err(error) => {
@@ -329,79 +395,87 @@ pub async fn usable_models(
 }
 
 pub async fn default_model_for_cli(
-    State(registry): State<TransportRegistry>,
+    State(store): State<Store>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
-    let stored = registry.store().default_model_id().await?;
+    let local_auth = crate::local_app::request_uses_local_cursor_token(request.headers());
+    let models = store.models().await?;
+    let stored = store.default_model_id().await?;
+    let local_default = default_model_details(&models, stored.as_deref());
+    if !local_auth && local_default.is_none() {
+        return proxy::forward(Extension(proxy), request).await;
+    }
+    consume_body(request).await?;
     Ok(local_response(
         agent::GetDefaultModelForCliResponse {
-            model: default_model_details(&models, &plugin_models, stored.as_deref()),
+            model: local_default,
         }
         .encode_to_vec(),
     ))
 }
 
-pub async fn default_model(State(registry): State<TransportRegistry>) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
-    let stored = registry.store().default_model_id().await?;
+pub async fn default_model(
+    State(store): State<Store>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
+) -> Result<Response<Body>> {
+    let local_auth = crate::local_app::request_uses_local_cursor_token(request.headers());
+    let models = store.models().await?;
+    let stored = store.default_model_id().await?;
+    let local_default = default_model_id(&models, stored.as_deref());
+    if !local_auth && local_default.is_none() {
+        return proxy::forward(Extension(proxy), request).await;
+    }
+    consume_body(request).await?;
     Ok(local_response(
-        default_model_response(&models, &plugin_models, stored.as_deref()).encode_to_vec(),
+        default_model_response(&models, stored.as_deref()).encode_to_vec(),
     ))
 }
 
 pub async fn default_model_nudge(
-    State(registry): State<TransportRegistry>,
+    State(store): State<Store>,
+    Extension(proxy): Extension<CursorProxy>,
+    request: Request<Body>,
 ) -> Result<Response<Body>> {
-    let models = registry.store().models().await?;
-    let plugin_models = configured_plugin_models(&registry).await;
-    Ok(local_response(
-        default_model_nudge_response(&models, &plugin_models).encode_to_vec(),
-    ))
-}
-
-async fn configured_plugin_models(registry: &TransportRegistry) -> Vec<PluginModelDescriptor> {
-    match registry.plugins() {
-        Some(plugins) => plugins.configured_models().await,
-        None => Vec::new(),
+    let local_auth = crate::local_app::request_uses_local_cursor_token(request.headers());
+    let models = store.models().await?;
+    let stored = store.default_model_id().await?;
+    if !local_auth && default_model_id(&models, stored.as_deref()).is_none() {
+        return proxy::forward(Extension(proxy), request).await;
     }
+    consume_body(request).await?;
+    Ok(local_response(
+        default_model_nudge_response(&models).encode_to_vec(),
+    ))
 }
 
 fn default_model_details(
     models: &[ModelConfig],
-    plugin_models: &[PluginModelDescriptor],
     stored_default: Option<&str>,
 ) -> Option<agent::ModelDetails> {
-    let model_id = default_model_id(models, plugin_models, stored_default)?;
-    if let Some(model) = models.iter().find(|model| model.model_hash == model_id) {
-        return Some(usable_model(model));
-    }
-    plugin_models
+    let model_id = default_model_id(models, stored_default)?;
+    models
         .iter()
-        .find(|model| model.id == model_id)
-        .map(usable_plugin_model)
+        .filter(|model| model.provider_type().supports_agent())
+        .find(|model| model.model_hash == model_id)
+        .map(usable_model)
 }
 
-fn default_model_id(
-    models: &[ModelConfig],
-    plugin_models: &[PluginModelDescriptor],
-    stored_default: Option<&str>,
-) -> Option<String> {
+fn default_model_id(models: &[ModelConfig], stored_default: Option<&str>) -> Option<String> {
     let available = models
         .iter()
+        .filter(|model| model.provider_type().supports_agent())
         .map(|model| model.model_hash.clone())
-        .chain(plugin_models.iter().map(|model| model.id.clone()))
         .collect::<Vec<_>>();
     resolve_default_model_id(stored_default, &available)
 }
 
 fn default_model_response(
     models: &[ModelConfig],
-    plugin_models: &[PluginModelDescriptor],
     stored_default: Option<&str>,
 ) -> DefaultModelResponse {
-    let model = default_model_id(models, plugin_models, stored_default).unwrap_or_default();
+    let model = default_model_id(models, stored_default).unwrap_or_default();
     DefaultModelResponse {
         thinking_model: model.clone(),
         model,
@@ -410,17 +484,14 @@ fn default_model_response(
     }
 }
 
-fn default_model_nudge_response(
-    models: &[ModelConfig],
-    plugin_models: &[PluginModelDescriptor],
-) -> DefaultModelNudgeDataResponse {
+fn default_model_nudge_response(models: &[ModelConfig]) -> DefaultModelNudgeDataResponse {
     DefaultModelNudgeDataResponse {
         nudge_date: "0".into(),
         should_default_switch_on_new_chat: false,
         models_with_no_default_switch: models
             .iter()
+            .filter(|model| model.provider_type().supports_agent())
             .map(|model| model.model_hash.clone())
-            .chain(plugin_models.iter().map(|model| model.id.clone()))
             .collect(),
         conversion_model_override: String::new(),
     }
@@ -439,7 +510,7 @@ fn merge_available_models(
             status = %upstream.status,
             "Cursor AvailableModels upstream rejected request"
         );
-        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
+        return fallback_available_models(catalog, token, extra, has_real_cursor_auth);
     }
     let (framed, payload) = match unary_payload(&upstream.body) {
         Ok(value) => value,
@@ -453,9 +524,9 @@ fn merge_available_models(
     };
     if !super::official_catalog::has_official_models(&payload) {
         tracing::warn!("Cursor AvailableModels returned no official models");
-        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
+        return fallback_available_models(catalog, token, extra, has_real_cursor_auth);
     }
-    catalog.remember_available_models_payload(&payload);
+    catalog.remember_available_models_payload(token, &payload);
     if let Ok(slugs) =
         super::official_catalog::slugs_from_available_models_payload(&payload, byok_hashes)
     {
@@ -468,16 +539,10 @@ fn merge_available_models(
 fn fallback_available_models(
     catalog: &super::official_catalog::OfficialCatalog,
     token: super::official_catalog::TokenKey,
-    byok_hashes: &std::collections::HashSet<String>,
     local: Vec<u8>,
     has_real_cursor_auth: bool,
 ) -> Result<Response<Body>> {
-    if let Some(official) = catalog.cached_available_models_payload() {
-        if let Ok(slugs) =
-            super::official_catalog::slugs_from_available_models_payload(&official, byok_hashes)
-        {
-            catalog.remember_available_models(token, slugs);
-        }
+    if let Some(official) = catalog.cached_available_models_payload(token) {
         tracing::warn!(
             official_bytes = official.len(),
             local_bytes = local.len(),
@@ -541,17 +606,28 @@ fn append_catalog_bytes(framed: bool, payload: &[u8], extra: &[u8]) -> Bytes {
 }
 
 fn local_response(body: Vec<u8>) -> Response<Body> {
+    let length = body.len();
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = StatusCode::OK;
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/proto"),
     );
+    response.headers_mut().insert(
+        header::CONTENT_LENGTH,
+        length
+            .to_string()
+            .parse()
+            .expect("body length is always a valid header value"),
+    );
+    response
+        .headers_mut()
+        .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
     response
 }
 
 fn unary_payload(body: &Bytes) -> Result<(bool, std::borrow::Cow<'_, [u8]>)> {
-    use crate::cursor::protocol::connect::{decompress_payload, COMPRESSION_FLAG};
+    use crate::cursor::protocol::connect::{decompress_payload_limited, COMPRESSION_FLAG};
     if body.len() < 5 {
         return Ok((false, std::borrow::Cow::Borrowed(body)));
     }
@@ -563,7 +639,8 @@ fn unary_payload(body: &Bytes) -> Result<(bool, std::borrow::Cow<'_, [u8]>)> {
     match flags {
         0 => Ok((true, std::borrow::Cow::Borrowed(&body[5..]))),
         COMPRESSION_FLAG => {
-            let decompressed = decompress_payload(flags, body.slice(5..))?;
+            let decompressed =
+                decompress_payload_limited(flags, body.slice(5..), MAX_CATALOG_DECOMPRESSED_BYTES)?;
             Ok((true, std::borrow::Cow::Owned(decompressed.to_vec())))
         }
         _ => Err(Error::Protocol(format!(
@@ -573,15 +650,28 @@ fn unary_payload(body: &Bytes) -> Result<(bool, std::borrow::Cow<'_, [u8]>)> {
 }
 
 fn available_model(model: &ModelConfig) -> AvailableModel {
+    if !model.provider_type().supports_agent() {
+        return AvailableModel {
+            name: model.model_hash.clone(),
+            default_on: true,
+            supports_agent: Some(false),
+            supports_thinking: Some(false),
+            supports_images: Some(false),
+            supports_max_mode: Some(false),
+            supports_non_max_mode: Some(true),
+            context_token_limit: model
+                .context_window_tokens
+                .and_then(|tokens| i32::try_from(tokens).ok()),
+            client_display_name: Some(model.display_name.clone()),
+            server_model_name: Some(model.model_hash.clone()),
+            inputbox_short_model_name: Some(model.display_name.clone()),
+            is_user_added: Some(true),
+            ..Default::default()
+        };
+    }
     let contexts = context_options(model.context_window_tokens);
     let tooltip = model_tooltip(model);
-    let variants = model_variants(
-        &model.model_hash,
-        &model.display_name,
-        &tooltip,
-        &contexts,
-        true,
-    );
+    let variants = model_variants(&model.model_hash, &model.display_name, &tooltip, &contexts);
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -595,6 +685,8 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         supports_thinking: Some(true),
         supports_images: Some(true),
         supports_max_mode: Some(true),
+        context_token_limit: None,
+        is_user_added: None,
         client_display_name: Some(model.display_name.clone()),
         server_model_name: Some(model.model_hash.clone()),
         supports_non_max_mode: Some(true),
@@ -604,7 +696,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
         inputbox_short_model_name: Some(model.display_name.clone()),
         supports_sandboxing: Some(true),
         supports_cmd_k: Some(false),
-        parameter_definitions: model_parameters(&contexts, true),
+        parameter_definitions: model_parameters(&contexts),
         variants,
         legacy_slugs,
         named_model_section_index: Some(1),
@@ -633,10 +725,7 @@ fn provider_host(base_url: &str) -> String {
         .unwrap_or_else(|| base_url.trim().into())
 }
 
-fn model_parameters(
-    contexts: &[(String, String)],
-    thinking: bool,
-) -> Vec<ModelParameterDefinition> {
+fn model_parameters(contexts: &[(String, String)]) -> Vec<ModelParameterDefinition> {
     let mut parameters = vec![ModelParameterDefinition {
         id: "context".into(),
         name: "Context".into(),
@@ -655,26 +744,24 @@ fn model_parameters(
         }),
         is_cycleable_by_hotkey: Some(false),
     }];
-    if thinking {
-        parameters.push(ModelParameterDefinition {
-            id: "reasoning".into(),
-            name: "Effort".into(),
-            markdown_tooltip: Some("Effort the model uses to generate its response.".into()),
-            parameter_type: Some(ModelParameterType {
-                boolean_parameter: None,
-                enum_parameter: Some(EnumParameter {
-                    values: EFFORTS
-                        .into_iter()
-                        .map(|(value, display_name)| EnumParameterValue {
-                            value: value.into(),
-                            display_name: Some(display_name.into()),
-                        })
-                        .collect(),
-                }),
+    parameters.push(ModelParameterDefinition {
+        id: "reasoning".into(),
+        name: "Effort".into(),
+        markdown_tooltip: Some("Effort the model uses to generate its response.".into()),
+        parameter_type: Some(ModelParameterType {
+            boolean_parameter: None,
+            enum_parameter: Some(EnumParameter {
+                values: EFFORTS
+                    .into_iter()
+                    .map(|(value, display_name)| EnumParameterValue {
+                        value: value.into(),
+                        display_name: Some(display_name.into()),
+                    })
+                    .collect(),
             }),
-            is_cycleable_by_hotkey: Some(true),
-        });
-    }
+        }),
+        is_cycleable_by_hotkey: Some(true),
+    });
     parameters.push(ModelParameterDefinition {
         id: "fast".into(),
         name: "Fast".into(),
@@ -706,23 +793,10 @@ fn model_variants(
     display_name: &str,
     tooltip: &TooltipData,
     contexts: &[(String, String)],
-    thinking: bool,
 ) -> Vec<ModelVariant> {
-    // 非思考模型没有 Effort 轴,变体网格只剩 Context × Fast。
-    let efforts: &[Option<(&str, &str)>] = if thinking {
-        &[
-            Some(EFFORTS[0]),
-            Some(EFFORTS[1]),
-            Some(EFFORTS[2]),
-            Some(EFFORTS[3]),
-            Some(EFFORTS[4]),
-        ]
-    } else {
-        &[None]
-    };
-    let mut variants = Vec::with_capacity(contexts.len() * efforts.len() * 2);
+    let mut variants = Vec::with_capacity(contexts.len() * EFFORTS.len() * 2);
     for (context, context_name) in contexts {
-        for effort in efforts {
+        for effort in EFFORTS {
             for fast in [false, true] {
                 variants.push(model_variant(
                     name,
@@ -730,7 +804,7 @@ fn model_variants(
                     tooltip,
                     context,
                     context_name,
-                    *effort,
+                    effort,
                     fast,
                 ));
             }
@@ -745,14 +819,14 @@ fn model_variant(
     tooltip: &TooltipData,
     context: &str,
     context_name: &str,
-    effort: Option<(&str, &str)>,
+    (effort, effort_name): (&str, &str),
     fast: bool,
 ) -> ModelVariant {
     let mut suffix = Vec::with_capacity(3);
     if context != DEFAULT_CONTEXT {
         suffix.push(context_name);
     }
-    if let Some((_, effort_name)) = effort {
+    if effort != "default" {
         suffix.push(effort_name);
     }
     if fast {
@@ -766,22 +840,21 @@ fn model_variant(
             "{display_name} <span style=\"color: var(--cursor-text-tertiary);\">{suffix}</span>"
         )
     };
-    let is_default =
-        context == DEFAULT_CONTEXT && !fast && effort.is_none_or(|(effort, _)| effort == "high");
-    let mut parameter_values = vec![ModelParameterValue {
-        id: "context".into(),
-        value: context.into(),
-    }];
-    if let Some((effort, _)) = effort {
-        parameter_values.push(ModelParameterValue {
+    let is_default = context == DEFAULT_CONTEXT && !fast && effort == "default";
+    let parameter_values = vec![
+        ModelParameterValue {
+            id: "context".into(),
+            value: context.into(),
+        },
+        ModelParameterValue {
             id: "reasoning".into(),
             value: effort.into(),
-        });
-    }
-    parameter_values.push(ModelParameterValue {
-        id: "fast".into(),
-        value: fast.to_string(),
-    });
+        },
+        ModelParameterValue {
+            id: "fast".into(),
+            value: fast.to_string(),
+        },
+    ];
     ModelVariant {
         parameter_values,
         display_name: display_name.clone(),
@@ -790,17 +863,11 @@ fn model_variant(
         is_default_non_max_config: is_default.then_some(true),
         tooltip_data: Some(tooltip.clone()),
         display_name_outside_picker: Some(display_name),
-        variant_string_representation: Some(match effort {
-            Some((effort, _)) => {
-                format!("{name}[context={context},reasoning={effort},fast={fast}]")
-            }
-            None => format!("{name}[context={context},fast={fast}]"),
-        }),
+        variant_string_representation: Some(format!(
+            "{name}[context={context},reasoning={effort},fast={fast}]"
+        )),
         legacy_slug: Some(format!(
-            "{name}-{context}{}{}",
-            effort
-                .map(|(effort, _)| format!("-{effort}"))
-                .unwrap_or_default(),
+            "{name}-{context}-{effort}{}",
             if fast { "-fast" } else { "" }
         )),
     }
@@ -812,69 +879,11 @@ fn model_tooltip(model: &ModelConfig) -> TooltipData {
     }
 }
 
-fn available_plugin_model(model: &PluginModelDescriptor) -> AvailableModel {
-    let tooltip = TooltipData {
-        markdown_content: model.description.clone(),
-    };
-    // Effort 与上下文档位由宿主统一提供,与内置模型一致;插件不再声明这两项。
-    let contexts = context_options(None);
-    let variants = model_variants(&model.id, &model.display_name, &tooltip, &contexts, true);
-    let legacy_slugs = variants
-        .iter()
-        .filter_map(|variant| variant.legacy_slug.clone())
-        .collect();
-    AvailableModel {
-        name: model.id.clone(),
-        default_on: true,
-        supports_agent: Some(true),
-        degradation_status: Some(0),
-        tooltip_data: Some(tooltip.clone()),
-        supports_thinking: Some(true),
-        supports_images: Some(model.images),
-        supports_max_mode: Some(false),
-        client_display_name: Some(model.display_name.clone()),
-        server_model_name: Some(model.id.clone()),
-        supports_non_max_mode: Some(true),
-        tooltip_data_for_max_mode: Some(tooltip.clone()),
-        is_recommended_for_background_composer: Some(false),
-        supports_plan_mode: Some(true),
-        inputbox_short_model_name: Some(model.display_name.clone()),
-        supports_sandboxing: Some(true),
-        supports_cmd_k: Some(false),
-        parameter_definitions: model_parameters(&contexts, true),
-        variants,
-        legacy_slugs,
-        named_model_section_index: Some(1),
-        vendor_name: Some(model.provider_type.clone()),
-        vendor: Some(AvailableModelVendor {
-            id: 6,
-            display_name: model.provider_type.clone(),
-        }),
-        model_picker_badges: vec![ModelPickerBadge {
-            label: model.plugin_name.clone(),
-            variant: 1,
-            dismiss_on_selection: false,
-        }],
-    }
-}
-
 fn cli_local_model_credentials() -> agent::model_details::Credentials {
     agent::model_details::Credentials::ApiKeyCredentials(agent::ApiKeyCredentials {
         api_key: CLI_LOCAL_MODEL_API_KEY.into(),
         base_url: None,
     })
-}
-
-fn usable_plugin_model(model: &PluginModelDescriptor) -> agent::ModelDetails {
-    agent::ModelDetails {
-        model_id: model.id.clone(),
-        display_model_id: model.id.clone(),
-        display_name: model.display_name.clone(),
-        display_name_short: model.display_name.clone(),
-        thinking_details: Some(agent::ThinkingDetails::default()),
-        credentials: Some(cli_local_model_credentials()),
-        ..Default::default()
-    }
 }
 
 fn usable_model(model: &ModelConfig) -> agent::ModelDetails {
@@ -883,7 +892,9 @@ fn usable_model(model: &ModelConfig) -> agent::ModelDetails {
         display_model_id: model.model_hash.clone(),
         display_name: model.display_name.clone(),
         display_name_short: model.display_name.clone(),
-        thinking_details: Some(agent::ThinkingDetails::default()),
+        thinking_details: model
+            .configured_effort()
+            .map(|_| agent::ThinkingDetails::default()),
         credentials: Some(cli_local_model_credentials()),
         ..Default::default()
     }
@@ -903,7 +914,8 @@ mod tests {
             model_type: ModelType::OpenAi,
             base_url: "https://provider.example/v1/chat/completions".into(),
             use_full_url: true,
-            api_key: "provider-secret".into(),
+            credential_ref: "provider-secret".into(),
+            channel_id: None,
             tooltip_data: "Local Model".into(),
             model_id: "upstream-model".into(),
             reasoning_effort: None,
@@ -940,54 +952,77 @@ mod tests {
     }
 
     #[test]
-    fn cli_plugin_model_details_use_local_routing_credentials() {
-        let details = usable_plugin_model(&PluginModelDescriptor {
-            id: "plugin:test/provider/model".into(),
-            plugin_id: "plugin:test".into(),
-            plugin_name: "Test Plugin".into(),
-            provider_id: "provider".into(),
-            model_id: "model".into(),
-            display_name: "Plugin Model".into(),
-            description: None,
-            icon: String::new(),
-            provider_type: "test".into(),
-            max_output_tokens: None,
-            images: false,
-            enabled: true,
-        });
-        assert_eq!(details.model_id, "plugin:test/provider/model");
-        let agent::model_details::Credentials::ApiKeyCredentials(credentials) =
-            details.credentials.expect("API credentials")
-        else {
-            panic!("expected API key credentials");
-        };
-        assert_eq!(credentials.api_key, CLI_LOCAL_MODEL_API_KEY);
-        assert_eq!(credentials.base_url, None);
+    fn gemini_catalog_declares_only_implemented_text_capabilities() {
+        let mut config = model();
+        config.model_type = ModelType::Gemini;
+        config.context_window_tokens = Some(32768);
+        let catalog = available_model(&config);
+        assert_eq!(catalog.supports_agent, Some(false));
+        assert_eq!(catalog.supports_images, Some(false));
+        assert_eq!(catalog.supports_thinking, Some(false));
+        assert_eq!(catalog.supports_max_mode, Some(false));
+        assert_eq!(catalog.context_token_limit, Some(32768));
+        assert!(catalog.parameter_definitions.is_empty());
+        assert!(catalog.variants.is_empty());
+        assert!(catalog.legacy_slugs.is_empty());
     }
 
     #[test]
-    fn cli_default_responses_prefer_the_persisted_model() {
+    fn catalog_defaults_do_not_select_an_effort_or_turn_on_thinking() {
+        let mut config = model();
+        for saved in [None, Some("low"), Some("xhigh")] {
+            config.reasoning_effort = saved.map(str::to_owned);
+            let catalog = available_model(&config);
+            let defaults = catalog
+                .variants
+                .iter()
+                .filter(|variant| variant.is_default_non_max_config == Some(true))
+                .collect::<Vec<_>>();
+            assert_eq!(defaults.len(), 1);
+            let variant = defaults[0];
+            assert_eq!(variant.is_default_max_config, Some(true));
+            assert!(variant
+                .parameter_values
+                .iter()
+                .any(|parameter| { parameter.id == "reasoning" && parameter.value == "default" }));
+            assert!(catalog.variants.iter().any(|variant| {
+                variant
+                    .parameter_values
+                    .iter()
+                    .any(|parameter| parameter.id == "reasoning" && parameter.value == "none")
+            }));
+            assert_eq!(
+                usable_model(&config).thinking_details.is_some(),
+                saved.is_some()
+            );
+        }
+    }
+
+    #[test]
+    fn cli_and_editor_require_an_explicit_available_default() {
         let mut second = model();
         second.model_hash = "second-model-hash".into();
         second.display_name = "Second Model".into();
         let models = vec![model(), second];
 
-        let details = default_model_details(&models, &[], None).expect("default model");
-        assert_eq!(details.model_id, "local-model-hash");
+        assert!(default_model_details(&models, None).is_none());
+        assert!(default_model_response(&models, None).model.is_empty());
 
         let details =
-            default_model_details(&models, &[], Some("second-model-hash")).expect("default model");
+            default_model_details(&models, Some("second-model-hash")).expect("default model");
         assert_eq!(details.model_id, "second-model-hash");
         assert_eq!(details.display_name, "Second Model");
 
-        let response = default_model_response(&models, &[], Some("second-model-hash"));
+        let response = default_model_response(&models, Some("second-model-hash"));
         assert_eq!(response.model, "second-model-hash");
         assert_eq!(response.thinking_model, "second-model-hash");
 
-        let stale = default_model_response(&models, &[], Some("deleted-model"));
-        assert_eq!(stale.model, "local-model-hash");
+        let stale = default_model_response(&models, Some("deleted-model"));
+        assert!(stale.model.is_empty());
+        assert!(stale.thinking_model.is_empty());
+        assert!(default_model_details(&models, Some("deleted-model")).is_none());
 
-        let nudge = default_model_nudge_response(&models, &[]);
+        let nudge = default_model_nudge_response(&models);
         assert_eq!(
             nudge.models_with_no_default_switch,
             vec!["local-model-hash", "second-model-hash"]
@@ -1064,6 +1099,7 @@ mod tests {
             .join("cache")
             .join("cursor-available-models.pb");
         let official_payload = AvailableModelsAddition {
+            composer_model_config: None,
             model_names: vec!["claude-4-sonnet".into()],
             models: vec![AvailableModel {
                 name: "claude-4-sonnet".into(),
@@ -1094,6 +1130,11 @@ mod tests {
 
         let restarted =
             super::super::official_catalog::OfficialCatalog::with_cache_path(Some(cache_path));
+        for catalog in [&first_run, &restarted] {
+            let other_account = fallback_available_models(catalog, [2; 32], Vec::new(), true);
+            assert!(other_account.is_err());
+            assert!(!catalog.is_official_slug([2u8; 32], "claude-4-sonnet"));
+        }
         let rejected = proxy::BufferedResponse {
             status: StatusCode::SERVICE_UNAVAILABLE,
             headers: Default::default(),
@@ -1114,33 +1155,132 @@ mod tests {
         let mut expected = official_payload;
         expected.extend_from_slice(b"new-byok");
         assert_eq!(body.as_ref(), expected.as_slice());
-        assert!(restarted.is_official_slug([1u8; 32], "claude-4-sonnet"));
+        assert!(first_run.is_official_slug([1u8; 32], "claude-4-sonnet"));
+        assert!(!restarted.is_official_slug([1u8; 32], "claude-4-sonnet"));
     }
 
     #[tokio::test]
     async fn available_models_refuses_partial_catalog_for_real_auth_without_cache_but_allows_local()
     {
         let catalog = super::super::official_catalog::OfficialCatalog::new();
-        assert!(fallback_available_models(
-            &catalog,
-            [2u8; 32],
-            &Default::default(),
-            b"local-only".to_vec(),
-            true,
-        )
-        .is_err());
+        let local = b"local-only".to_vec();
+        assert!(fallback_available_models(&catalog, [2; 32], local.clone(), true).is_err());
 
-        let local_ok = fallback_available_models(
-            &catalog,
-            [0u8; 32],
-            &Default::default(),
-            b"local-only".to_vec(),
-            false,
-        )
-        .unwrap();
+        let local_ok = fallback_available_models(&catalog, [0; 32], local, false).unwrap();
         let body = axum::body::to_bytes(local_ok.into_body(), usize::MAX)
             .await
             .unwrap();
         assert_eq!(body.as_ref(), b"local-only");
+    }
+
+    #[test]
+    fn gemini_models_are_filtered_from_default_model_and_nudge() {
+        let mut gemini = model();
+        gemini.model_hash = "gemini-hash".into();
+        gemini.model_type = ModelType::Gemini;
+        let models = vec![model(), gemini];
+
+        assert!(default_model_details(&models, Some("gemini-hash")).is_none());
+        assert!(default_model_response(&models, Some("gemini-hash"))
+            .model
+            .is_empty());
+        assert_eq!(
+            default_model_nudge_response(&models).models_with_no_default_switch,
+            vec!["local-model-hash"]
+        );
+    }
+
+    #[tokio::test]
+    async fn usable_models_filters_gemini_and_default_model_forwards_non_local_when_unset() {
+        use crate::network::NetworkClients;
+        use axum::routing::post;
+        use axum::Router;
+
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("model_catalog.db").display()
+        ))
+        .await
+        .unwrap();
+        let openai_input: crate::model::ModelConfigInput = serde_json::from_value(serde_json::json!({
+            "type": "openai", "display_name": "Agent Model", "base_url": "https://example.invalid",
+            "api_key": "k", "tooltip_data": "Agent", "model_id": "gpt-agent"
+        }))
+        .unwrap();
+        let gemini_input: crate::model::ModelConfigInput = serde_json::from_value(serde_json::json!({
+            "type": "gemini", "display_name": "Text Only", "base_url": "https://example.invalid",
+            "api_key": "k", "tooltip_data": "Gemini", "model_id": "gemini-text"
+        }))
+        .unwrap();
+        let openai = store.create_model(&openai_input).await.unwrap();
+        let gemini = store.create_model(&gemini_input).await.unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/aiserver.v1.AiService/GetDefaultModel",
+                    post(|| async { (StatusCode::OK, "upstream-default") }),
+                )
+                .route(
+                    "/agent.v1.AgentService/GetDefaultModelForCli",
+                    post(|| async { (StatusCode::OK, "upstream-cli-default") }),
+                );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let proxy = CursorProxy::with_upstream(NetworkClients::new(store.clone()), upstream_url);
+
+        // Local GetUsableModels omits Gemini.
+        let usable_req = Request::post("/agent.v1.AgentService/GetUsableModels")
+            .header(
+                header::AUTHORIZATION,
+                crate::local_app::local_cursor_authorization(),
+            )
+            .body(Body::from(b"request-body".to_vec()))
+            .unwrap();
+        let usable_resp = usable_models(State(store.clone()), Extension(proxy.clone()), usable_req)
+            .await
+            .unwrap();
+        let usable_body = axum::body::to_bytes(usable_resp.into_body(), 65536)
+            .await
+            .unwrap();
+        let decoded = UsableModelsAddition::decode(usable_body).unwrap();
+        assert_eq!(decoded.models.len(), 1);
+        assert_eq!(decoded.models[0].model_id, openai.model_hash);
+        assert_ne!(decoded.models[0].model_id, gemini.model_hash);
+
+        // Non-local GetDefaultModel / GetDefaultModelForCli forward when no local default is set.
+        let def_req = Request::post("/aiserver.v1.AiService/GetDefaultModel")
+            .header(header::AUTHORIZATION, "Bearer official-token")
+            .body(Body::empty())
+            .unwrap();
+        let def_resp = default_model(State(store.clone()), Extension(proxy.clone()), def_req)
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::body::to_bytes(def_resp.into_body(), 1024)
+                .await
+                .unwrap(),
+            "upstream-default"
+        );
+
+        let cli_req = Request::post("/agent.v1.AgentService/GetDefaultModelForCli")
+            .header(header::AUTHORIZATION, "Bearer official-token")
+            .body(Body::empty())
+            .unwrap();
+        let cli_resp = default_model_for_cli(State(store.clone()), Extension(proxy), cli_req)
+            .await
+            .unwrap();
+        assert_eq!(
+            axum::body::to_bytes(cli_resp.into_body(), 1024)
+                .await
+                .unwrap(),
+            "upstream-cli-default"
+        );
+
+        server.abort();
+        store.close().await;
     }
 }

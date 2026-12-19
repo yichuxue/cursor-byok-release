@@ -3,25 +3,26 @@ use std::collections::BTreeMap;
 
 use async_stream::try_stream;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 
 use crate::{
+    calls::usage::StreamUsage,
     config::ProviderConfig,
     model::{
-        ContentPart, ModelInvocation, ModelLatency, ProjectedContent, ProjectedMessage, Role,
-        ToolCallContent, Usage,
+        ContentPart, ModelInvocation, ModelLatency, ProjectedContent, ProjectedMessage,
+        ProviderType, Role, ToolCallContent, Usage,
     },
     Error, Result,
 };
 
 use super::{
     apply_body_allowlist, apply_openai_prompt_cache_key,
-    attempt::{send_once, Attempt},
-    map_sse_error, merge_extra_params, provider_event_error,
-    recorder::recorded_headers,
-    CallRecorder, FinishReason, ModelEvent, Provider, ProviderStream,
+    attempt::{response_events, send_once, Attempt},
+    merge_extra_params,
+    normalize::OpenAiToolIds,
+    provider_event_error, CallRecorder, FinishReason, ModelEvent, OutputRejection, Provider,
+    ProviderStream,
 };
 
 #[derive(Default)]
@@ -29,6 +30,7 @@ struct ChatToolState {
     call_id: String,
     name: String,
     arguments: String,
+    invalid_arguments: bool,
     emitted_arguments: usize,
     started: bool,
 }
@@ -64,6 +66,9 @@ impl Provider for OpenAiChatProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
+            if let Some(recorder) = &recorder {
+                recorder.preparing_request().await;
+            }
             let ModelInvocation { call_id, request, .. } = invocation;
             tracing::debug!(
                 model = %request.model.model_id,
@@ -85,15 +90,12 @@ impl Provider for OpenAiChatProvider {
                 }})).collect::<Vec<_>>());
             }
             apply_model(&mut body, &request.model, config.max_output_tokens)?;
-            merge_extra_params(&mut body, &request.model.extra_params)?;
             apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
-            let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
-            if let Some(recorder) = &recorder {
-                recorder.request(request_headers.clone(), &body).await?;
-            }
+            let recorder = recorder.map(|recorder| recorder.with_request_parameters(&body));
             let attempt = send_once(
                 "OpenAI Chat",
+                true,
                 || client.post(&config.request_url)
                     .bearer_auth(&config.api_key).headers(config.custom_headers.clone()).json(&body),
                 &cancellation,
@@ -101,34 +103,25 @@ impl Provider for OpenAiChatProvider {
             ).await?;
             let Attempt::Response(response) = attempt else { return };
             yield ModelEvent::Start { model_call_id: call_id };
-            let chunk_recorder = recorder.clone();
-            let chunks = response.bytes_stream()
-                .map(|chunk| chunk.map_err(Error::from))
-                .then(move |chunk| {
-                    let recorder = chunk_recorder.clone();
-                    async move {
-                        let chunk = chunk?;
-                        if let Some(recorder) = recorder { recorder.response_chunk(&chunk).await?; }
-                        Ok::<_, Error>(chunk)
-                    }
-                });
-            let source = chunks.eventsource();
+            let source = response_events(response, recorder.as_ref());
             futures_util::pin_mut!(source);
             let mut text_open = false;
             let mut thinking_open = false;
             let mut reasoning = String::new();
             let mut tools = BTreeMap::<usize, ChatToolState>::new();
-            let mut final_usage = None;
+            let mut usage = StreamUsage::default();
+            let mut rejection = OutputRejection::default();
+            let strict_finish = recorder.as_ref().is_some_and(CallRecorder::requires_explicit_finish);
+            let mut invalid_finish = false;
             let mut finish = None;
-            let mut saw_done_marker = false;
             let mut loop_iteration: u64 = 0;
             loop {
                 loop_iteration += 1;
                 let event = tokio::select! {
+                    biased;
                     _ = cancellation.cancelled() => {
                         tracing::debug!(
                             iteration = loop_iteration,
-                            saw_done_marker,
                             tool_count = tools.len(),
                             "OpenAI Chat stream cancelled"
                         );
@@ -136,26 +129,28 @@ impl Provider for OpenAiChatProvider {
                     }
                     event = source.next() => event,
                 };
-                let Some(event) = event else {
-                    tracing::debug!(
-                        iteration = loop_iteration,
-                        saw_done_marker,
-                        "OpenAI Chat SSE stream ended"
-                    );
+                let event = event.ok_or_else(|| Error::Provider("OpenAI Chat stream ended without [DONE]".into()))??;
+                if event.data == "[DONE]" {
+                    if let Some(error) = provider_event_error("OpenAI Chat", Some(&event.event), &Value::Null) {
+                        Err(error)?;
+                    }
+                    rejection.check()?;
+                    if strict_finish && (finish.is_none() || invalid_finish) {
+                        Err(Error::Provider("OpenAI Chat requires an explicit stop".into()))?;
+                    }
                     break;
-                };
-                let event = event.map_err(|error| {
-                    tracing::debug!(iteration = loop_iteration, error = %error, "OpenAI Chat SSE event failed");
-                    map_sse_error("OpenAI Chat", error)
-                })?;
-                if event.data == "[DONE]" { saw_done_marker = true; break; }
-                let value: Value = serde_json::from_str(&event.data)?;
-                if let Some(error) = provider_event_error("OpenAI Chat", &value) {
+                }
+                let value = super::response_object("OpenAI Chat", event.data.as_bytes())?;
+                if let Some(update) = value.get("usage").filter(|value| value.is_object()) {
+                    usage.observe(recorder.as_ref(), ProviderType::OpenAiChat, openai_usage(update)).await?;
+                }
+                if let Some(error) = provider_event_error("OpenAI Chat", Some(&event.event), &value) {
                     Err(error)?;
                 }
-                if let Some(usage) = value.get("usage").filter(|value| !value.is_null()) {
-                    final_usage = Some(openai_usage(usage));
+                if rejection.observe_chat_conversion(&event.event, &value) {
+                    continue;
                 }
+                if let Some(recorder) = &recorder { recorder.observe_response_model(&value).await; }
                 let Some(choice) = value.get("choices").and_then(Value::as_array).and_then(|values| values.first()) else { continue; };
                 let delta = choice.get("delta").unwrap_or(&Value::Null);
                 if let Some(reasoning_delta) = delta.get("reasoning_content").or_else(|| delta.get("reasoning")).and_then(Value::as_str).filter(|text| !text.is_empty()) {
@@ -174,42 +169,32 @@ impl Provider for OpenAiChatProvider {
                         let id = tool.get("id").and_then(Value::as_str);
                         let function = tool.get("function").unwrap_or(&Value::Null);
                         let name = function.get("name").and_then(Value::as_str);
-                        let arguments = function.get("arguments").and_then(Value::as_str);
+                        let arguments = function.get("arguments");
                         for event in update_chat_tool(index, id, name, arguments, &mut tools) { yield event; }
                     }
                 }
-                if let Some(reason) = choice.get("finish_reason").and_then(Value::as_str) {
+                let reason = &choice["finish_reason"];
+                if strict_finish && !reason.is_null() && (finish.is_some() || reason != "stop") {
+                    invalid_finish = true;
+                }
+                if let Some(reason) = reason.as_str().filter(|_| finish != Some(FinishReason::Length)) {
                     finish = Some(map_finish(reason, !tools.is_empty()));
                 }
             }
             if thinking_open { yield ModelEvent::ThinkingEnd; }
             if text_open { yield ModelEvent::TextEnd; }
-            for (index, tool) in &mut tools {
-                if !tool.started {
-                    if tool.name.is_empty() {
-                        Err(Error::Provider("OpenAI Chat tool call is missing name".into()))?;
-                    }
-                    if tool.call_id.is_empty() {
-                        tool.call_id = format!("call-{index}");
-                    }
-                    tool.started = true;
-                    yield ModelEvent::ToolCallStart { index: *index, call_id: tool.call_id.clone(), name: tool.name.clone() };
-                    if !tool.arguments.is_empty() {
-                        tool.emitted_arguments = tool.arguments.len();
-                        yield ModelEvent::ToolCallArgumentsDelta { index: *index, delta: tool.arguments.clone() };
-                    }
-                }
-                yield ModelEvent::ToolCallEnd { index: *index };
-            }
-            if let Some(usage) = final_usage { yield ModelEvent::Usage(usage); }
+            let finish = finish.unwrap_or(if tools.is_empty() { FinishReason::Stop } else { FinishReason::ToolUse });
+            let completed = finish_chat_tools(tools, finish);
+            let measured = usage.snapshot();
+            if let Some(usage) = measured.filter(|_| completed.is_err()) { yield ModelEvent::Usage(usage); }
+            for event in completed? { yield event; }
+            if let Some(usage) = measured { yield ModelEvent::Usage(usage); }
             if !reasoning.is_empty() {
                 yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
                     provider_kind: "openai_chat".into(),
                     value: json!({"reasoning_content": reasoning}),
                 });
             }
-            let finish = finish.or_else(|| saw_done_marker.then_some(if tools.is_empty() { FinishReason::Stop } else { FinishReason::ToolUse }))
-                .ok_or_else(|| Error::Provider("OpenAI Chat stream ended without finish_reason".into()))?;
             yield ModelEvent::Done(finish);
         })
     }
@@ -223,19 +208,29 @@ fn apply_model(
     let object = body
         .as_object_mut()
         .ok_or_else(|| Error::Provider("OpenAI Chat request body is not an object".into()))?;
-    if let Some(max) = model.max_output_tokens.or(route_max_output_tokens) {
-        object.insert("max_completion_tokens".into(), json!(max));
-    }
     if let Some(effort) = &model.reasoning.effort {
         object.insert("reasoning_effort".into(), json!(effort));
     }
     if model.latency == ModelLatency::Fast {
         object.insert("service_tier".into(), json!("fast"));
     }
+    merge_extra_params(body, &model.extra_params)?;
+    if body.get("n").is_some_and(|count| count != 1) {
+        return Err(Error::Config("OpenAI Chat requires a single choice".into()));
+    }
+    if let Some(max) = model.max_output_tokens.or(route_max_output_tokens) {
+        let field = if body.get("max_tokens").is_some() {
+            "max_tokens"
+        } else {
+            "max_completion_tokens"
+        };
+        body[field] = max.into();
+    }
     Ok(())
 }
 
 fn openai_chat_messages(instructions: &str, messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
+    let mut ids = OpenAiToolIds::default();
     let mut output = Vec::with_capacity(messages.len() + usize::from(!instructions.is_empty()));
     if !instructions.is_empty() {
         output.push(json!({"role": "system", "content": instructions}));
@@ -286,7 +281,7 @@ fn openai_chat_messages(instructions: &str, messages: &[ProjectedMessage]) -> Re
                         Value::Array(
                             calls
                                 .iter()
-                                .map(openai_tool_call)
+                                .map(|call| openai_tool_call(call, ids.encode(&call.call_id)?))
                                 .collect::<Result<Vec<_>>>()?,
                         ),
                     );
@@ -301,7 +296,10 @@ fn openai_chat_messages(instructions: &str, messages: &[ProjectedMessage]) -> Re
                         chat_content(&Role::User, &result.provider_parts)?
                     },
                 );
-                value.insert("tool_call_id".into(), Value::String(result.call_id.clone()));
+                value.insert(
+                    "tool_call_id".into(),
+                    Value::String(ids.encode(&result.call_id)?),
+                );
             }
         }
         output.push(Value::Object(value));
@@ -341,9 +339,9 @@ fn chat_content(_role: &Role, parts: &[ContentPart]) -> Result<Value> {
     ))
 }
 
-fn openai_tool_call(call: &ToolCallContent) -> Result<Value> {
+fn openai_tool_call(call: &ToolCallContent, id: String) -> Result<Value> {
     Ok(json!({
-        "id": call.call_id,
+        "id": id,
         "type": "function",
         "function": {
             "name": call.name,
@@ -365,7 +363,6 @@ fn map_finish(value: &str, has_tools: bool) -> FinishReason {
     match value {
         "tool_calls" | "function_call" => FinishReason::ToolUse,
         "length" => FinishReason::Length,
-        "content_filter" => FinishReason::Stop,
         // Observed tool calls outrank ordinary or unknown stop labels because
         // OpenAI-compatible servers commonly emit tools with `stop`.
         _ if has_tools => FinishReason::ToolUse,
@@ -377,7 +374,7 @@ fn update_chat_tool(
     index: usize,
     call_id: Option<&str>,
     name: Option<&str>,
-    arguments: Option<&str>,
+    arguments: Option<&Value>,
     tools: &mut BTreeMap<usize, ChatToolState>,
 ) -> Vec<ModelEvent> {
     let tool = tools.entry(index).or_default();
@@ -387,8 +384,10 @@ fn update_chat_tool(
     if let Some(name) = name {
         merge_chat_fragment(&mut tool.name, name);
     }
-    if let Some(arguments) = arguments {
-        tool.arguments.push_str(arguments);
+    match arguments {
+        Some(Value::String(fragment)) => tool.arguments.push_str(fragment),
+        Some(_) => tool.invalid_arguments = true,
+        None => {}
     }
 
     let mut events = Vec::new();
@@ -406,6 +405,55 @@ fn update_chat_tool(
         events.push(ModelEvent::ToolCallArgumentsDelta { index, delta });
     }
     events
+}
+
+fn finish_chat_tools(
+    tools: BTreeMap<usize, ChatToolState>,
+    finish: FinishReason,
+) -> Result<Vec<ModelEvent>> {
+    if !tools.is_empty() && finish == FinishReason::Length {
+        return Err(Error::Provider(
+            "OpenAI Chat returned truncated tool calls".into(),
+        ));
+    }
+    let mut events = Vec::with_capacity(tools.len());
+    for (index, mut tool) in tools {
+        if tool.name.is_empty() {
+            return Err(Error::Provider(
+                "OpenAI Chat tool call is missing name".into(),
+            ));
+        }
+        if tool.invalid_arguments
+            || (!tool.arguments.is_empty()
+                && !serde_json::from_str::<Value>(&tool.arguments)
+                    .is_ok_and(|value| value.is_object()))
+        {
+            return Err(Error::Provider(
+                "OpenAI Chat tool arguments must be a complete JSON object".into(),
+            ));
+        }
+        if !tool.started {
+            if tool.call_id.is_empty() {
+                tool.call_id = format!("call-{index}");
+            }
+            events.push(ModelEvent::ToolCallStart {
+                index,
+                call_id: tool.call_id,
+                name: tool.name,
+            });
+        }
+        if tool.arguments.is_empty() {
+            tool.arguments = "{}".into();
+        }
+        if tool.emitted_arguments == 0 {
+            events.push(ModelEvent::ToolCallArgumentsDelta {
+                index,
+                delta: tool.arguments,
+            });
+        }
+        events.push(ModelEvent::ToolCallEnd { index });
+    }
+    Ok(events)
 }
 
 fn merge_chat_fragment(target: &mut String, fragment: &str) {
@@ -448,14 +496,42 @@ mod tests {
 
     #[test]
     fn content_filter_never_executes_observed_tool_calls() {
-        assert_eq!(map_finish("content_filter", true), FinishReason::Stop);
-        assert_eq!(map_finish("content_filter", false), FinishReason::Stop);
+        let mut rejection = OutputRejection::default();
+        let value =
+            json!({"choices":[{"finish_reason":"content_filter", "delta":{"tool_calls":[{}]}}]});
+        assert!(rejection.observe(ProviderType::OpenAiChat, None, &value));
+        assert!(rejection.check().is_err());
+    }
+
+    #[test]
+    fn only_chat_conversion_rejects_unrepresentable_content() {
+        for output in [
+            json!({"image_url":{"url":"private"}}),
+            json!({"images":[{"url":"private"}]}),
+            json!({"audio":{"data":"private"}}),
+            json!({"files":[{"file_id":"private"}]}),
+            json!({"attachments":["private"]}),
+            json!({"content":{"text":"private"}}),
+            json!({"content":[{"type":"image_url"}]}),
+        ] {
+            for field in ["delta", "message"] {
+                let frame = json!({"choices":[{field:output, "finish_reason":"stop"}]});
+                let mut direct = OutputRejection::default();
+                assert!(!direct.observe(ProviderType::OpenAiChat, None, &frame));
+                direct.check().unwrap();
+                let mut converted = OutputRejection::default();
+                assert!(converted.observe_chat_conversion("message", &frame));
+                let error = converted.check().unwrap_err();
+                assert!(!error.to_string().contains("private"));
+            }
+        }
+        let text = json!({"choices":[{"delta":{"content":"{\"images\":[1]}","audio":null}}]});
+        assert!(!OutputRejection::default().observe_chat_conversion("message", &text));
     }
 
     #[test]
     fn finish_reason_mapping_without_tool_calls_is_unchanged() {
         assert_eq!(map_finish("stop", false), FinishReason::Stop);
-        assert_eq!(map_finish("content_filter", false), FinishReason::Stop);
         assert_eq!(map_finish("", false), FinishReason::Stop);
         assert_eq!(map_finish("tool_calls", false), FinishReason::ToolUse);
         assert_eq!(map_finish("function_call", false), FinishReason::ToolUse);
@@ -465,5 +541,70 @@ mod tests {
     fn a_truncated_response_stays_truncated_even_with_tool_calls() {
         assert_eq!(map_finish("length", true), FinishReason::Length);
         assert_eq!(map_finish("length", false), FinishReason::Length);
+    }
+
+    #[test]
+    fn invalid_last_tool_prevents_completion_of_the_entire_batch() {
+        for invalid in [
+            json!("{\"private\":1"),
+            json!("[1]"),
+            json!("null"),
+            json!("{} {}"),
+            json!(" \n"),
+            json!(null),
+            json!({"private":1}),
+        ] {
+            let mut tools = BTreeMap::new();
+            update_chat_tool(0, Some("one"), Some("read"), Some(&json!("{}")), &mut tools);
+            update_chat_tool(1, Some("two"), Some("edit"), Some(&invalid), &mut tools);
+            let error = finish_chat_tools(tools, FinishReason::ToolUse).unwrap_err();
+            assert!(
+                matches!(error, Error::Provider(message) if message.contains("arguments") && !message.contains("private"))
+            );
+        }
+        let mut tools = BTreeMap::new();
+        update_chat_tool(0, Some("one"), Some("read"), None, &mut tools);
+        update_chat_tool(1, Some("two"), None, None, &mut tools);
+        assert!(finish_chat_tools(tools, FinishReason::ToolUse).is_err());
+    }
+
+    #[test]
+    fn a_length_finish_rejects_even_complete_tools_but_allows_partial_text() {
+        let mut tools = BTreeMap::new();
+        update_chat_tool(0, Some("one"), Some("read"), Some(&json!("{}")), &mut tools);
+        assert!(finish_chat_tools(tools, FinishReason::Length).is_err());
+        assert!(finish_chat_tools(BTreeMap::new(), FinishReason::Length)
+            .unwrap()
+            .is_empty());
+    }
+
+    #[test]
+    fn only_empty_tool_arguments_get_an_object_at_completion() {
+        let mut tools = BTreeMap::new();
+        update_chat_tool(0, Some("one"), Some("read"), Some(&json!("")), &mut tools);
+        update_chat_tool(1, None, Some("edit"), None, &mut tools);
+        update_chat_tool(2, Some("two"), Some("find"), Some(&json!("{")), &mut tools);
+        update_chat_tool(2, None, None, Some(&json!("\"id\":1}")), &mut tools);
+        assert_eq!(
+            finish_chat_tools(tools, FinishReason::ToolUse).unwrap(),
+            [
+                ModelEvent::ToolCallArgumentsDelta {
+                    index: 0,
+                    delta: "{}".into(),
+                },
+                ModelEvent::ToolCallEnd { index: 0 },
+                ModelEvent::ToolCallStart {
+                    index: 1,
+                    call_id: "call-1".into(),
+                    name: "edit".into(),
+                },
+                ModelEvent::ToolCallArgumentsDelta {
+                    index: 1,
+                    delta: "{}".into(),
+                },
+                ModelEvent::ToolCallEnd { index: 1 },
+                ModelEvent::ToolCallEnd { index: 2 },
+            ]
+        );
     }
 }

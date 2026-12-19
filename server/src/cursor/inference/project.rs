@@ -2,30 +2,35 @@
 use base64::{engine::general_purpose::STANDARD, Engine};
 use serde_json::{Map, Value};
 
+use crate::cursor::model_options::Options;
 use crate::{
     cursor::protocol::{
         json::{prost_json, prost_struct},
         proto::inference as pb,
     },
     model::{
-        parse_token_count, ContentPart, ModelConfig, ModelRequest, ModelSpec, ProjectedContent,
-        ProjectedMessage, PromptSpec, ProviderReplayState, Role, ToolCallContent, ToolDefinition,
-        ToolResultContent,
+        ContentPart, ModelRequest, ModelSpec, ModelSummary, ProjectedContent, ProjectedMessage,
+        PromptSpec, ProviderReplayState, Role, ToolCallContent, ToolDefinition, ToolResultContent,
     },
     Error, Result,
 };
 
-pub(crate) fn project(
+pub(super) fn project(
     input: &pb::InferenceStreamRequest,
     model_id: &str,
-    configured_context_window_tokens: Option<u64>,
-    models: &[ModelConfig],
+    defaults: Options,
+    task_catalog: &str,
 ) -> Result<ModelRequest> {
     let mut model = ModelSpec::new(model_id);
     if let Some(config) = &input.model_config {
-        model.max_output_tokens = config
-            .max_tokens
-            .and_then(|value| u64::try_from(value).ok());
+        if let Some(tokens) = config.max_tokens {
+            if tokens <= 0 {
+                return Err(Error::Protocol(
+                    "RunInference max_tokens must be positive".into(),
+                ));
+            }
+            model.max_output_tokens = Some(tokens as u64);
+        }
         let mut extra = Map::new();
         if let Some(value) = config.temperature {
             extra.insert("temperature".into(), Value::from(value));
@@ -38,24 +43,7 @@ pub(crate) fn project(
         }
         model.extra_params = Value::Object(extra);
     }
-    if let Some(requested) = &input.requested_model {
-        model.reasoning.enabled = requested.max_mode;
-        for parameter in &requested.parameters {
-            match parameter.id.as_str() {
-                "effort" | "reasoning" => {
-                    model.reasoning.effort = Some(parameter.value.clone());
-                    model.reasoning.enabled = true;
-                }
-                "context" => {
-                    model.context_window_tokens = Some(parse_context_tokens(&parameter.value)?);
-                }
-                _ => {}
-            }
-        }
-    }
-    if model.context_window_tokens.is_none() {
-        model.context_window_tokens = configured_context_window_tokens;
-    }
+    defaults.apply(input.requested_model.as_ref(), &mut model)?;
 
     let tools = input
         .tools
@@ -68,11 +56,11 @@ pub(crate) fn project(
                 .unwrap_or_else(|| serde_json::json!({}));
             ToolDefinition {
                 name: tool.name.clone(),
-                description: subagent_models_task_description(
-                    &tool.name,
-                    &tool.description,
-                    models,
-                ),
+                description: if is_task_tool(&tool.name) {
+                    format!("{}{task_catalog}", tool.description)
+                } else {
+                    tool.description.clone()
+                },
                 parameters: parameters.get("jsonSchema").cloned().unwrap_or(parameters),
             }
         })
@@ -93,7 +81,26 @@ pub(crate) fn project(
                 )))
             }
         };
-        let parts = parts(message.content.as_ref())?;
+        let tool_result = matches!(
+            message.content,
+            Some(pb::inference_core_message::Content::ToolContent(_))
+        );
+        if tool_result != (role == Role::Tool)
+            || (role != Role::Assistant && !message.tool_calls.is_empty())
+        {
+            return Err(Error::Protocol(format!(
+                "RunInference message {index} has tool content inconsistent with its role"
+            )));
+        }
+        let parts = match message.content.as_ref() {
+            Some(pb::inference_core_message::Content::Text(text)) => {
+                vec![ContentPart::Text { text: text.clone() }]
+            }
+            Some(pb::inference_core_message::Content::Parts(parts)) => {
+                parts_from_wire(&parts.parts, &role, index)?
+            }
+            Some(pb::inference_core_message::Content::ToolContent(_)) | None => Vec::new(),
+        };
         if role == Role::System && system_prefix {
             instructions.push(text_parts(&parts));
             continue;
@@ -103,8 +110,18 @@ pub(crate) fn project(
         if let Some(pb::inference_core_message::Content::ToolContent(content)) =
             message.content.as_ref()
         {
+            if content.parts.is_empty()
+                || content
+                    .parts
+                    .iter()
+                    .any(|part| part.tool_call_id.trim().is_empty())
+            {
+                return Err(Error::Protocol(format!(
+                    "RunInference message {index} requires identified tool results"
+                )));
+            }
             for (part_index, part) in content.parts.iter().enumerate() {
-                let provider_parts = parts_from_wire(&part.experimental_content)?;
+                let provider_parts = parts_from_wire(&part.experimental_content, &role, index)?;
                 let content = part.result.as_ref().map(prost_json).unwrap_or(Value::Null);
                 history.push(ProjectedMessage {
                     message_id: format!("cursor:{index}:tool:{part_index}"),
@@ -131,14 +148,28 @@ pub(crate) fn project(
                 .iter()
                 .enumerate()
                 .map(|(index, call)| {
-                    let arguments = match &call.raw_tool_call_args {
-                        Some(raw) => serde_json::from_str(raw)?,
-                        None => call
-                            .args
-                            .as_ref()
-                            .map(prost_struct)
-                            .unwrap_or_else(|| serde_json::json!({})),
-                    };
+                    let arguments = call
+                        .raw_tool_call_args
+                        .as_deref()
+                        .filter(|raw| !raw.trim().is_empty())
+                        .and_then(|raw| match serde_json::from_str(raw) {
+                            Ok(value) => Some(value),
+                            Err(error) => {
+                                tracing::warn!(
+                                    tool = %call.tool_name,
+                                    call_id = %call.tool_call_id,
+                                    %error,
+                                    "malformed raw_tool_call_args in history; falling back to structured args"
+                                );
+                                None
+                            }
+                        })
+                        .unwrap_or_else(|| {
+                            call.args
+                                .as_ref()
+                                .map(prost_struct)
+                                .unwrap_or_else(|| serde_json::json!({}))
+                        });
                     Ok(ToolCallContent {
                         index,
                         call_id: call.tool_call_id.clone(),
@@ -203,34 +234,25 @@ pub(crate) fn project(
 /// compiling a Run. Only opaque hashes reach the model, which makes a display
 /// name unusable as a `model` argument. Appending the mapping keeps display
 /// names workable for Task calls.
-fn subagent_models_task_description(
-    name: &str,
-    description: &str,
-    models: &[ModelConfig],
+pub(super) fn task_catalog(
+    models: &[ModelSummary],
+    reserved: &std::collections::HashSet<String>,
 ) -> String {
-    if models.is_empty() || !is_task_tool(name) {
-        return description.to_owned();
+    if !models
+        .iter()
+        .any(|model| model.provider_type.supports_agent())
+    {
+        return String::new();
     }
-    let mut models = models.iter().collect::<Vec<_>>();
-    models.sort_by(|left, right| {
-        left.display_name
-            .cmp(&right.display_name)
-            .then_with(|| left.model_hash.cmp(&right.model_hash))
-    });
-    let mut description = description.to_owned();
-    description.push_str(
+    let mut description = String::from(
         "\n\nAdditional available subagent models (BYOK)\n\n\
          These configured models are also available for explicit model requests. \
-         Pass the exact hash or the display name shown below as model; \
-         the server resolves both to the same model.\n",
+         Pass the exact model value or hash shown below as model. \
+         Display names are labels.\n",
     );
-    let configs: Vec<ModelConfig> = models.into_iter().cloned().collect();
-    let mut byok = crate::cursor::tools::subagent_models::models_from_configs(&configs);
-    crate::cursor::tools::subagent_models::assign_slugs(
-        &mut byok,
-        &std::collections::HashSet::new(),
-    );
-    for model in byok {
+    let mut byok = super::subagent_models::models_from_summaries(models);
+    super::subagent_models::assign_slugs(&mut byok, reserved);
+    for model in byok.into_iter().filter(|model| model.supports_agent) {
         description.push_str(&format!(
             "\n- {}: model=\"{}\" (hash=\"{}\")",
             serde_json::json!(model.display_name),
@@ -241,40 +263,15 @@ fn subagent_models_task_description(
     description
 }
 
-fn is_task_tool(name: &str) -> bool {
+pub(super) fn is_task_tool(name: &str) -> bool {
     name.eq_ignore_ascii_case("Task")
 }
 
-pub(crate) fn requested_context_window(
-    requested: Option<&pb::InferenceRequestedModel>,
-) -> Result<Option<u64>> {
-    let Some(requested) = requested else {
-        return Ok(None);
-    };
-    requested
-        .parameters
-        .iter()
-        .find(|parameter| parameter.id == "context")
-        .map(|parameter| parse_context_tokens(&parameter.value))
-        .transpose()
-}
-
-fn parse_context_tokens(value: &str) -> Result<u64> {
-    parse_token_count(value)
-        .ok_or_else(|| Error::Protocol(format!("invalid Cursor context token count: {value}")))
-}
-
-fn parts(content: Option<&pb::inference_core_message::Content>) -> Result<Vec<ContentPart>> {
-    match content {
-        Some(pb::inference_core_message::Content::Text(text)) => {
-            Ok(vec![ContentPart::Text { text: text.clone() }])
-        }
-        Some(pb::inference_core_message::Content::Parts(parts)) => parts_from_wire(&parts.parts),
-        Some(pb::inference_core_message::Content::ToolContent(_)) | None => Ok(Vec::new()),
-    }
-}
-
-fn parts_from_wire(parts: &[pb::InferenceContentPart]) -> Result<Vec<ContentPart>> {
+fn parts_from_wire(
+    parts: &[pb::InferenceContentPart],
+    role: &Role,
+    index: usize,
+) -> Result<Vec<ContentPart>> {
     parts
         .iter()
         .map(|part| match part.part.as_ref() {
@@ -282,12 +279,21 @@ fn parts_from_wire(parts: &[pb::InferenceContentPart]) -> Result<Vec<ContentPart
                 text: text.text.clone(),
             }),
             Some(pb::inference_content_part::Part::Image(image)) => {
+                let unsupported = match role {
+                    Role::Assistant => Some("assistant"),
+                    Role::System => Some("system"),
+                    Role::User | Role::Tool => None,
+                };
+                if let Some(name) = unsupported {
+                    return Err(Error::Protocol(format!(
+                        "RunInference message {index} cannot contain an image in the {name} role"
+                    )));
+                }
                 let (mime_type, data) = image_data(&image.data, image.mime_type.as_deref())?;
                 Ok(ContentPart::Image { mime_type, data })
             }
-            Some(pb::inference_content_part::Part::File(file)) => Err(Error::Protocol(format!(
-                "RunInference file content is not supported: {}",
-                file.filename.as_deref().unwrap_or(&file.media_type)
+            Some(pb::inference_content_part::Part::File(_)) => Err(Error::Protocol(format!(
+                "RunInference message {index} contains unsupported file content"
             ))),
             None => Err(Error::Protocol("RunInference content part is empty".into())),
         })
@@ -325,16 +331,20 @@ mod tests {
 
     use super::*;
 
+    fn task_catalog(models: &[ModelSummary]) -> String {
+        super::task_catalog(models, &std::collections::HashSet::new())
+    }
+
     #[test]
     fn unchanged_client_history_remains_an_exact_provider_prefix() {
         let mut input = pb::InferenceStreamRequest {
             messages: vec![text(4, "You are an assistant"), text(1, "First question")],
             ..Default::default()
         };
-        let first = project(&input, "test-model", None, &[]).unwrap();
+        let first = project(&input, "test-model", Options::default(), "").unwrap();
         input.messages.push(text(2, "First answer"));
         input.messages.push(text(1, "Second question"));
-        let second = project(&input, "test-model", None, &[]).unwrap();
+        let second = project(&input, "test-model", Options::default(), "").unwrap();
 
         assert_eq!(first.prompt.instructions, second.prompt.instructions);
         assert_eq!(first.history, second.history[..first.history.len()]);
@@ -370,7 +380,7 @@ mod tests {
             ..Default::default()
         };
 
-        let request = project(&input, "test-model", None, &[]).unwrap();
+        let request = project(&input, "test-model", Options::default(), "").unwrap();
         assert_eq!(
             request.prompt.tools[0].parameters,
             serde_json::json!({"type":"object"})
@@ -408,7 +418,7 @@ mod tests {
             ..Default::default()
         };
 
-        let request = project(&input, "test-model", None, &[]).unwrap();
+        let request = project(&input, "test-model", Options::default(), "").unwrap();
         let params = &request.prompt.tools[0].parameters;
 
         // Verify that minItems is an integer, not a float
@@ -421,18 +431,47 @@ mod tests {
     }
 
     #[test]
+    fn explicit_output_limit_must_be_positive_and_an_omitted_limit_stays_unset() {
+        let request = |max_tokens| {
+            project(
+                &pb::InferenceStreamRequest {
+                    model_config: Some(pb::InferenceModelConfig {
+                        max_tokens,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+                "test-model",
+                Options::default(),
+                "",
+            )
+        };
+        for invalid in [i32::MIN, -1, 0] {
+            assert!(matches!(request(Some(invalid)), Err(Error::Protocol(_))));
+        }
+        for valid in [None, Some(1), Some(i32::MAX)] {
+            assert_eq!(
+                request(valid).unwrap().model.max_output_tokens,
+                valid.map(|value| value as u64)
+            );
+        }
+    }
+
+    #[test]
     fn selector_context_becomes_the_model_window() {
-        let request = project(
-            &pb::InferenceStreamRequest {
-                requested_model: Some(requested_context("200k")),
-                ..Default::default()
-            },
-            "test-model",
-            Some(100_000),
-            &[],
-        )
-        .unwrap();
-        assert_eq!(request.model.context_window_tokens, Some(200_000));
+        for (value, tokens) in [("1", 1), ("200k", 200_000), ("2147483647", i32::MAX as u64)] {
+            let request = project(
+                &pb::InferenceStreamRequest {
+                    requested_model: Some(requested_context(value)),
+                    ..Default::default()
+                },
+                "test-model",
+                configured(100_000),
+                "",
+            )
+            .unwrap();
+            assert_eq!(request.model.context_window_tokens, Some(tokens));
+        }
     }
 
     #[test]
@@ -440,28 +479,38 @@ mod tests {
         let request = project(
             &pb::InferenceStreamRequest::default(),
             "test-model",
-            Some(128_000),
-            &[],
+            configured(128_000),
+            "",
         )
         .unwrap();
         assert_eq!(request.model.context_window_tokens, Some(128_000));
+        assert_eq!(request.model.max_output_tokens, None);
     }
 
     #[test]
     fn invalid_selector_context_is_a_protocol_error() {
-        let error = project(
-            &pb::InferenceStreamRequest {
-                requested_model: Some(requested_context("huge")),
-                ..Default::default()
-            },
-            "test-model",
-            Some(128_000),
-            &[],
-        )
-        .unwrap_err();
-        assert!(error
-            .to_string()
-            .contains("invalid Cursor context token count"));
+        for value in ["huge", "-1", "0", "0k", "2147483648", "2148M"] {
+            let result = project(
+                &pb::InferenceStreamRequest {
+                    requested_model: Some(requested_context(value)),
+                    ..Default::default()
+                },
+                "test-model",
+                configured(128_000),
+                "",
+            );
+            assert!(matches!(
+                result,
+                Err(Error::Protocol(message)) if message.contains("invalid Cursor context token count")
+            ));
+        }
+    }
+
+    fn configured(tokens: u64) -> Options {
+        Options {
+            context: Some(tokens),
+            ..Default::default()
+        }
     }
 
     fn requested_context(value: &str) -> pb::InferenceRequestedModel {
@@ -482,33 +531,15 @@ mod tests {
         }
     }
 
-    fn byok(hash: &str, display_name: &str) -> ModelConfig {
-        ModelConfig {
+    fn byok(hash: &str, display_name: &str) -> ModelSummary {
+        ModelSummary {
             model_hash: hash.into(),
-            sort_order: 0,
             display_name: display_name.into(),
-            group_name: None,
             model_type: crate::model::ModelType::OpenAi,
-            base_url: "http://127.0.0.1:15721".into(),
-            use_full_url: false,
-            api_key: "PROXY_MANAGED".into(),
-            tooltip_data: "0.11x".into(),
             model_id: "ttsw-codex-test".into(),
-            reasoning_effort: None,
-            openai_endpoint: "/v1/responses".into(),
-            openai_extra_params_enabled: false,
-            openai_extra_params: serde_json::json!({}),
-            custom_headers_enabled: false,
-            custom_headers: serde_json::json!({}),
-            anthropic_extra_params_enabled: false,
-            anthropic_extra_params: serde_json::json!({}),
+            provider_type: crate::model::ProviderType::OpenAiResponses,
             context_window_tokens: None,
-            max_completion_tokens: None,
-            anthropic_max_tokens: None,
-            anthropic_thinking_effort: None,
-            thinking_budget_tokens: None,
-            created_at_ms: 0,
-            updated_at_ms: 0,
+            is_default: false,
         }
     }
 
@@ -521,6 +552,63 @@ mod tests {
     }
 
     #[test]
+    fn gemini_is_omitted_from_task_catalog_without_changing_eligible_model_identity() {
+        let mut gemini = byok("aaaaaa0000000000", "Shared Model");
+        gemini.model_type = crate::model::ModelType::Gemini;
+        gemini.provider_type = crate::model::ProviderType::Gemini;
+        assert!(task_catalog(std::slice::from_ref(&gemini)).is_empty());
+        let mut models = [byok("bbbbbb0000000000", "Shared Model"), gemini];
+        let first = task_catalog(&models);
+        assert!(first.contains("model=\"shared-model-bbbbbb\""));
+        assert!(!first.contains("hash=\"aaaaaa0000000000\""));
+        models.reverse();
+        assert_eq!(first, task_catalog(&models));
+    }
+
+    #[test]
+    fn task_catalog_collisions_keep_the_provider_prefix_stable_across_turns() {
+        let mut models = [
+            byok("bbbbbb0000000000", "Alpha (West)"),
+            byok("aaaaaa0000000000", "Alpha (East)"),
+        ];
+        let mut input = pb::InferenceStreamRequest {
+            messages: vec![text(4, "System"), text(1, "First")],
+            tools: vec![task_tool("Spawn.")],
+            ..Default::default()
+        };
+        let first = project(
+            &input,
+            "test-model",
+            Default::default(),
+            &task_catalog(&models),
+        )
+        .unwrap();
+        assert_eq!(
+            first.prompt.tools[0].description,
+            concat!(
+                "Spawn.\n\nAdditional available subagent models (BYOK)\n\n",
+                "These configured models are also available for explicit model requests. ",
+                "Pass the exact model value or hash shown below as model. ",
+                "Display names are labels.\n",
+                "\n- \"Alpha (East)\": model=\"alpha\" (hash=\"aaaaaa0000000000\")",
+                "\n- \"Alpha (West)\": model=\"alpha-bbbbbb\" (hash=\"bbbbbb0000000000\")",
+            )
+        );
+        models.reverse();
+        input.messages.push(text(2, "First reply"));
+        input.messages.push(text(1, "Second"));
+        let second = project(
+            &input,
+            "test-model",
+            Default::default(),
+            &task_catalog(&models),
+        )
+        .unwrap();
+        assert_eq!(first.prompt, second.prompt);
+        assert_eq!(first.history, second.history[..first.history.len()]);
+    }
+
+    #[test]
     fn task_description_lists_byok_display_names_with_hashes() {
         let models = [
             byok("8c1030decdf858d7", "Deepseek V4.1 Flash (TT Switch)"),
@@ -530,11 +618,16 @@ mod tests {
             tools: vec![task_tool("Spawn a subagent.")],
             ..Default::default()
         };
-        let request = project(&input, "test-model", None, &models).unwrap();
+        let request = project(
+            &input,
+            "test-model",
+            Default::default(),
+            &task_catalog(&models),
+        )
+        .unwrap();
         let description = &request.prompt.tools[0].description;
         assert!(description.starts_with("Spawn a subagent."));
         assert!(description.contains("Additional available subagent models (BYOK)"));
-        // Sorted by display name, so Claude precedes Deepseek.
         assert!(description.contains(
             "- \"Claude 5.5 Sonnet (TT Switch)\": model=\"claude-5.5-sonnet-tt-switch\" (hash=\"0b9f3dcf3d1bcef5\")"
         ));
@@ -558,7 +651,13 @@ mod tests {
             }],
             ..Default::default()
         };
-        let request = project(&input, "test-model", None, &models).unwrap();
+        let request = project(
+            &input,
+            "test-model",
+            Default::default(),
+            &task_catalog(&models),
+        )
+        .unwrap();
         assert_eq!(request.prompt.tools[0].description, "Run a command.");
     }
 
@@ -568,7 +667,62 @@ mod tests {
             tools: vec![task_tool("Spawn a subagent.")],
             ..Default::default()
         };
-        let request = project(&input, "test-model", None, &[]).unwrap();
+        let request =
+            project(&input, "test-model", Default::default(), &task_catalog(&[])).unwrap();
         assert_eq!(request.prompt.tools[0].description, "Spawn a subagent.");
+    }
+
+    #[test]
+    fn empty_or_malformed_raw_tool_call_args_fall_back_instead_of_failing_conversation() {
+        let structured = Struct {
+            fields: [(
+                "path".into(),
+                ProtoValue {
+                    kind: Some(Kind::StringValue("src/main.rs".into())),
+                },
+            )]
+            .into_iter()
+            .collect(),
+        };
+        let input = pb::InferenceStreamRequest {
+            messages: vec![pb::InferenceCoreMessage {
+                role: 2,
+                tool_calls: vec![
+                    pb::InferenceToolCall {
+                        tool_call_id: "call-empty".into(),
+                        tool_name: "Read".into(),
+                        raw_tool_call_args: Some("   ".into()),
+                        args: Some(structured.clone()),
+                    },
+                    pb::InferenceToolCall {
+                        tool_call_id: "call-broken-with-struct".into(),
+                        tool_name: "Read".into(),
+                        raw_tool_call_args: Some("{not-json".into()),
+                        args: Some(structured),
+                    },
+                    pb::InferenceToolCall {
+                        tool_call_id: "call-broken-empty".into(),
+                        tool_name: "Read".into(),
+                        raw_tool_call_args: Some("{truncated".into()),
+                        args: None,
+                    },
+                ],
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let projected = project(&input, "test-model", Options::default(), "").unwrap();
+        let ProjectedContent::Assistant { calls, .. } = &projected.history[0].content else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(
+            calls[0].arguments,
+            serde_json::json!({"path": "src/main.rs"})
+        );
+        assert_eq!(
+            calls[1].arguments,
+            serde_json::json!({"path": "src/main.rs"})
+        );
+        assert_eq!(calls[2].arguments, serde_json::json!({}));
     }
 }

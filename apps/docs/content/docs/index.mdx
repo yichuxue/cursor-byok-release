@@ -1,99 +1,88 @@
 ---
 title: 快速开始
-description: 安装 Cursor BYOK，并让 Cursor 使用你自己的模型 API。
+description: 安装 Cursor BYOK，通过本地根证书与受管代理在 Cursor 中使用你自己的模型 API。
 icon: Rocket
 ---
 
-Cursor BYOK 是运行在本机的 Cursor 模型网关。它接收 Cursor Agent 请求，将请求转换后发送到你配置的 OpenAI 或 Anthropic 兼容服务。
+Cursor BYOK 是运行在本机的开源 Cursor 模型网关与原生桌面应用。它通过本地受信任根证书与 `127.0.0.1` 受管 HTTPS 代理接管自定义模型请求，让你在保留 Cursor 原生客户端 Agent 循环、工具调用、MCP、Skills 与官方账号并存的同时，自由接入自己的模型渠道；并提供独立持久化的 `/byok/v1/*` 本机外部 API。
+
+应用顶部包含四个主视图：**数据概览**、**调用明细**、**Cursor 模型**和**系统设置**；底部状态栏提供 **Cursor 接管**开关、代理接入状态、默认模型标识、深浅色切换及内置离线**使用教程**按钮。
 
 <Callout type="warn" title="使用前须知">
-Cursor BYOK 是独立开源项目，与 Cursor 及其开发者没有关联。软件本身免费，但模型服务商可能按用量收费。
+Cursor BYOK 是独立开源项目，与 Cursor 及其开发者没有关联。软件本身免费，但模型服务商可能按实际调用计费。API Key 保存在当前操作系统的凭据存储中，不会以明文写入数据库。
 </Callout>
 
-<Callout type="warn" title="首次升级或配置后必须重启 Cursor，并新建对话">
-首次升级 Cursor 或首次配置模型后，请完全退出并重新启动一次 Cursor，然后新建一个对话再选择模型。现有对话不会加载新的连接配置，继续使用可能提示“未登录”、无法看到模型，或出现 `An unexpected error occurred`。
+<Callout type="warn" title="首次配置或升级 Cursor 后请完全重启 Cursor，并新建对话">
+首次开启接管或升级 Cursor 后，请完全退出并重新启动一次 Cursor，然后新建一个对话再选择模型。已有旧对话不会重新加载代理与目录连接，继续使用可能看不到新模型或提示连接异常。
 </Callout>
 
-## 安装与配置
+## 三步完成接入
 
 <Steps>
 
 <Step>
 
-### 更新 Cursor
-
-从 [cursor.com](https://cursor.com) 下载官方最新版 Cursor，直接覆盖安装，保持客户端为最新版本。
-
-</Step>
-
-<Step>
-
 ### 下载并启动 Cursor BYOK
 
-从[下载页](https://agent.yichuxue.com/cursor-byok/#download)下载与你的操作系统对应的最新版本（macOS 为 Apple Silicon 版，Windows 为 64 位版），然后启动 Cursor BYOK。
+保持官方 [Cursor](https://cursor.com) 为最新版本，从[下载页](https://agent.yichuxue.com/cursor-byok/#download)下载对应系统的 Cursor BYOK 安装包（macOS Apple Silicon 或 Windows 64 位）并启动。
 
 </Step>
 
 <Step>
 
-### 初始化并配置模型
+### 添加渠道并测试模型
 
-打开侧栏 **模型配置** 下的 **Cursor**，按界面提示初始化本地 CA，然后添加模型。填写服务地址、API Key 和模型名称，并运行连通性测试，测试通过即可。
+打开顶部 **Cursor 模型**，点击 **添加渠道**，选择上游协议（OpenAI Chat、OpenAI Responses、Anthropic Messages 或 Google Gemini），填写服务基础地址与 API Key，拉取模型列表或手动加入模型 ID 后保存。
 
 ![模型配置页](/images/docs/cursor-config-zh.webp)
 
-不同模型如何选择类型与协议，见[模型配置](./model-configuration.mdx)。
-
-想让某个模型成为默认模型，在它的卡片上点 **设为默认**。
+点击已启用模型旁的 **测试**，可按需验证文本响应、工具调用或图片输入连接。详细协议与多授权配置见[渠道与模型配置](./model-configuration.mdx)。
 
 </Step>
 
 <Step>
 
-### 首次升级或配置后重启 Cursor
+### 信任本地根证书并开启 Cursor 接管
 
-首次升级 Cursor 或首次配置模型后，**必须完全退出 Cursor 并重新启动一次**。仅关闭窗口或继续使用当前对话，都不会加载新的连接配置。
+前往 **系统设置 → Cursor 接入**，点击 **初始化证书** 生成本地根证书，点击 **全选命令** 复制终端信任命令并在终端执行。状态变为 **证书已受信任** 后，打开底栏的 **Cursor 接管** 开关。
 
 </Step>
 
 <Step>
 
-### 新建对话并选择模型
+### 重启 Cursor 并在新建对话中选择模型
 
-Cursor 重启完成后，点击新建对话，再从模型列表中选择你刚配置的模型（不要选 Auto）。请勿继续使用配置前已经打开的对话。
+完全退出并重新启动一次 Cursor，新建对话后即可在模型选择器中直接选用已启用的自定义模型（测试自定义模型时请明确选中该模型，不要选 **Auto**）。随后可在 **数据概览** 与 **调用明细** 查看每次发送尝试、Token 用量和估算费用。
 
 </Step>
 
 </Steps>
 
-## 与官方账号并存
+## 与官方账号和服务并存
 
-Cursor BYOK 与官方服务并存，不需要“关服务”“切账号”之类的操作：
+Cursor BYOK 与 Cursor 官方服务无缝并存，无需退登或切换账号：
 
-- 直接在 Cursor 中登录你自己的账号。
-- 账号有官方额度时，官方模型和本地模型没有使用上的边界，可以随时切换混用。
-- **Auto 走的是官方模型**：账号没有额度时选 Auto 会报错，请手动选择你配置的模型。
-- 插件、代码库索引等 Cursor 功能都可以正常使用。
+- **分流转发**：选择官方模型（如 Auto、Composer 等）时，请求原样直通 Cursor 官方上游；选择你在 Cursor BYOK 中启用的模型时，代码与对话上下文发往你配置的服务商渠道。
+- **保留原生工具链**：登录任意 Cursor 账号即可继续使用官方代码库索引、MCP、Skills、插件与 Tab 补全。
+- **Auto 不是本地默认模型**：Auto 始终走官方模型通道，受官方额度控制。
 
-## 接下来
+## 接下来阅读
 
 <Cards>
-  <Card title="安装指南" description="下载、初始化和首次运行。" href="/zh/docs/installation" />
-  <Card title="模型配置" description="选择协议并填写上游模型参数。" href="/zh/docs/model-configuration" />
-  <Card title="TAB 服务" description="选择 Cursor Tab 补全接口的连接方式。" href="/zh/docs/tab-service" />
-  <Card title="常见问题" description="回答常见的证书、连接和模型配置问题。" href="/zh/docs/faq" />
+  <Card title="安装与系统设置" description="本地证书信任、外部 API、Git 提交模型与启动方式配置。" href="/zh/docs/installation" />
+  <Card title="渠道与模型配置" description="四种内置协议、多密钥授权轮换、模型上限、定价与连接测试。" href="/zh/docs/model-configuration" />
+  <Card title="常见问题" description="证书信任、连接排障、Gemini 范围与外部工具调用答疑。" href="/zh/docs/faq" />
+  <Card title="调用核对与源码验证" description="用量与发送尝试核对、脱敏导出、存储清理与源码构建检查。" href="/zh/docs/development" />
 </Cards>
 
 ## 数据如何流转
 
 ```text
-Cursor 客户端
-    │  Agent 请求与工具结果
+Cursor 客户端（原生客户端 Agent 工具循环）
+    │  127.0.0.1 受管 HTTPS 代理（本地根证书）
     ▼
-Cursor BYOK 本地服务
-    │  OpenAI / Anthropic 兼容请求
+Cursor BYOK 桌面网关                      ◀── 127.0.0.1:<端口>/byok/v1/*（其他本机程序）
+    │  OpenAI Chat / Responses / Anthropic / Gemini
     ▼
-你配置的模型 API
+你配置的模型服务商 API
 ```
-
-API Key、模型配置和应用设置保存在本机。模型请求仍会发送到你选择的上游服务商。

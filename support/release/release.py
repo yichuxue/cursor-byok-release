@@ -1,9 +1,9 @@
 #!/usr/bin/env python3
-"""Builds and publishes pure-Rust GPUI desktop releases for the OSS update channel.
+"""Builds and publishes NSH desktop releases for the OSS update channel.
 
-The channel (bucket, endpoint, base URL) and updater public key are read from
-apps/desktop/Cargo.toml ([package.metadata.cursor_byok]), so the app and the
-publisher always agree on them. Credentials come from OSS_ACCESS_KEY_ID and
+Desktop identity and version come from apps/desktop/nsh.json, server library metadata
+comes from server/Cargo.toml, and the OSS update channel + updater public key come from
+support/release/channel.json. Credentials come from OSS_ACCESS_KEY_ID and
 OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repository. Publishing needs
 the oss2 package and signatures are created/checked with the cryptography package.
 
@@ -18,11 +18,9 @@ import hashlib
 import json
 import mimetypes
 import os
-import plistlib
 import re
 import shlex
 import shutil
-import stat
 import struct
 import subprocess
 import sys
@@ -40,7 +38,9 @@ from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "apps/desktop"
-DESKTOP_MANIFEST = DESKTOP / "Cargo.toml"
+DESKTOP_MANIFEST = DESKTOP / "nsh.json"
+SERVER_MANIFEST = ROOT / "server/Cargo.toml"
+CHANNEL_MANIFEST = Path(__file__).resolve().parent / "channel.json"
 RELEASE_NOTES = ROOT / ".github/release-notes"
 STAGE = ROOT / "target/publish"
 # Developer ID material for macOS, kept out of Git: build.keychain-db with its
@@ -90,14 +90,13 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def read_desktop_metadata(manifest_path: Path | None = None) -> dict:
-    """Parse [package] version and [package.metadata.cursor_byok] from Cargo.toml
-    using stdlib only (compatible with Python 3.9+ without tomllib)."""
-    path = manifest_path or DESKTOP_MANIFEST
+def server_version(manifest_path: Path | None = None) -> str:
+    """Read and validate [package] name = "cursor-server" and version from server/Cargo.toml."""
+    path = manifest_path or SERVER_MANIFEST
     text = path.read_text(encoding="utf-8")
     section = ""
+    pkg_name = None
     pkg_version = None
-    meta: dict = {}
     for raw_line in text.splitlines():
         line = raw_line.strip()
         if not line or line.startswith("#"):
@@ -105,30 +104,77 @@ def read_desktop_metadata(manifest_path: Path | None = None) -> dict:
         if line.startswith("[") and line.endswith("]"):
             section = line[1:-1].strip()
             continue
-        if "=" not in line:
+        if section != "package" or "=" not in line:
             continue
         key, _, val = line.partition("=")
         key = key.strip()
         val = val.strip()
-        if section == "package" and key == "version":
+        if key == "name":
+            pkg_name = json.loads(val)
+        elif key == "version":
             pkg_version = json.loads(val)
-        elif section == "package.metadata.cursor_byok":
-            meta[key] = json.loads(val)
-    if pkg_version is None:
-        raise ReleaseError(f"missing [package] version in {path}")
-    meta["version"] = pkg_version
-    return meta
+    if pkg_name != "cursor-server":
+        raise ReleaseError(f'expected [package] name = "cursor-server" in {path}, found {pkg_name!r}')
+    if not isinstance(pkg_version, str) or not VERSION_PATTERN.match(pkg_version):
+        raise ReleaseError(f"server version must be stable SemVer in {path}, found {pkg_version!r}")
+    return pkg_version
 
 
-def app_version(manifest_path: Path | None = None) -> str:
-    version = read_desktop_metadata(manifest_path)["version"]
-    if not VERSION_PATTERN.match(version):
+def read_desktop_metadata(
+    manifest_path: Path | None = None,
+    channel_path: Path | None = None,
+) -> dict:
+    """Read desktop identity/version from apps/desktop/nsh.json and release channel
+    settings from support/release/channel.json."""
+    path = manifest_path or DESKTOP_MANIFEST
+    nsh = read_json(path)
+    if not isinstance(nsh, dict):
+        raise ReleaseError(f"expected JSON object in {path}")
+    name = nsh.get("name")
+    identifier = nsh.get("id")
+    version = nsh.get("version")
+    build = nsh.get("build")
+    if name != "Cursor BYOK":
+        raise ReleaseError(f'expected name "Cursor BYOK" in {path}, found {name!r}')
+    if identifier != "dev.cursorbyok.desktop":
+        raise ReleaseError(f'expected id "dev.cursorbyok.desktop" in {path}, found {identifier!r}')
+    if not isinstance(version, str) or not VERSION_PATTERN.match(version):
         raise ReleaseError(f"desktop version must be stable SemVer, found {version!r}")
-    return version
+    if isinstance(build, bool) or not isinstance(build, int) or build <= 0:
+        raise ReleaseError(f"desktop build must be a positive integer in {path}, found {build!r}")
+    if nsh.get("singleInstance") is not True:
+        raise ReleaseError(f"singleInstance must be true in {path}")
+
+    cpath = channel_path or CHANNEL_MANIFEST
+    channel = read_json(cpath) if cpath.is_file() else {}
+    if not isinstance(channel, dict):
+        raise ReleaseError(f"expected JSON object in {cpath}")
+    return {
+        "product_name": name,
+        "identifier": identifier,
+        "version": version,
+        "build": build,
+        "updater_endpoints": nsh.get("updater_endpoints", channel.get("updater_endpoints", [])),
+        "updater_pubkey": nsh.get("updater_pubkey", channel.get("updater_pubkey", "")),
+        "bundle_resources": nsh.get(
+            "bundle_resources",
+            channel.get("bundle_resources", ["LICENSE", "THIRD-PARTY-LICENSES.md"]),
+        ),
+    }
 
 
-def load_channel(manifest_path: Path | None = None) -> Channel:
-    endpoints = read_desktop_metadata(manifest_path).get("updater_endpoints", [])
+def app_version(
+    manifest_path: Path | None = None,
+    channel_path: Path | None = None,
+) -> str:
+    return read_desktop_metadata(manifest_path, channel_path)["version"]
+
+
+def load_channel(
+    manifest_path: Path | None = None,
+    channel_path: Path | None = None,
+) -> Channel:
+    endpoints = read_desktop_metadata(manifest_path, channel_path).get("updater_endpoints", [])
     if len(endpoints) != 1:
         raise ReleaseError(f"expected exactly one updater endpoint, found {endpoints!r}")
     url = urlsplit(endpoints[0])
@@ -147,29 +193,78 @@ def load_channel(manifest_path: Path | None = None) -> Channel:
     )
 
 
-def updater_public_key(manifest_path: Path | None = None) -> str:
-    """The base64 minisign public key baked into the app."""
-    return read_desktop_metadata(manifest_path)["updater_pubkey"].strip()
+def updater_public_key(
+    manifest_path: Path | None = None,
+    channel_path: Path | None = None,
+) -> str:
+    """The base64 minisign public key configured for the release channel."""
+    key = str(read_desktop_metadata(manifest_path, channel_path).get("updater_pubkey", "")).strip()
+    if not key:
+        raise ReleaseError("missing updater_pubkey in release channel configuration")
+    return key
 
 
-def keycheck(key_path: Path, manifest_path: Path | None = None) -> None:
-    """Fail unless the public half of ``key_path`` is the one shipped in the app."""
-    manifest_path = manifest_path or DESKTOP_MANIFEST
-    public_path = key_path.with_name(key_path.name + ".pub")
-    for path in (key_path, public_path):
-        if not path.is_file():
-            raise ReleaseError(
-                f"missing {path}; create one with "
-                f"python3 support/release/release.py keygen --key {key_path}"
-            )
-    actual = public_path.read_text(encoding="utf-8").strip()
-    expected = updater_public_key(manifest_path)
-    if actual != expected:
+def decode_minisign_public_key(public_key: str) -> bytes:
+    """Decode a base64-encoded minisign public key into its 42-byte Ed25519 payload."""
+    try:
+        lines = base64.b64decode(public_key.strip()).decode("utf-8").strip().splitlines()
+        key_bytes = base64.b64decode(lines[1].strip())
+    except (ValueError, IndexError, UnicodeDecodeError) as error:
+        raise ReleaseError("invalid updater_pubkey in release channel configuration") from error
+    if len(key_bytes) != 42 or key_bytes[:2] != b"Ed":
+        raise ReleaseError("invalid updater_pubkey in release channel configuration")
+    return key_bytes
+
+
+def derive_minisign_public_key(key_path: Path, password: str = "") -> tuple[bytes, str]:
+    """Derive the 42-byte minisign public key payload and base64 text from a secret key."""
+    try:
+        from cryptography.hazmat.primitives import serialization
+    except ImportError as error:
         raise ReleaseError(
-            f"the updater public key in {manifest_path} does not belong to {key_path}; "
-            f"set updater_pubkey to:\n{actual}"
+            "cryptography is required to verify signing keys: pip3 install cryptography"
+        ) from error
+
+    key_id, priv = decode_minisign_secret_key(key_path, password)
+    pub = priv.public_key().public_bytes(
+        serialization.Encoding.Raw,
+        serialization.PublicFormat.Raw,
+    )
+    key_bytes = b"Ed" + key_id + pub
+    public_text = (
+        f"untrusted comment: minisign public key: {key_id[::-1].hex().upper()}\n"
+        + base64.b64encode(key_bytes).decode("ascii")
+        + "\n"
+    )
+    return key_bytes, base64.b64encode(public_text.encode("utf-8")).decode("ascii")
+
+
+def keycheck(
+    key_path: Path,
+    manifest_path: Path | None = None,
+    channel_path: Path | None = None,
+) -> None:
+    """Fail unless the public key derived from ``key_path`` matches the configured updater public key."""
+    manifest_path = manifest_path or DESKTOP_MANIFEST
+    channel_path = channel_path or CHANNEL_MANIFEST
+    if not key_path.is_file():
+        raise ReleaseError(
+            f"missing {key_path}; create one with "
+            f"python3 support/release/release.py keygen --key {key_path}"
         )
-    print(f"{key_path} matches the updater public key in Cargo.toml")
+    password = os.environ.get("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
+    derived_bytes, derived_b64 = derive_minisign_public_key(key_path, password)
+    expected = updater_public_key(manifest_path, channel_path)
+    try:
+        expected_bytes = decode_minisign_public_key(expected)
+    except ReleaseError:
+        expected_bytes = b""
+    if derived_bytes != expected_bytes:
+        raise ReleaseError(
+            f"the updater public key in {channel_path} does not belong to {key_path}; "
+            f"set updater_pubkey to:\n{derived_b64}"
+        )
+    print(f"{key_path} matches the updater public key in {channel_path.name}")
 
 
 def generate_keypair(key_path: Path) -> tuple[str, str]:
@@ -212,7 +307,7 @@ def generate_keypair(key_path: Path) -> tuple[str, str]:
         + "\n"
     )
     public_text = (
-        f"untrusted comment: minisign public key: {key_id.hex().upper()}\n"
+        f"untrusted comment: minisign public key: {key_id[::-1].hex().upper()}\n"
         + base64.b64encode(b"Ed" + key_id + pub).decode("ascii")
         + "\n"
     )
@@ -322,15 +417,15 @@ def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> N
     def lines(text: str) -> list[str]:
         return base64.b64decode(text.strip()).decode("utf-8").strip().splitlines()
 
+    key_bytes = decode_minisign_public_key(public_key)
     try:
-        key_bytes = base64.b64decode(lines(public_key)[1])
         signature_lines = lines(signature_path.read_text(encoding="utf-8"))
         signed = base64.b64decode(signature_lines[1])
         trusted = base64.b64decode(signature_lines[3])
         comment = signature_lines[2].encode("utf-8")[len("trusted comment: ") :]
     except (ValueError, IndexError, UnicodeDecodeError) as error:
         raise ReleaseError(f"{signature_path} is not a valid updater signature") from error
-    if len(key_bytes) != 42 or len(signed) != 74 or len(trusted) != 64:
+    if len(signed) != 74 or len(trusted) != 64:
         raise ReleaseError(f"{signature_path} is not a valid updater signature")
     if signed[2:10] != key_bytes[2:10]:
         raise ReleaseError(
@@ -349,15 +444,33 @@ def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> N
         raise ReleaseError(f"{signature_path} does not match {artifact}")
 
 
-def run(title: str, command: list[str], cwd: Path = ROOT, env: dict | None = None) -> None:
+def run(
+    title: str,
+    command: list[str],
+    cwd: Path = ROOT,
+    env: dict | None = None,
+    *,
+    exclude_env_prefixes: tuple[str, ...] = (),
+) -> None:
     """Run a build command, turning a failure into a one-line release error."""
     print(f"==> {title}", flush=True)
+    inherited = {
+        name: os.environ[name] for name in os.environ if not name.startswith(exclude_env_prefixes)
+    }
     try:
-        subprocess.run(command, cwd=cwd, env={**os.environ, **(env or {})}, check=True)
+        subprocess.run(command, cwd=cwd, env={**inherited, **(env or {})}, check=True)
     except FileNotFoundError as error:
         raise ReleaseError(f"{command[0]} is not installed") from error
     except subprocess.CalledProcessError as error:
         raise ReleaseError(f"{title.lower()} failed with exit status {error.returncode}")
+
+
+def check_database_upgrades() -> None:
+    run(
+        "Testing SQLite upgrades",
+        ["cargo", "test", "--locked", "--package", "cursor-server", "--lib", "store::migrations::"],
+        exclude_env_prefixes=("TAURI_SIGNING_", "APPLE_", "OSS_", "UPDATER_"),
+    )
 
 
 def macos_platform(target: str) -> str:
@@ -535,51 +648,23 @@ def verify_macos_signature(archive: Path, dmg: Path | None, notarized: bool) -> 
     )
 
 
-def assemble_macos_app_bundle(binary_path: Path, app_dir: Path, meta: dict) -> None:
-    """Construct `Cursor BYOK.app` layout from the compiled GPUI binary, icon, and licenses."""
-    if not binary_path.is_file():
-        raise ReleaseError(f"missing compiled binary {binary_path}")
-    if app_dir.exists():
-        shutil.rmtree(app_dir)
-
-    contents = app_dir / "Contents"
-    macos_dir = contents / "MacOS"
-    resources_dir = contents / "Resources"
+def bundle_macos_resources(app_dir: Path, meta: dict) -> None:
+    """Attach license resources and optional icns icon to the packaged NSH .app bundle."""
+    if not app_dir.is_dir():
+        raise ReleaseError(f"missing packaged app bundle {app_dir}")
+    resources_dir = app_dir / "Contents/Resources"
     licenses_dir = resources_dir / "licenses"
-    macos_dir.mkdir(parents=True)
-    licenses_dir.mkdir(parents=True)
-
-    dest_bin = macos_dir / BINARY_NAME
-    shutil.copyfile(binary_path, dest_bin)
-    dest_bin.chmod(dest_bin.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
+    licenses_dir.mkdir(parents=True, exist_ok=True)
 
     icon_src = DESKTOP / "icons/icon.icns"
-    if icon_src.is_file():
-        shutil.copyfile(icon_src, resources_dir / "icon.icns")
+    icon_dest = resources_dir / "icon.icns"
+    if icon_src.is_file() and not icon_dest.is_file():
+        shutil.copyfile(icon_src, icon_dest)
 
     for name in meta.get("bundle_resources", ["LICENSE", "THIRD-PARTY-LICENSES.md"]):
         src = ROOT / name
         if src.is_file():
             shutil.copyfile(src, licenses_dir / Path(name).name)
-
-    product_name = meta.get("product_name", "Cursor BYOK")
-    version = meta["version"]
-    plist_data = {
-        "CFBundleDevelopmentRegion": "zh_CN",
-        "CFBundleDisplayName": product_name,
-        "CFBundleExecutable": BINARY_NAME,
-        "CFBundleIconFile": "icon.icns",
-        "CFBundleIdentifier": meta.get("identifier", "dev.cursorbyok.desktop"),
-        "CFBundleInfoDictionaryVersion": "6.0",
-        "CFBundleName": product_name,
-        "CFBundlePackageType": "APPL",
-        "CFBundleShortVersionString": version,
-        "CFBundleVersion": version,
-        "LSMinimumSystemVersion": "11.0",
-        "NSHighResolutionCapable": True,
-    }
-    with (contents / "Info.plist").open("wb") as fp:
-        plistlib.dump(plist_data, fp)
 
 
 def codesign_path(path: Path, identity: str) -> None:
@@ -596,7 +681,7 @@ def build_macos(
     installer: str | None = MACOS_INSTALLER,
     stage: Path | None = None,
 ) -> None:
-    """Build, sign, and where material allows notarize the macOS GPUI app bundle
+    """Package, sign, and where material allows notarize the macOS NSH app bundle
     and optionally the DMG, then stage and verify them."""
     stage = stage or STAGE
     if installer not in (None, MACOS_INSTALLER):
@@ -604,6 +689,8 @@ def build_macos(
     arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
     if arch is None:
         raise ReleaseError(f"unsupported macOS target {target!r}")
+    check_database_upgrades()
+    server_version()
     keycheck(key)
     meta = read_desktop_metadata()
     version = app_version()
@@ -618,21 +705,22 @@ def build_macos(
             if notarized
             else f"==> Signing ad hoc with {identity}"
         )
-        run(
-            f"Building GPUI desktop binary ({target})",
-            [
-                "cargo", "build", "--release", "--locked",
-                "--package", "cursor-byok-desktop", "--target", target,
-            ],
-            ROOT,
-            signing,
-        )
-
         release_dir = ROOT / "target" / target / "release"
         bundle_dir = release_dir / "bundle/macos"
+        if bundle_dir.exists():
+            shutil.rmtree(bundle_dir)
         bundle_dir.mkdir(parents=True, exist_ok=True)
+        run(
+            f"Packaging NSH desktop app ({target})",
+            [
+                "nsh", "package", "--target", "macos", "--arch", arch,
+                "--icon", "icons/linux-512x512.png", "--out", str(bundle_dir),
+            ],
+            DESKTOP,
+            signing,
+        )
         app_dir = bundle_dir / f"{product_name}.app"
-        assemble_macos_app_bundle(release_dir / BINARY_NAME, app_dir, meta)
+        bundle_macos_resources(app_dir, meta)
         codesign_path(app_dir, identity)
         if notarized:
             notarize(app_dir, signing)
@@ -644,7 +732,8 @@ def build_macos(
         with tarfile.open(archive_path, "w:gz") as tar:
             tar.add(app_dir, arcname=app_dir.name)
         print(f"staged {archive_path.name}")
-        sign_artifact(archive_path, key.expanduser().resolve(), version)
+        sig_path = sign_artifact(archive_path, key.expanduser().resolve(), version)
+        verify_signature(archive_path, sig_path, updater_public_key())
         print(f"signed {archive_path.name}.sig")
 
         dmg = None
@@ -799,6 +888,8 @@ def build_windows(
     for option, path in (("--exe", exe), ("--setup", setup)):
         if path is not None and not path.is_file():
             raise ReleaseError(f"{option}: no such file: {path}")
+    check_database_upgrades()
+    server_version()
     keycheck(key)
     meta = read_desktop_metadata()
     version = meta["version"]
@@ -817,6 +908,7 @@ def build_windows(
         signature = sign_artifact(artifact, key.expanduser().resolve(), version)
         if not signature.is_file():
             raise ReleaseError(f"signing did not produce {signature}")
+        verify_signature(artifact, signature, updater_public_key())
 
     setup_out = out / f"cursor-byok-{version}-windows-x64-setup.exe"
     if setup is not None:
@@ -836,7 +928,7 @@ def build_manifest(
     public_key: str,
 ) -> dict:
     if version != app_version():
-        raise ReleaseError(f"version {version} does not match apps/desktop/Cargo.toml")
+        raise ReleaseError(f"version {version} does not match apps/desktop/nsh.json")
     if not notes_path.is_file():
         raise ReleaseError(f"missing release notes {notes_path}")
     entries = {}
@@ -1014,6 +1106,7 @@ def publish(
     open_url=urllib.request.urlopen,
 ) -> None:
     """Upload a staged release and verify public readability."""
+    check_database_upgrades()
     stage = stage or STAGE
     channel = channel or load_channel()
     version = app_version()
@@ -1077,7 +1170,7 @@ def main(argv=None) -> int:
     )
     commands = parser.add_subparsers(dest="command", required=True)
 
-    check = commands.add_parser("keycheck", help="fail unless a signing key matches Cargo.toml")
+    check = commands.add_parser("keycheck", help="fail unless a signing key matches channel.json")
     check.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
     gen = commands.add_parser("keygen", help="generate a new minisign updater keypair")

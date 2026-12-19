@@ -34,9 +34,9 @@ jobs:
           node-version: 22
       - name: Verify release configuration
         run: node .github/scripts/check-release.mjs
-      - name: Test release scripts
+      - name: Test repository scripts
         run: node --test .github/scripts/*.test.mjs
-      - name: Test Python OSS release tool
+      - name: Test release tooling and offline evidence checks
         run: python3 -B -m unittest discover -s support/release -p "test_*.py"
 
   rust:
@@ -48,18 +48,37 @@ jobs:
         with:
           ref: ${{ inputs.ref }}
 
-      - name: Install Linux system dependencies for GPUI & tray
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libxcb1-dev libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libgtk-3-dev libayatana-appindicator3-dev libxdo-dev
-
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
         with:
           components: rustfmt, clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.ref }}
         with:
           workspaces: ". -> target"
+
+      - &evidence-python
+        uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - &server-evidence
+        name: Collect cursor-server Cargo dependency and license declarations
+        shell: bash
+        id: server-evidence
+        run: |
+          set -euo pipefail
+          target=$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r')
+          cargo tree --locked --package cursor-server --target "$target" --edges normal,build --prefix none >/dev/null
+          directory=$(python -B support/release/evidence.py server --target "$target" | tr -d '\r')
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
+      - &upload-server-evidence
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-server-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ steps.server-evidence.outputs.directory }}/evidence.json
+          if-no-files-found: error
 
       - name: Check formatting
         run: cargo fmt --all -- --check
@@ -69,6 +88,60 @@ jobs:
 
       - name: Run tests
         run: cargo test --locked --workspace --all-targets
+
+  desktop-nsh:
+    name: Desktop NSH (macOS)
+    runs-on: macos-15
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.ref }}
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+        with:
+          components: rustfmt, clippy
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.ref }}
+        with:
+          workspaces: "apps/desktop/ext/cursor-byok-native -> target"
+      - *evidence-python
+      - name: Install pinned NSH CLI
+        working-directory: ${{ runner.temp }}
+        env:
+          NSH_VERSION: 0.9.0
+          NSH_SHA256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
+        run: |
+          curl --fail --silent --show-error --location --retry 3 \
+            "https://github.com/longbridge/nsh/releases/download/v${NSH_VERSION}/nsh-macos-arm64.tar.gz" -o nsh.tar.gz
+          echo "${NSH_SHA256}  nsh.tar.gz" | shasum -a 256 --check
+          tar -xzf nsh.tar.gz
+          echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
+      - name: Check native extension, test and build NSH desktop
+        run: make check-nsh
+
+      - name: Verify local macOS preview package and isolated restart
+        run: |
+          cargo fetch --locked --manifest-path apps/desktop/.nsh/rust/Cargo.toml --target aarch64-apple-darwin
+          node support/release/preview-macos.mjs --check
+
+      - name: Collect NSH desktop Cargo dependency and license declarations
+        shell: bash
+        id: desktop-evidence
+        run: |
+          set -euo pipefail
+          cargo tree --locked --manifest-path apps/desktop/ext/cursor-byok-native/Cargo.toml \
+            --package cursor-byok-native --edges normal,build --prefix none >/dev/null
+          directory=$(python -B support/release/evidence.py desktop)
+          echo "directory=$directory" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-desktop-${{ runner.os }}-${{ runner.arch }}
+          path: ${{ steps.desktop-evidence.outputs.directory }}/evidence.json
+          if-no-files-found: error
 
   docs:
     name: Docs
@@ -93,8 +166,8 @@ jobs:
         working-directory: apps/docs
         run: npm run check
 
-  desktop-rust:
-    name: Desktop Rust (${{ matrix.os }})
+  server-rust:
+    name: Server Rust (${{ matrix.os }})
     strategy:
       fail-fast: false
       matrix:
@@ -113,11 +186,16 @@ jobs:
           components: clippy
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        if: ${{ !inputs.ref }}
         with:
           workspaces: ". -> target"
 
-      - name: Run platform Clippy
-        run: cargo clippy --locked --package cursor-byok-desktop --all-targets -- -D warnings
+      - *evidence-python
+      - *server-evidence
+      - *upload-server-evidence
 
-      - name: Test SQLite storage reclamation on the native host
-        run: cargo test --locked --package cursor-server --lib store::storage::
+      - name: Run platform Clippy
+        run: cargo clippy --locked --workspace --all-targets -- -D warnings
+
+      - name: Run platform tests
+        run: cargo test --locked --workspace --all-targets

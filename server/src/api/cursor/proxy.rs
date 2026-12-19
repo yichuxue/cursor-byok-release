@@ -1,4 +1,7 @@
 //! Selects local handling or the configured official Cursor upstream.
+#[cfg(test)]
+mod tests;
+
 use std::time::Instant;
 
 use axum::{
@@ -6,6 +9,7 @@ use axum::{
     extract::Extension,
     http::{header, Request, Response},
 };
+use futures_util::TryStreamExt;
 
 use crate::Result;
 
@@ -53,8 +57,7 @@ impl CursorProxy {
         }
     }
 
-    #[cfg(test)]
-    pub(crate) fn with_upstream(
+    pub fn with_upstream(
         clients: crate::network::NetworkClients,
         upstream: impl Into<String>,
     ) -> Self {
@@ -65,7 +68,13 @@ impl CursorProxy {
     }
 
     async fn client(&self) -> Result<reqwest::Client> {
-        self.clients.cursor_client().await
+        self.clients
+            .cursor_client()
+            .await
+            .map_err(|error| match error {
+                crate::Error::Http(http) => crate::Error::Http(http.without_url()),
+                other => other,
+            })
     }
 }
 
@@ -73,12 +82,24 @@ pub async fn forward(
     Extension(proxy): Extension<CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
+    let path = request.uri().path();
+    if matches!(path, "/__byok-api__" | "/byok")
+        || path.starts_with("/__byok-api__/")
+        || path.starts_with("/byok/")
+    {
+        return Ok(Response::builder()
+            .status(axum::http::StatusCode::NOT_FOUND)
+            .body(Body::empty())
+            .expect("static response"));
+    }
     forward_request(&proxy, request, None).await
 }
 
 /// Upper bound for buffered control-plane calls. A stalled upstream must not
 /// leave Cursor waiting indefinitely for model metadata or account state.
 const BUFFERED_UPSTREAM_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Upper bound for buffered unary request bodies forwarded to Cursor upstream.
+const MAX_BUFFERED_REQUEST_BYTES: usize = 8 * 1024 * 1024;
 
 pub(crate) async fn forward_to_service(
     proxy: &CursorProxy,
@@ -88,6 +109,19 @@ pub(crate) async fn forward_to_service(
     forward_request(proxy, request, Some(service_url)).await
 }
 
+fn targets_cursor_host(service_url: &str) -> bool {
+    reqwest::Url::parse(service_url)
+        .ok()
+        .filter(|url| url.scheme() == "https")
+        .and_then(|url| {
+            url.host_str().map(|host| {
+                let host = host.trim_end_matches('.').to_ascii_lowercase();
+                host == "cursor.sh" || host.ends_with(".cursor.sh")
+            })
+        })
+        .unwrap_or(false)
+}
+
 async fn forward_request(
     proxy: &CursorProxy,
     request: Request<Body>,
@@ -95,19 +129,24 @@ async fn forward_request(
 ) -> Result<Response<Body>> {
     let started = Instant::now();
     let (parts, body) = request.into_parts();
-    let path = parts
+    let path_and_query = parts
         .uri
         .path_and_query()
-        .map_or("/", |value| value.as_str())
-        .to_owned();
+        .map_or("/", |value| value.as_str());
     let url = match service_url {
-        Some(service_url) => format!("{}{}", service_url.trim_end_matches('/'), path),
-        None => upstream_url(&parts.headers, &proxy.upstream, &path)?,
+        Some(service_url) => format!("{}{}", service_url.trim_end_matches('/'), path_and_query),
+        None => upstream_url(&parts.headers, &proxy.upstream, path_and_query)?,
     };
 
     let mut headers = parts.headers;
     headers.remove(UPSTREAM_URL_HEADER);
     headers.remove(header::HOST);
+    if let Some(service_url) = service_url {
+        if !targets_cursor_host(service_url) {
+            headers.remove(header::AUTHORIZATION);
+            headers.remove(header::COOKIE);
+        }
+    }
     remove_hop_by_hop_headers(&mut headers);
 
     let client = proxy.client().await?;
@@ -123,25 +162,24 @@ async fn forward_request(
         Err(error) => {
             tracing::error!(
                 method = %parts.method,
-                path,
                 elapsed_ms = started.elapsed().as_millis(),
-                error = %error_chain(&error),
+                kind = upstream_error_kind(&error),
                 "Cursor upstream request failed"
             );
-            return Err(error.into());
+            return Err(error.without_url().into());
         }
     };
 
     let status = upstream.status();
     let mut response_headers = upstream.headers().clone();
     remove_hop_by_hop_headers(&mut response_headers);
-    let mut response = Response::new(Body::from_stream(upstream.bytes_stream()));
+    let stream = upstream.bytes_stream().map_err(reqwest::Error::without_url);
+    let mut response = Response::new(Body::from_stream(stream));
     *response.status_mut() = status;
     *response.headers_mut() = response_headers;
 
     tracing::info!(
         method = %parts.method,
-        path,
         %status,
         elapsed_ms = started.elapsed().as_millis(),
         "forwarded Cursor backend request"
@@ -154,11 +192,11 @@ pub async fn forward_buffered(
     request: Request<Body>,
 ) -> Result<BufferedResponse> {
     let (parts, body) = request.into_parts();
-    let path = parts
+    let path_and_query = parts
         .uri
         .path_and_query()
         .map_or("/", |value| value.as_str());
-    let url = upstream_url(&parts.headers, &proxy.upstream, path)?;
+    let url = upstream_url(&parts.headers, &proxy.upstream, path_and_query)?;
     let mut headers = parts.headers;
     headers.remove(UPSTREAM_URL_HEADER);
     headers.remove(header::HOST);
@@ -171,9 +209,9 @@ pub async fn forward_buffered(
         header::ACCEPT_ENCODING,
         axum::http::HeaderValue::from_static("identity"),
     );
-    let body = to_bytes(body, usize::MAX)
+    let body = to_bytes(body, MAX_BUFFERED_REQUEST_BYTES)
         .await
-        .map_err(|error| crate::Error::Protocol(format!("cannot read request body: {error}")))?;
+        .map_err(|_| crate::Error::Protocol("cannot read request body".into()))?;
     let started = Instant::now();
     let client = proxy.client().await?;
     let method = parts.method;
@@ -193,28 +231,31 @@ pub async fn forward_buffered(
             // retrying a buffered control call cannot duplicate side effects.
             Err(error) if attempt == 1 && error.is_connect() => {
                 tracing::warn!(
-                    path,
+                    %method,
                     elapsed_ms = started.elapsed().as_millis(),
-                    error = %error_chain(&error),
+                    kind = upstream_error_kind(&error),
                     "retrying buffered Cursor upstream request after connect failure"
                 );
                 tokio::time::sleep(std::time::Duration::from_millis(200)).await;
             }
             Err(error) => {
                 tracing::error!(
-                    path,
+                    %method,
                     elapsed_ms = started.elapsed().as_millis(),
-                    error = %error_chain(&error),
+                    kind = upstream_error_kind(&error),
                     "buffered Cursor upstream request failed"
                 );
-                return Err(error.into());
+                return Err(error.without_url().into());
             }
         }
     };
     let status = upstream.status();
     let mut headers = upstream.headers().clone();
     remove_hop_by_hop_headers(&mut headers);
-    let body = upstream.bytes().await?;
+    let body = upstream
+        .bytes()
+        .await
+        .map_err(reqwest::Error::without_url)?;
     Ok(BufferedResponse {
         status,
         headers,
@@ -222,17 +263,20 @@ pub async fn forward_buffered(
     })
 }
 
-/// reqwest's Display only says "error sending request"; include the source
-/// chain so the log distinguishes a dead local proxy from an upstream reset.
-fn error_chain(error: &(dyn std::error::Error + 'static)) -> String {
-    let mut message = error.to_string();
-    let mut source = error.source();
-    while let Some(cause) = source {
-        message.push_str(": ");
-        message.push_str(&cause.to_string());
-        source = cause.source();
+fn upstream_error_kind(error: &reqwest::Error) -> &'static str {
+    if error.is_timeout() {
+        "timeout"
+    } else if error.is_connect() {
+        "connect"
+    } else if error.is_redirect() {
+        "redirect"
+    } else if error.is_body() || error.is_decode() {
+        "body"
+    } else if error.is_builder() {
+        "configuration"
+    } else {
+        "request"
     }
-    message
 }
 
 fn upstream_url(headers: &axum::http::HeaderMap, fallback: &str, path: &str) -> Result<String> {

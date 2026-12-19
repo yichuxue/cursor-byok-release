@@ -1,13 +1,12 @@
 //! Owns request-ID-scoped upstream ordering and downstream transport.
 
-mod handle;
-mod inbox;
-mod lifecycle;
-mod output;
-mod registry;
+mod budget;
+mod client;
+mod replay;
+mod sequence;
 
-pub use handle::*;
-pub use inbox::*;
-pub(crate) use lifecycle::*;
-pub use output::*;
-pub use registry::*;
+pub(crate) use budget::{validate_request_id, InferenceBudget, UpstreamPermit, MAX_ID_BYTES};
+pub(crate) use client::{ClientRequest, HANDSHAKE};
+pub(crate) use replay::Replay;
+pub use replay::ReplayReader;
+pub(crate) use sequence::Sequence;

@@ -1,99 +1,88 @@
 ---
 title: Quick Start
-description: Install Cursor BYOK and let Cursor use your own model APIs.
+description: Install Cursor BYOK and route custom model APIs into Cursor through a trusted local CA and managed HTTPS proxy.
 icon: Rocket
 ---
 
-Cursor BYOK is a Cursor model gateway that runs on your machine. It receives Cursor Agent requests, converts them, and forwards them to the OpenAI- or Anthropic-compatible service you configure.
+Cursor BYOK is an open-source local model gateway and native desktop application for Cursor. Using a trusted local CA certificate and a managed `127.0.0.1` HTTPS proxy, it connects your own model channels while preserving Cursor's native client-side Agent loop, tool calling, MCP, Skills, and official account coexistence — alongside an independent, persistent `/byok/v1/*` local External API.
+
+The top navigation bar provides four tabs — **Overview**, **Request log**, **Models**, and **System settings** — while the bottom status bar houses the **Cursor takeover** switch, proxy status indicator, default model badge, theme switcher, and built-in offline **User guide**.
 
 <Callout type="warn" title="Before you start">
-Cursor BYOK is an independent open-source project and is not affiliated with Cursor or its developers. The software itself is free, but model providers may charge for usage.
+Cursor BYOK is an independent open-source project and is not affiliated with Cursor or its developers. The app itself is free, while model providers bill according to your usage. API keys are protected by your operating system's credential store and are never stored in plaintext in SQLite.
 </Callout>
 
-<Callout type="warn" title="Restart Cursor and start a new conversation after an upgrade or first setup">
-After upgrading Cursor or configuring a model for the first time, quit Cursor completely and restart it once, then start a new conversation before selecting the model. Existing conversations do not load the new connection settings and may show “not signed in,” omit the model, or show `An unexpected error occurred`.
+<Callout type="warn" title="Restart Cursor completely and start a new conversation after first setup or a Cursor upgrade">
+After enabling takeover for the first time or upgrading Cursor, quit Cursor completely, restart it once, and open a new conversation before picking your model. Existing open conversations do not reload proxy or catalog connections.
 </Callout>
 
-## Install and configure
+## Set up in minutes
 
 <Steps>
 
 <Step>
 
-### Update Cursor
-
-Download the latest official Cursor from [cursor.com](https://cursor.com) and install it over your existing copy, so the client stays up to date.
-
-</Step>
-
-<Step>
-
 ### Download and launch Cursor BYOK
 
-Download the latest release for your operating system (Apple Silicon for macOS, 64-bit for Windows) from the [download page](https://agent.yichuxue.com/cursor-byok/#download), then launch Cursor BYOK.
+Keep official [Cursor](https://cursor.com) up to date, then download the latest Cursor BYOK installer for your system (macOS Apple Silicon or 64-bit Windows) from the [download page](https://agent.yichuxue.com/cursor-byok/#download) and launch it.
 
 </Step>
 
 <Step>
 
-### Initialize and configure a model
+### Add a channel and test a model
 
-Open **Cursor** under **Models** in the sidebar, follow the prompts to initialize the local CA, then add a model. Fill in the server address, API key, and model name, and run the connectivity test until it passes.
+Open **Models** in the top bar and click **Add channel**. Choose your provider's protocol (OpenAI Chat, OpenAI Responses, Anthropic Messages, or Google Gemini), enter the service base URL and API key, fetch the model list or add a model ID manually, and save.
 
 ![Model configuration page](/images/docs/cursor-config-en.webp)
 
-See [Model Configuration](./model-configuration.mdx) for how to choose the type and protocol for different models.
-
-To make a model the default, click **Set as default** on its card.
+Click **Test** next to an enabled model to verify a text reply, tool call, or image input. See [Channels & Models](./model-configuration.mdx) for protocol details and multi-credential rotation.
 
 </Step>
 
 <Step>
 
-### Restart Cursor after an upgrade or first setup
+### Trust the local CA certificate and turn on Cursor takeover
 
-After upgrading Cursor or configuring a model for the first time, **quit Cursor completely and restart it once**. Closing only the window or continuing in the current conversation does not load the new connection settings.
+Go to **System settings → Cursor integration**, click **Initialize certificate** to generate your local root certificate, click **Select command** to copy the terminal trust command, and run it in your terminal. Once the status shows **CA trusted**, turn on **Cursor takeover** in the bottom status bar.
 
 </Step>
 
 <Step>
 
-### Start a new conversation and select the model
+### Restart Cursor and pick your model in a new conversation
 
-Once Cursor has restarted, start a new conversation and select the model you just configured from the model list (do not select Auto). Do not continue a conversation that was already open before setup.
+Quit Cursor completely and reopen it. Start a new conversation and select your enabled model directly in Cursor's model picker (pick the model explicitly rather than **Auto**). Inspect send attempts, token usage, and estimated cost anytime in **Overview** and **Request log**.
 
 </Step>
 
 </Steps>
 
-## Coexists with your official account
+## Coexists with your official Cursor account
 
-Cursor BYOK coexists with the official service, so there is no "stop the service" or account juggling:
+Cursor BYOK coexists cleanly with Cursor's official services — no account switching or manual proxy cleanup required:
 
-- Sign in to Cursor with your own account.
-- If your account has official quota, there is no boundary between official models and your local models — switch and mix freely.
-- **Auto always routes to official models**: picking Auto without quota results in an error, so select your configured model instead.
-- Cursor features such as plugins and codebase indexing keep working as usual.
+- **Selective routing**: Official models (such as Auto and Composer) pass straight through to Cursor's official upstream, while custom BYOK models send relevant code and conversation context to the provider channel you configured.
+- **Native features intact**: Sign in to any Cursor account to continue using official codebase indexing, MCP, Skills, extensions, and Tab completion.
+- **Auto is not your local default**: Auto always uses Cursor's official models and quota.
 
 ## Next steps
 
 <Cards>
-  <Card title="Installation" description="Download, initialize, and run for the first time." href="/en/docs/installation" />
-  <Card title="Model Configuration" description="Choose a protocol and fill in upstream model parameters." href="/en/docs/model-configuration" />
-  <Card title="TAB Service" description="Choose how Cursor connects to Tab completion endpoints." href="/en/docs/tab-service" />
-  <Card title="Frequently Asked Questions" description="Answer common certificate, connection, and model configuration questions." href="/en/docs/faq" />
+  <Card title="Installation & System Settings" description="Local CA trust, persistent External API, Git commit model, and startup settings." href="/en/docs/installation" />
+  <Card title="Channels & Models" description="Four built-in protocols, multi-key rotation, model limits, pricing, and connectivity tests." href="/en/docs/model-configuration" />
+  <Card title="Frequently Asked Questions" description="Answers on CA trust, troubleshooting, Gemini scope, and local CLI integrations." href="/en/docs/faq" />
+  <Card title="Call Auditing & Source Verification" description="Inspecting usage and send attempts, redacted JSON export, storage cleanup, and source checks." href="/en/docs/development" />
 </Cards>
 
 ## How data flows
 
 ```text
-Cursor client
-    │  Agent requests and tool results
+Cursor client (native client-side Agent loop)
+    │  127.0.0.1 managed HTTPS proxy (trusted local CA)
     ▼
-Cursor BYOK local service
-    │  OpenAI- / Anthropic-compatible requests
+Cursor BYOK desktop gateway               ◀── 127.0.0.1:<port>/byok/v1/* (other local apps)
+    │  OpenAI Chat / Responses / Anthropic / Gemini
     ▼
-Your model API
+Your configured model provider API
 ```
-
-API keys, model configurations, and app settings are stored on your machine. Model requests are still sent to the upstream provider you choose.

@@ -1,26 +1,22 @@
 //! Exposes provider-independent domain data types.
 
-mod checkpoint;
+mod channel;
 mod configuration;
-mod conversation;
+pub(crate) mod gemini;
 mod inference;
 mod message;
 mod observability;
+mod parameters;
 mod projection;
-mod run;
 mod token_count;
 mod tool;
-mod tool_result_replay;
 
-pub use checkpoint::*;
+pub use channel::*;
 pub use configuration::*;
-pub use conversation::*;
 pub use inference::*;
 pub use message::*;
-pub(crate) use message::{merge_replay_state, opaque_replay_state, opaque_signatures};
 pub use observability::*;
+pub(crate) use parameters::{RecordedParameters, OUTPUT_LIMIT_FIELDS, RECORDED_EFFORTS};
 pub use projection::*;
-pub use run::*;
 pub(crate) use token_count::*;
 pub use tool::*;
-pub(crate) use tool_result_replay::limit_tool_result_text;

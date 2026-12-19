@@ -1,0 +1,11 @@
+{
+  "version": 2,
+  "packages": [
+    {
+      "name": "cursor-byok-native",
+      "version": "0.1.0",
+      "path": "ext/cursor-byok-native",
+      "module": "cursor-byok/native"
+    }
+  ]
+}

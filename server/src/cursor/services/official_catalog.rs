@@ -1,5 +1,7 @@
 //! Caches official Cursor subagent model slugs per auth token.
 
+mod display;
+
 use std::{
     collections::{HashMap, HashSet},
     path::{Path, PathBuf},
@@ -18,6 +20,7 @@ use parking_lot::Mutex;
 use prost::Message;
 use sha2::{Digest, Sha256};
 
+use self::display::DisplayCatalog;
 use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::protocol::proto::inference as pb,
@@ -52,10 +55,16 @@ struct Bucket {
     fetched_at: Instant,
 }
 
+impl Bucket {
+    fn fresh(&self) -> bool {
+        self.fetched_at.elapsed() < CATALOG_TTL
+    }
+}
+
 #[derive(Clone)]
 pub struct OfficialCatalog {
     buckets: Arc<Mutex<HashMap<TokenKey, Bucket>>>,
-    cached_available_models: Arc<Mutex<Option<Bytes>>>,
+    cached_available_models: Arc<Mutex<Option<DisplayCatalog>>>,
     cache_path: Option<PathBuf>,
 }
 
@@ -75,13 +84,15 @@ impl OfficialCatalog {
     /// Persists the last non-empty official `AvailableModels` unary payload so
     /// restarts and transient upstream failures can still merge live BYOK models
     /// onto a complete official catalog instead of pruning hidden official IDs.
-    pub fn remember_available_models_payload(&self, payload: &[u8]) {
-        let bytes = Bytes::copy_from_slice(payload);
-        *self.cached_available_models.lock() = Some(bytes.clone());
+    pub fn remember_available_models_payload(&self, token: TokenKey, payload: &[u8]) {
+        let Some(snapshot) = DisplayCatalog::capture(token, payload) else {
+            return;
+        };
+        *self.cached_available_models.lock() = Some(snapshot.clone());
         let Some(path) = &self.cache_path else {
             return;
         };
-        if let Err(error) = write_catalog(path, &bytes) {
+        if let Err(error) = write_catalog(path, &snapshot.encode_to_vec()) {
             tracing::warn!(
                 %error,
                 path = %path.display(),
@@ -90,15 +101,18 @@ impl OfficialCatalog {
         }
     }
 
-    pub fn cached_available_models_payload(&self) -> Option<Bytes> {
-        if let Some(cached) = self.cached_available_models.lock().clone() {
-            return Some(cached);
+    pub fn cached_available_models_payload(&self, token: TokenKey) -> Option<Bytes> {
+        let mut cached = self.cached_available_models.lock();
+        if let Some(snapshot) = cached.as_ref() {
+            return snapshot.payload_for(token);
         }
         let path = self.cache_path.as_ref()?;
         match read_catalog(path) {
             Ok(Some(body)) => {
-                *self.cached_available_models.lock() = Some(body.clone());
-                Some(body)
+                let snapshot = DisplayCatalog::decode(body).ok()?;
+                let payload = snapshot.payload_for(token)?;
+                *cached = Some(snapshot);
+                Some(payload)
             }
             Ok(None) => None,
             Err(error) => {
@@ -113,24 +127,58 @@ impl OfficialCatalog {
     }
 
     pub fn token_key(headers: &HeaderMap) -> TokenKey {
-        let Some(value) = headers.get(header::AUTHORIZATION) else {
-            return [0; 32];
-        };
-        token_key_bytes(value.as_bytes())
-    }
-
-    pub fn token_key_from_auth(header: Option<&axum::http::HeaderValue>) -> TokenKey {
-        match header {
-            Some(value) => token_key_bytes(value.as_bytes()),
-            None => [0; 32],
+        let auth_values = headers
+            .get_all(header::AUTHORIZATION)
+            .iter()
+            .filter(|value| !value.is_empty())
+            .collect::<Vec<_>>();
+        if !auth_values.is_empty() {
+            let mut digest = Sha256::new();
+            for value in auth_values {
+                digest.update(header::AUTHORIZATION.as_str());
+                digest.update((value.len() as u64).to_be_bytes());
+                digest.update(value.as_bytes());
+            }
+            return digest.finalize().into();
         }
+
+        let mut session_cookies = Vec::new();
+        for value in headers.get_all(header::COOKIE) {
+            if let Ok(text) = value.to_str() {
+                for pair in text.split(';') {
+                    let trimmed = pair.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    let name = trimmed
+                        .split_once('=')
+                        .map_or(trimmed, |(name, _)| name.trim());
+                    if is_volatile_cdn_cookie(name) {
+                        continue;
+                    }
+                    session_cookies.push(trimmed.as_bytes());
+                }
+            } else if !value.is_empty() {
+                session_cookies.push(value.as_bytes());
+            }
+        }
+        if session_cookies.is_empty() {
+            return [0; 32];
+        }
+        let mut digest = Sha256::new();
+        for cookie in session_cookies {
+            digest.update(header::COOKIE.as_str());
+            digest.update((cookie.len() as u64).to_be_bytes());
+            digest.update(cookie);
+        }
+        digest.finalize().into()
     }
 
     pub fn get(&self, token: TokenKey) -> Vec<OfficialSlug> {
         let guard = self.buckets.lock();
         guard
             .get(&token)
-            .filter(|bucket| bucket.fetched_at.elapsed() < CATALOG_TTL)
+            .filter(|bucket| bucket.fresh())
             .map(|bucket| bucket.models.clone())
             .unwrap_or_default()
     }
@@ -153,10 +201,10 @@ impl OfficialCatalog {
 
     pub fn remember_available_models(&self, token: TokenKey, models: Vec<OfficialSlug>) {
         let mut guard = self.buckets.lock();
-        if matches!(
-            guard.get(&token).map(|bucket| bucket.source),
-            Some(CatalogSource::RunReadyHarvest)
-        ) {
+        if guard
+            .get(&token)
+            .is_some_and(|bucket| bucket.source == CatalogSource::RunReadyHarvest && bucket.fresh())
+        {
             return;
         }
         guard.insert(
@@ -220,18 +268,16 @@ impl OfficialCatalog {
         match tokio::time::timeout(FETCH_TIMEOUT, fetch_available_models(proxy, headers)).await {
             Ok(Ok(models)) => {
                 let slugs = filter_official_slugs(&models, byok_hashes);
-                self.remember_available_models(token, slugs.clone());
-                slugs
+                self.remember_available_models(token, slugs);
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "official AvailableModels fetch failed");
-                Vec::new()
             }
             Err(_) => {
                 tracing::warn!("official AvailableModels fetch timed out");
-                Vec::new()
             }
         }
+        self.get(token)
     }
 }
 
@@ -239,13 +285,6 @@ impl Default for OfficialCatalog {
     fn default() -> Self {
         Self::new()
     }
-}
-
-pub fn token_key_bytes(authorization: &[u8]) -> TokenKey {
-    let digest = Sha256::digest(authorization);
-    let mut key = [0u8; 32];
-    key.copy_from_slice(&digest);
-    key
 }
 
 #[derive(Clone, PartialEq, Message)]
@@ -305,15 +344,23 @@ pub fn has_official_models(payload: &[u8]) -> bool {
 }
 
 fn read_catalog(path: &Path) -> std::io::Result<Option<Bytes>> {
-    match std::fs::read(path) {
-        Ok(bytes) if bytes.is_empty() => Ok(None),
-        Ok(bytes) => Ok(Some(Bytes::from(bytes))),
+    use std::io::Read;
+    match std::fs::File::open(path) {
+        Ok(file) => {
+            let mut bytes = Vec::new();
+            file.take(display::MAX_FILE_BYTES + 1)
+                .read_to_end(&mut bytes)?;
+            Ok(
+                (!bytes.is_empty() && bytes.len() as u64 <= display::MAX_FILE_BYTES)
+                    .then(|| Bytes::from(bytes)),
+            )
+        }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
         Err(error) => Err(error),
     }
 }
 
-fn write_catalog(path: &Path, body: &Bytes) -> std::io::Result<()> {
+fn write_catalog(path: &Path, body: &[u8]) -> std::io::Result<()> {
     let parent = path.parent().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
@@ -395,11 +442,10 @@ async fn fetch_available_models(
     static CONNECT_ACCEPT_ENCODING: axum::http::HeaderName =
         axum::http::HeaderName::from_static("connect-accept-encoding");
     let mut request_headers = HeaderMap::new();
-    if let Some(value) = headers.get(header::AUTHORIZATION) {
-        request_headers.insert(header::AUTHORIZATION, value.clone());
-    }
-    if let Some(value) = headers.get(header::COOKIE) {
-        request_headers.insert(header::COOKIE, value.clone());
+    for name in [header::AUTHORIZATION, header::COOKIE] {
+        for value in headers.get_all(&name) {
+            request_headers.append(&name, value.clone());
+        }
     }
     if let Some(value) = headers.get(&CONNECT_PROTOCOL_VERSION) {
         request_headers.insert(CONNECT_PROTOCOL_VERSION.clone(), value.clone());
@@ -443,6 +489,21 @@ fn unary_payload(body: &Bytes) -> Result<&[u8]> {
         }
     }
     Ok(body)
+}
+
+fn is_volatile_cdn_cookie(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "__cf_bm"
+            | "cf_clearance"
+            | "__cfduid"
+            | "__cflb"
+            | "__cfruid"
+            | "_cfuvid"
+            | "cf_ob_info"
+            | "cf_use_ob"
+    )
 }
 
 #[cfg(test)]
@@ -569,6 +630,82 @@ mod tests {
             }],
         );
         assert_eq!(catalog.get(token)[0].slug, "harvested");
+        catalog.buckets.lock().get_mut(&token).unwrap().fetched_at -= CATALOG_TTL;
+        assert!(catalog.get(token).is_empty());
+        let fresh = filter_official_slugs(&sample_view(), &HashSet::new());
+        catalog.remember_available_models(token, fresh.clone());
+        assert_eq!(catalog.get(token), fresh);
+    }
+
+    #[test]
+    fn cookie_only_directories_are_distinct_from_each_other_and_anonymous_requests() {
+        let mut first = HeaderMap::new();
+        first.insert(header::COOKIE, HeaderValue::from_static("fixture=one"));
+        let mut second = first.clone();
+        second.append(header::COOKIE, HeaderValue::from_static("other=two"));
+        let first_key = OfficialCatalog::token_key(&first);
+        assert_ne!(first_key, OfficialCatalog::token_key(&HeaderMap::new()));
+        assert_ne!(first_key, OfficialCatalog::token_key(&second));
+        let mut auth = HeaderMap::new();
+        auth.insert(header::AUTHORIZATION, first[header::COOKIE].clone());
+        assert_ne!(first_key, OfficialCatalog::token_key(&auth));
+    }
+
+    #[test]
+    fn authorization_ignores_cookies_and_cookie_only_skips_volatile_cdn_cookies() {
+        let mut auth_a = HeaderMap::new();
+        auth_a.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer jwt-1"),
+        );
+        auth_a.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__cf_bm=aaa; session=x"),
+        );
+        let mut auth_b = HeaderMap::new();
+        auth_b.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer jwt-1"),
+        );
+        auth_b.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__cf_bm=bbb; cf_clearance=ccc; other=y"),
+        );
+        let mut auth_only = HeaderMap::new();
+        auth_only.insert(
+            header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer jwt-1"),
+        );
+        assert_eq!(
+            OfficialCatalog::token_key(&auth_a),
+            OfficialCatalog::token_key(&auth_b)
+        );
+        assert_eq!(
+            OfficialCatalog::token_key(&auth_a),
+            OfficialCatalog::token_key(&auth_only)
+        );
+
+        let mut cookie_a = HeaderMap::new();
+        cookie_a.insert(
+            header::COOKIE,
+            HeaderValue::from_static("WorkosCursorSessionToken=tok; __cf_bm=v1; cf_clearance=c1"),
+        );
+        let mut cookie_b = HeaderMap::new();
+        cookie_b.insert(
+            header::COOKIE,
+            HeaderValue::from_static("WorkosCursorSessionToken=tok; __cf_bm=v2"),
+        );
+        assert_eq!(
+            OfficialCatalog::token_key(&cookie_a),
+            OfficialCatalog::token_key(&cookie_b)
+        );
+
+        let mut cdn_only = HeaderMap::new();
+        cdn_only.insert(
+            header::COOKIE,
+            HeaderValue::from_static("__cf_bm=v1; cf_clearance=c1"),
+        );
+        assert_eq!(OfficialCatalog::token_key(&cdn_only), [0; 32]);
     }
 
     #[test]
@@ -597,13 +734,22 @@ mod tests {
         let payload = sample_view().encode_to_vec();
 
         let writer = OfficialCatalog::with_cache_path(Some(path.clone()));
-        writer.remember_available_models_payload(&payload);
+        let token = [1; 32];
+        writer.remember_available_models_payload(token, &payload);
 
-        let reader = OfficialCatalog::with_cache_path(Some(path));
+        let reader = OfficialCatalog::with_cache_path(Some(path.clone()));
+        assert!(reader.cached_available_models_payload([2; 32]).is_none());
         assert_eq!(
-            reader.cached_available_models_payload().as_deref(),
+            reader.cached_available_models_payload(token).as_deref(),
             Some(payload.as_slice())
         );
+        let mut corrupted = std::fs::read(&path).unwrap();
+        *corrupted.last_mut().unwrap() ^= 1;
+        for data in [corrupted, payload] {
+            std::fs::write(&path, data).unwrap();
+            let restarted = OfficialCatalog::with_cache_path(Some(path.clone()));
+            assert!(restarted.cached_available_models_payload(token).is_none());
+        }
     }
 
     #[test]

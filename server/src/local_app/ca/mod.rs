@@ -1,25 +1,24 @@
 //! Installs and manages the local certificate authority.
-use std::{fs, path::PathBuf};
-
-#[cfg(target_os = "macos")]
-use std::process::Command;
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::PathBuf,
+};
 
 #[cfg(target_os = "windows")]
 mod windows;
 
 #[cfg(unix)]
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
 use rcgen::{
     BasicConstraints, CertificateParams, DistinguishedName, DnType, IsCa, Issuer, KeyPair,
     KeyUsagePurpose, RsaKeySize, PKCS_RSA_SHA256,
 };
-#[cfg(target_os = "macos")]
-use sha1::{Digest, Sha1};
 use time::{Duration, OffsetDateTime};
 use x509_parser::prelude::FromDer;
 
-use crate::{config::managed_data_dir, Error, Result};
+use crate::{Error, Result};
 
 use super::CaState;
 
@@ -33,10 +32,8 @@ pub struct LoadedCa {
 }
 
 impl CaManager {
-    pub fn managed() -> Result<Self> {
-        Ok(Self {
-            dir: managed_data_dir()?.join("ca"),
-        })
+    pub(super) fn in_directory(dir: PathBuf) -> Self {
+        Self { dir }
     }
 
     fn cert_path(&self) -> PathBuf {
@@ -57,10 +54,10 @@ impl CaManager {
                 Ok(CaState::Missing)
             }
             (Ok(cert), Ok(key)) => {
-                if parse_issuer(&cert, &key).is_err() {
+                let Ok(issuer) = parse_issuer(&cert, &key) else {
                     return Ok(CaState::Invalid);
-                }
-                Ok(if is_installed(&cert)? {
+                };
+                Ok(if is_installed(&cert, &issuer)? {
                     CaState::Ready
                 } else {
                     CaState::Untrusted
@@ -106,11 +103,8 @@ impl CaManager {
 
     pub fn initialize_local(&self) -> Result<()> {
         match self.state()? {
-            CaState::Invalid => {
-                return Err(Error::Config("CA files are incomplete or invalid".into()))
-            }
             CaState::Ready => return Ok(()),
-            CaState::Missing => self.generate()?,
+            CaState::Missing | CaState::Invalid => self.generate()?,
             CaState::Untrusted => {}
         }
         Ok(())
@@ -174,44 +168,83 @@ fn parse_issuer(cert: &str, key: &str) -> Result<Issuer<'static, KeyPair>> {
 }
 
 fn write_atomic(path: &std::path::Path, data: &[u8], _mode: u32) -> Result<()> {
-    let temp = path.with_extension("tmp");
-    fs::write(&temp, data)?;
+    let temp = path.with_extension(format!("{}.tmp", uuid::Uuid::new_v4()));
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
     #[cfg(unix)]
-    fs::set_permissions(&temp, fs::Permissions::from_mode(_mode))?;
-    fs::rename(&temp, path)?;
-    #[cfg(unix)]
-    fs::set_permissions(path, fs::Permissions::from_mode(_mode))?;
-    Ok(())
-}
-
-#[cfg(target_os = "macos")]
-fn fingerprint(cert: &str) -> Result<String> {
-    let pem = pem::parse(cert).map_err(|error| Error::Config(format!("parse CA PEM: {error}")))?;
-    Ok(hex::encode_upper(Sha1::digest(pem.contents())))
-}
-
-#[cfg(target_os = "macos")]
-fn is_installed(cert: &str) -> Result<bool> {
-    let fingerprint = fingerprint(cert)?;
-    for keychain in ["login.keychain-db", "/Library/Keychains/System.keychain"] {
-        let output = Command::new("security")
-            .args(["find-certificate", "-a", "-Z", keychain])
-            .output()?;
-        if output.status.success() && String::from_utf8_lossy(&output.stdout).contains(&fingerprint)
-        {
-            return Ok(true);
-        }
+    options.mode(_mode);
+    let mut file = options.open(&temp)?;
+    let result = (|| -> Result<()> {
+        file.write_all(data)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)?;
+        Ok(())
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
     }
-    Ok(false)
+    result
+}
+
+#[cfg(target_os = "macos")]
+fn build_macos_ssl_trust(
+    cert: &str,
+    issuer: &Issuer<'static, KeyPair>,
+) -> Result<(
+    security_framework::trust::SecTrust,
+    security_framework::certificate::SecCertificate,
+)> {
+    use rcgen::{ExtendedKeyUsagePurpose, PKCS_ECDSA_P256_SHA256};
+    use security_framework::{
+        certificate::SecCertificate, policy::SecPolicy, secure_transport::SslProtocolSide,
+        trust::SecTrust,
+    };
+
+    let ca_pem =
+        pem::parse(cert).map_err(|error| Error::Config(format!("parse CA PEM: {error}")))?;
+    let ca_sec = SecCertificate::from_der(ca_pem.contents())
+        .map_err(|error| Error::Config(format!("parse macOS CA certificate: {error}")))?;
+
+    let mut params = CertificateParams::new(vec!["api2.cursor.sh".to_owned()])
+        .map_err(|error| Error::Config(format!("create probe leaf parameters: {error}")))?;
+    let mut dn = DistinguishedName::new();
+    dn.push(DnType::CommonName, "api2.cursor.sh");
+    params.distinguished_name = dn;
+    params.not_before = OffsetDateTime::now_utc() - Duration::minutes(5);
+    params.not_after = OffsetDateTime::now_utc() + Duration::days(1);
+    params.key_usages = vec![KeyUsagePurpose::DigitalSignature];
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.use_authority_key_identifier_extension = true;
+
+    let leaf_key = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
+        .map_err(|error| Error::Config(format!("generate probe leaf key: {error}")))?;
+    let leaf = params
+        .signed_by(&leaf_key, issuer)
+        .map_err(|error| Error::Config(format!("sign probe leaf certificate: {error}")))?;
+    let leaf_sec = SecCertificate::from_der(leaf.der())
+        .map_err(|error| Error::Config(format!("parse macOS probe certificate: {error}")))?;
+
+    let policy = SecPolicy::create_ssl(SslProtocolSide::SERVER, Some("api2.cursor.sh"));
+    let mut trust = SecTrust::create_with_certificates(&[leaf_sec, ca_sec.clone()], &[policy])
+        .map_err(|error| Error::Config(format!("create macOS SecTrust: {error}")))?;
+    let _ = trust.set_network_fetch_allowed(false);
+    Ok((trust, ca_sec))
+}
+
+#[cfg(target_os = "macos")]
+fn is_installed(cert: &str, issuer: &Issuer<'static, KeyPair>) -> Result<bool> {
+    let (trust, _ca_sec) = build_macos_ssl_trust(cert, issuer)?;
+    Ok(trust.evaluate_with_error().is_ok())
 }
 
 #[cfg(target_os = "windows")]
-fn is_installed(cert: &str) -> Result<bool> {
+fn is_installed(cert: &str, _issuer: &Issuer<'static, KeyPair>) -> Result<bool> {
     windows::is_installed(cert)
 }
 
 #[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn is_installed(cert: &str) -> Result<bool> {
+fn is_installed(cert: &str, _issuer: &Issuer<'static, KeyPair>) -> Result<bool> {
     match fs::read_to_string(linux_anchor_file()) {
         Ok(installed) => Ok(installed.trim() == cert.trim()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(false),
@@ -235,5 +268,65 @@ fn linux_refresh_command() -> &'static str {
     match linux_anchor_file().parent().and_then(|dir| dir.to_str()) {
         Some("/usr/local/share/ca-certificates") => "update-ca-certificates",
         _ => "update-ca-trust extract",
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn initialize_local_recovers_from_invalid_and_incomplete_ca_files() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CaManager::in_directory(dir.path().join("ca"));
+        assert!(matches!(manager.state().unwrap(), CaState::Missing));
+
+        // Corrupted cert + missing key -> Invalid -> regenerated cleanly.
+        fs::create_dir_all(&manager.dir).unwrap();
+        fs::write(manager.cert_path(), "not-a-valid-pem").unwrap();
+        assert!(matches!(manager.state().unwrap(), CaState::Invalid));
+
+        manager.initialize_local().unwrap();
+        assert!(matches!(manager.state().unwrap(), CaState::Untrusted));
+        manager.load().unwrap();
+
+        #[cfg(unix)]
+        {
+            let key_mode = fs::metadata(manager.key_path())
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(key_mode, 0o600);
+            let dir_mode = fs::metadata(&manager.dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        // Corrupted key alongside valid cert -> Invalid -> regenerated cleanly.
+        fs::write(manager.key_path(), "corrupted-key").unwrap();
+        assert!(matches!(manager.state().unwrap(), CaState::Invalid));
+        manager.initialize_local().unwrap();
+        assert!(matches!(manager.state().unwrap(), CaState::Untrusted));
+        manager.load().unwrap();
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_ssl_trust_rejects_untrusted_ca_and_accepts_when_anchored() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CaManager::in_directory(dir.path().join("ca"));
+        manager.initialize_local().unwrap();
+
+        let cert = fs::read_to_string(manager.cert_path()).unwrap();
+        let loaded = manager.load().unwrap();
+
+        // Untrusted against the real macOS trust store (without mutating Keychain).
+        assert!(!is_installed(&cert, &loaded.issuer).unwrap());
+
+        // Anchoring the CA in memory verifies the probe leaf passes Apple's SSL policy.
+        let (mut trust, ca_sec) = build_macos_ssl_trust(&cert, &loaded.issuer).unwrap();
+        trust.set_anchor_certificates(&[ca_sec]).unwrap();
+        trust.set_trust_anchor_certificates_only(true).unwrap();
+        assert!(trust.evaluate_with_error().is_ok());
     }
 }

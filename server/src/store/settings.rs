@@ -1,9 +1,13 @@
 //! Persists application settings.
 use serde::{Deserialize, Deserializer, Serialize};
+use zeroize::Zeroizing;
 
-use crate::Result;
+use crate::{Error, Result};
 
-use super::{now_ms, Store};
+use super::{models::MODEL_CATALOG, now_ms, Store};
+
+#[cfg(test)]
+mod credentials;
 
 const PORT_SETTINGS_KEY: &str = "network_ports";
 const PROXY_SETTINGS_KEY: &str = "outbound_proxy";
@@ -18,6 +22,7 @@ pub(crate) const DEFAULT_MODEL_ID_KEY: &str = "default_model";
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
 pub const DEFAULT_COMMIT_PROMPT_EN_US: &str = include_str!("../../prompt/cursor/commit/en-US.md");
+pub const DEFAULT_COMMIT_DIFF_LIMIT: usize = 40_000;
 
 pub const PUBLIC_TAB_SERVICE_URL: &str = "https://tab.leokun.cn";
 
@@ -27,10 +32,58 @@ pub struct PortSettings {
     pub service_port: u16,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ExternalApiSettings {
     pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
     pub api_key: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+pub struct ExternalApiView {
+    pub enabled: bool,
+    #[serde(default)]
+    pub port: u16,
+    pub has_api_key: bool,
+}
+
+#[derive(Default, Deserialize, Serialize)]
+struct StoredExternalApi {
+    enabled: bool,
+    #[serde(default)]
+    port: u16,
+    credential_ref: String,
+}
+
+impl StoredExternalApi {
+    fn view(&self) -> ExternalApiView {
+        ExternalApiView {
+            enabled: self.enabled,
+            port: self.port,
+            has_api_key: !self.credential_ref.is_empty(),
+        }
+    }
+}
+
+pub(crate) fn validate_external_api_port(port: u16) -> Result<()> {
+    if port == 0 || port >= 1024 {
+        Ok(())
+    } else {
+        Err(Error::Config("invalid external settings".into()))
+    }
+}
+
+pub(crate) fn validate_external_api_key(api_key: &str) -> Result<()> {
+    if (32..=128).contains(&api_key.len())
+        && api_key
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+    {
+        Ok(())
+    } else {
+        Err(Error::Config("invalid external settings".into()))
+    }
 }
 
 #[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize)]
@@ -52,6 +105,19 @@ impl Default for TokenPricingSettings {
     }
 }
 
+impl TokenPricingSettings {
+    pub fn valid(&self) -> bool {
+        [
+            self.input_per_million,
+            self.output_per_million,
+            self.cache_read_per_million,
+            self.cache_write_per_million,
+        ]
+        .into_iter()
+        .all(|rate| rate.is_finite() && rate >= 0.0 && (rate * i64::MAX as f64 * 4.0).is_finite())
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum ProxyMode {
@@ -69,13 +135,13 @@ impl ProxyMode {
 #[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum TabMode {
-    #[default]
     Public,
+    #[default]
     Direct,
     Custom,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct TabSettings {
     pub mode: TabMode,
     pub address: String,
@@ -148,21 +214,56 @@ impl<'de> Deserialize<'de> for CommitPromptLocale {
 /// User preferences for Git commit message generation.
 ///
 /// Empty `model_id` means 直连: forward the original Cursor RPC unchanged.
-/// A non-empty value is the stable identifier of a configured built-in or
-/// plugin model, and the request is generated locally through that model.
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+/// A non-empty value is the stable identifier of a configured model, and the
+/// request is generated locally through that model.
+#[derive(Clone, Deserialize, PartialEq, Eq, Serialize)]
 pub struct CommitSettings {
-    #[serde(default)]
     pub model_id: String,
     #[serde(default)]
     pub prompt: String,
     #[serde(default)]
     pub prompt_locale: CommitPromptLocale,
+    #[serde(default = "default_commit_diff_limit")]
+    pub diff_limit: usize,
+}
+
+fn default_commit_diff_limit() -> usize {
+    DEFAULT_COMMIT_DIFF_LIMIT
+}
+
+impl Default for CommitSettings {
+    fn default() -> Self {
+        Self {
+            model_id: String::new(),
+            prompt: String::new(),
+            prompt_locale: CommitPromptLocale::default(),
+            diff_limit: DEFAULT_COMMIT_DIFF_LIMIT,
+        }
+    }
 }
 
 impl CommitSettings {
+    pub(crate) fn validate(&self) -> Result<()> {
+        if !(1_000..=DEFAULT_COMMIT_DIFF_LIMIT).contains(&self.diff_limit) {
+            return Err(crate::Error::Config(
+                "commit diff limit must be between 1000 and 40000 characters".into(),
+            ));
+        }
+        if self.prompt.len() > 64 * 1024 {
+            return Err(crate::Error::Config(
+                "commit prompt must not exceed 64 KiB".into(),
+            ));
+        }
+        if !self.model_id.is_empty() && self.model_id.trim().is_empty() {
+            return Err(crate::Error::Config(
+                "commit model ID must not contain only whitespace".into(),
+            ));
+        }
+        Ok(())
+    }
+
     pub fn is_direct(&self) -> bool {
-        self.model_id.trim().is_empty()
+        self.model_id.is_empty()
     }
 
     pub fn effective_prompt(&self) -> &str {
@@ -175,7 +276,7 @@ impl CommitSettings {
     }
 }
 
-#[derive(Clone, Debug, Default, Deserialize, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, Deserialize, PartialEq, Eq, Serialize)]
 pub struct ProxySettingsInput {
     pub mode: ProxyMode,
     pub address: String,
@@ -184,7 +285,7 @@ pub struct ProxySettingsInput {
     pub password: Option<String>,
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize)]
+#[derive(Clone, Default, PartialEq, Eq, Serialize)]
 pub struct ProxySettings {
     pub mode: ProxyMode,
     pub address: String,
@@ -193,7 +294,7 @@ pub struct ProxySettings {
     pub has_password: bool,
 }
 
-#[derive(Clone, Debug, Default, Deserialize, Serialize)]
+#[derive(Clone, Default)]
 pub(crate) struct ProxySettingsSecret {
     pub mode: ProxyMode,
     pub address: String,
@@ -202,184 +303,468 @@ pub(crate) struct ProxySettingsSecret {
     pub password: String,
 }
 
-/// Reads the persisted outbound proxy row, falling back to "no proxy" when it
-/// no longer parses.
-///
-/// `mode` is a closed enum whose stored wire value has already changed once, so
-/// a row written by an older build can be unreadable by this one. Propagating
-/// that error would be unrecoverable rather than merely noisy: every outbound
-/// client is built from this value, and `set_proxy_settings` reads the row
-/// before it writes, so the settings page could neither load nor replace the
-/// row that broke it.
-fn read_proxy_settings(value: &str) -> ProxySettingsSecret {
-    serde_json::from_str(value).unwrap_or_else(|error| {
-        tracing::warn!(%error, "ignoring unreadable outbound proxy settings");
-        ProxySettingsSecret::default()
-    })
+#[derive(Default, Deserialize, Serialize)]
+struct StoredProxy {
+    mode: ProxyMode,
+    address: String,
+    auth_enabled: bool,
+    username: String,
+    credential_ref: String,
+}
+
+impl From<StoredProxy> for ProxySettings {
+    fn from(settings: StoredProxy) -> Self {
+        Self {
+            mode: settings.mode,
+            address: settings.address,
+            auth_enabled: settings.auth_enabled,
+            username: settings.username,
+            has_password: !settings.credential_ref.is_empty(),
+        }
+    }
+}
+
+macro_rules! debug_settings {
+    ($settings:ident, $($field:ident),+) => {
+        impl std::fmt::Debug for $settings {
+            fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.debug_struct(stringify!($settings))
+                    $(.field(stringify!($field), &self.$field))+
+                    .finish_non_exhaustive()
+            }
+        }
+    };
+}
+
+debug_settings!(ExternalApiSettings, enabled, port);
+debug_settings!(TabSettings, mode);
+debug_settings!(CommitSettings, prompt_locale, diff_limit);
+debug_settings!(ProxySettingsInput, mode, auth_enabled);
+debug_settings!(ProxySettings, mode, auth_enabled, has_password);
+debug_settings!(ProxySettingsSecret, mode, auth_enabled);
+
+pub(super) fn validate_proxy_address(mode: ProxyMode, address: &str) -> Result<()> {
+    if !mode.is_custom() && address.is_empty() {
+        return Ok(());
+    }
+    let invalid = || Error::Config("invalid proxy address".into());
+    let parsed = url::Url::parse(address).map_err(|_| invalid())?;
+    if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
+        return Err(Error::Config(
+            "proxy address must use http, https, socks5, or socks5h".into(),
+        ));
+    }
+    if address.contains('@')
+        || !parsed.has_host()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+        || !matches!(parsed.path(), "" | "/")
+    {
+        return Err(Error::Config(
+            "provide only the proxy scheme, host and port; enter credentials separately".into(),
+        ));
+    }
+    reqwest::Proxy::all(address).map_err(|_| invalid())?;
+    Ok(())
+}
+
+pub(super) fn validate_migrated_setting(name: &str, value: &str) -> Result<()> {
+    match name {
+        EXTERNAL_API_SETTINGS_KEY => {
+            let settings: StoredExternalApi =
+                serde_json::from_str(value).map_err(|_| Error::CredentialsUnavailable)?;
+            if settings.enabled && settings.credential_ref.is_empty() {
+                return Err(Error::CredentialsUnavailable);
+            }
+        }
+        PROXY_SETTINGS_KEY => {
+            read_proxy_settings(value)?;
+        }
+        _ => return Err(Error::CredentialsUnavailable),
+    }
+    Ok(())
+}
+
+fn read_proxy_settings(value: &str) -> Result<StoredProxy> {
+    if !value.trim_start().starts_with('{') {
+        return Err(Error::CredentialsUnavailable);
+    }
+    let settings = match serde_json::from_str::<StoredProxy>(value) {
+        Ok(settings) => settings,
+        Err(_) => {
+            let row: serde_json::Value =
+                serde_json::from_str(value).map_err(|_| Error::CredentialsUnavailable)?;
+            if row["mode"]
+                .as_str()
+                .is_some_and(|mode| !matches!(mode, "default" | "custom"))
+                && row["auth_enabled"].as_bool() == Some(false)
+                && row["address"]
+                    .as_str()
+                    .is_some_and(|address| !address.contains('@'))
+                && ["credential_ref", "password"]
+                    .iter()
+                    .all(|key| row.get(*key).is_none_or(|value| value == ""))
+            {
+                tracing::warn!("ignoring unknown outbound proxy mode without credentials");
+                return Ok(StoredProxy::default());
+            }
+            return Err(Error::CredentialsUnavailable);
+        }
+    };
+    validate_proxy_address(settings.mode, &settings.address)?;
+    if !settings.auth_enabled && !settings.credential_ref.is_empty() {
+        return Err(Error::CredentialsUnavailable);
+    }
+    Ok(settings)
 }
 
 impl Store {
-    /// Returns the explicitly persisted default model ID, if any. Callers must
-    /// still resolve it against the currently configured models: a plugin
-    /// model may have been disabled since the value was written.
-    pub async fn default_model_id(&self) -> Result<Option<String>> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
+    async fn setting_json(&self, key: &str) -> Result<Option<String>> {
+        Ok(
+            sqlx::query_scalar("SELECT value_json FROM service_settings WHERE setting_key = ?")
+                .bind(key)
+                .fetch_optional(&self.pool)
+                .await?,
         )
-        .bind(DEFAULT_MODEL_ID_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
+    }
+
+    /// Returns the explicitly persisted default model ID, if any.
+    pub async fn default_model_id(&self) -> Result<Option<String>> {
+        self.setting_json(DEFAULT_MODEL_ID_KEY)
+            .await?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .unwrap_or(Ok(None))
     }
 
     pub async fn set_default_model_id(&self, model_id: Option<&str>) -> Result<()> {
-        let model_id = model_id.map(str::trim).filter(|value| !value.is_empty());
-        let value_json = serde_json::to_string(&model_id)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?)
-             ON CONFLICT(setting_key) DO UPDATE SET
-             value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        let model_id = model_id.map(str::trim);
+        if model_id == Some("") {
+            return Err(crate::Error::Config("missing default model ID".into()));
+        }
+        self.write_model_setting(
+            DEFAULT_MODEL_ID_KEY,
+            serde_json::to_string(&model_id)?,
+            model_id,
+            "model is not configured",
         )
-        .bind(DEFAULT_MODEL_ID_KEY)
+        .await
+    }
+
+    async fn write_model_setting(
+        &self,
+        key: &str,
+        value_json: String,
+        model_id: Option<&str>,
+        unavailable: &'static str,
+    ) -> Result<()> {
+        let _write = self.writes.lock().await;
+        let saved = sqlx::query(&format!(
+            "{MODEL_CATALOG}
+             INSERT INTO service_settings(setting_key, value_json, updated_at_ms)
+             SELECT ?1, ?2, ?3 WHERE ?4 IS NULL OR EXISTS (
+                 SELECT 1 FROM catalog WHERE model_hash = ?4 AND selected = 1
+             )
+             ON CONFLICT(setting_key) DO UPDATE SET
+             value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms"
+        ))
+        .bind(key)
         .bind(value_json)
         .bind(now_ms())
+        .bind(model_id)
         .execute(&self.pool)
         .await?;
+        if saved.rows_affected() != 1 {
+            return Err(crate::Error::Config(unavailable.into()));
+        }
         Ok(())
     }
 
-    pub async fn external_api_settings(&self) -> Result<ExternalApiSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(EXTERNAL_API_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(ExternalApiSettings::default()))
+    async fn stored_external_api(&self) -> Result<StoredExternalApi> {
+        let Some(value) = self.setting_json(EXTERNAL_API_SETTINGS_KEY).await? else {
+            return Ok(StoredExternalApi::default());
+        };
+        if !value.trim_start().starts_with('{') {
+            return Err(Error::CredentialsUnavailable);
+        }
+        let stored: StoredExternalApi =
+            serde_json::from_str(&value).map_err(|_| Error::CredentialsUnavailable)?;
+        validate_external_api_port(stored.port)?;
+        Ok(stored)
+    }
+
+    pub async fn external_api_view(&self) -> Result<ExternalApiView> {
+        Ok(self.stored_external_api().await?.view())
+    }
+
+    pub(crate) async fn stored_external_api_config(
+        &self,
+    ) -> Result<(ExternalApiView, Option<String>)> {
+        let stored = self.stored_external_api().await?;
+        let view = stored.view();
+        let key = if stored.credential_ref.is_empty() {
+            None
+        } else {
+            Some(self.credentials.read(&stored.credential_ref).await?)
+        };
+        Ok((view, key))
+    }
+
+    pub async fn set_external_api_enabled(&self, enabled: bool) -> Result<ExternalApiView> {
+        let verified = if enabled {
+            let settings = self.stored_external_api().await?;
+            if settings.credential_ref.is_empty() {
+                return Err(Error::Config(
+                    "external API key is required when enabled".into(),
+                ));
+            }
+            let existing = Zeroizing::new(self.credentials.read(&settings.credential_ref).await?);
+            validate_external_api_key(&existing)?;
+            Some(settings.credential_ref)
+        } else {
+            None
+        };
+        let _write = self.writes.lock().await;
+        let mut settings = self.stored_external_api().await?;
+        if verified.is_some_and(|reference| reference != settings.credential_ref) {
+            return Err(Error::Config(
+                "external API credential changed; confirm the current selection again".into(),
+            ));
+        }
+        if settings.enabled != enabled {
+            let saved = sqlx::query(
+                "UPDATE service_settings SET value_json = json_set(value_json, '$.enabled', json(?)),
+                    updated_at_ms = ? WHERE setting_key = ?",
+            )
+            .bind(if enabled { "true" } else { "false" })
+            .bind(now_ms())
+            .bind(EXTERNAL_API_SETTINGS_KEY)
+            .execute(&self.pool)
+            .await?;
+            if saved.rows_affected() != 1 {
+                return Err(Error::Store("external API switch was not saved".into()));
+            }
+            settings.enabled = enabled;
+        }
+        Ok(settings.view())
+    }
+
+    pub(crate) async fn active_external_api_key(&self) -> Result<Option<String>> {
+        let settings = self.stored_external_api().await?;
+        if !settings.enabled {
+            return Ok(None);
+        }
+        if settings.credential_ref.is_empty() {
+            return Err(Error::CredentialsUnavailable);
+        }
+        self.credentials
+            .read(&settings.credential_ref)
+            .await
+            .map(Some)
+    }
+
+    #[cfg(test)]
+    pub(super) async fn external_api_settings(&self) -> Result<ExternalApiSettings> {
+        let settings = self.stored_external_api().await?;
+        let key = if settings.enabled {
+            if settings.credential_ref.is_empty() {
+                return Err(Error::CredentialsUnavailable);
+            }
+            Some(self.credentials.read(&settings.credential_ref).await?)
+        } else {
+            None
+        };
+        Ok(ExternalApiSettings {
+            enabled: key.is_some(),
+            port: settings.port,
+            api_key: key.unwrap_or_default(),
+        })
     }
 
     pub async fn set_external_api_settings(
         &self,
         mut settings: ExternalApiSettings,
-    ) -> Result<ExternalApiSettings> {
+    ) -> Result<ExternalApiView> {
+        validate_external_api_port(settings.port)?;
         settings.api_key = settings.api_key.trim().to_owned();
-        if settings.enabled && settings.api_key.is_empty() {
-            return Err(crate::Error::Config(
-                "external API key is required when enabled".into(),
-            ));
+        let (next_ref, verified_existing) = if !settings.api_key.is_empty() {
+            validate_external_api_key(&settings.api_key)?;
+            (Some(self.credentials.save(&settings.api_key).await?), None)
+        } else if settings.enabled {
+            let existing = self.stored_external_api().await?;
+            if existing.credential_ref.is_empty() {
+                return Err(Error::Config("invalid external settings".into()));
+            }
+            let secret = Zeroizing::new(self.credentials.read(&existing.credential_ref).await?);
+            validate_external_api_key(&secret)?;
+            (None, Some(existing.credential_ref))
+        } else {
+            (None, None)
+        };
+        let result = async {
+            let _write = self.writes.lock().await;
+            let credential_ref = match &next_ref {
+                Some(reference) => reference.clone(),
+                None => {
+                    let current = self.stored_external_api().await?.credential_ref;
+                    if verified_existing
+                        .as_deref()
+                        .is_some_and(|expected| expected != current)
+                    {
+                        return Err(Error::Config(
+                            "external API credential changed; confirm the current selection again"
+                                .into(),
+                        ));
+                    }
+                    current
+                }
+            };
+            if settings.enabled && credential_ref.is_empty() {
+                return Err(Error::Config("invalid external settings".into()));
+            }
+            let saved = StoredExternalApi {
+                enabled: settings.enabled,
+                port: settings.port,
+                credential_ref,
+            };
+            let value_json = serde_json::to_string(&saved)?;
+            sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
+                .bind(EXTERNAL_API_SETTINGS_KEY)
+                .bind(value_json)
+                .bind(now_ms())
+                .execute(&self.pool)
+                .await?;
+            Ok(saved.view())
         }
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-            .bind(EXTERNAL_API_SETTINGS_KEY)
-            .bind(value_json)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await?;
-        Ok(settings)
+        .await;
+        if result.is_err() {
+            if let Some(reference) = &next_ref {
+                self.credentials.delete_best_effort(reference).await;
+            }
+        }
+        result
     }
 
     pub(crate) async fn cursor_takeover_enabled(&self) -> Result<bool> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(CURSOR_TAKEOVER_ENABLED_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or(Ok(true))
+        self.read_switch(CURSOR_TAKEOVER_ENABLED_KEY, false).await
     }
 
     pub(crate) async fn set_cursor_takeover_enabled(&self, enabled: bool) -> Result<()> {
+        self.save_switch(CURSOR_TAKEOVER_ENABLED_KEY, enabled).await
+    }
+
+    async fn read_switch(&self, key: &str, initial: bool) -> Result<bool> {
+        self.setting_json(key)
+            .await?
+            .map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .unwrap_or(Ok(initial))
+    }
+
+    async fn save_switch(&self, key: &str, enabled: bool) -> Result<()> {
         let value_json = serde_json::to_string(&enabled)?;
         let _write = self.writes.lock().await;
-        sqlx::query(
+        let saved = sqlx::query(
             "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
         )
-        .bind(CURSOR_TAKEOVER_ENABLED_KEY)
+        .bind(key)
         .bind(value_json)
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
+        if saved.rows_affected() != 1 {
+            return Err(crate::Error::Store("switch setting was not saved".into()));
+        }
         Ok(())
     }
 
-    pub(crate) async fn proxy_settings_secret(&self) -> Result<ProxySettingsSecret> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PROXY_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        Ok(value
+    async fn stored_proxy_settings(&self) -> Result<StoredProxy> {
+        self.setting_json(PROXY_SETTINGS_KEY)
+            .await?
             .as_deref()
-            .map_or_else(ProxySettingsSecret::default, read_proxy_settings))
+            .map_or_else(|| Ok(StoredProxy::default()), read_proxy_settings)
     }
 
-    pub async fn proxy_settings(&self) -> Result<ProxySettings> {
-        let settings = self.proxy_settings_secret().await?;
-        Ok(ProxySettings {
+    pub(crate) async fn proxy_settings_secret(&self) -> Result<ProxySettingsSecret> {
+        let settings = self.stored_proxy_settings().await?;
+        let password = if settings.mode.is_custom()
+            && settings.auth_enabled
+            && !settings.credential_ref.is_empty()
+        {
+            self.credentials.read(&settings.credential_ref).await?
+        } else {
+            String::new()
+        };
+        Ok(ProxySettingsSecret {
             mode: settings.mode,
             address: settings.address,
             auth_enabled: settings.auth_enabled,
             username: settings.username,
-            has_password: !settings.password.is_empty(),
+            password,
         })
     }
 
+    pub async fn proxy_settings(&self) -> Result<ProxySettings> {
+        Ok(self.stored_proxy_settings().await?.into())
+    }
+
     pub async fn set_proxy_settings(&self, input: ProxySettingsInput) -> Result<ProxySettings> {
-        let existing = self.proxy_settings_secret().await?;
         let address = input.address.trim().to_owned();
-        if input.mode.is_custom() {
-            let parsed = url::Url::parse(&address)
-                .map_err(|error| crate::Error::Config(format!("invalid proxy address: {error}")))?;
-            if !matches!(parsed.scheme(), "http" | "https" | "socks5" | "socks5h") {
-                return Err(crate::Error::Config(
-                    "proxy address must use http, https, socks5, or socks5h".into(),
-                ));
+        let username = input.username.trim().to_owned();
+        validate_proxy_address(input.mode, &address)?;
+        let mut created_ref = None;
+        let next = match input.password.filter(|password| !password.is_empty()) {
+            _ if !input.auth_enabled => Some(String::new()),
+            Some(password) => {
+                let reference = self.credentials.save(&password).await?;
+                created_ref = Some(reference.clone());
+                Some(reference)
             }
-            reqwest::Proxy::all(&address)?;
+            None => None,
+        };
+        let result = async {
+            let _write = self.writes.lock().await;
+            let credential_ref = if let Some(next) = next {
+                next
+            } else {
+                let existing = self.stored_proxy_settings().await?;
+                if !existing.credential_ref.is_empty()
+                    && (existing.address != address || existing.username != username)
+                {
+                    return Err(Error::Config(
+                        "re-enter the proxy password after changing the address or username".into(),
+                    ));
+                }
+                existing.credential_ref
+            };
+            let settings = StoredProxy {
+                mode: input.mode,
+                address,
+                auth_enabled: input.auth_enabled,
+                username,
+                credential_ref,
+            };
+            let value_json = serde_json::to_string(&settings)?;
+            sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
+                .bind(PROXY_SETTINGS_KEY)
+                .bind(value_json)
+                .bind(now_ms())
+                .execute(&self.pool)
+                .await?;
+            Ok(settings.into())
         }
-        let password = if input.auth_enabled {
-            input
-                .password
-                .filter(|password| !password.is_empty())
-                .unwrap_or(existing.password)
-        } else {
-            String::new()
-        };
-        let settings = ProxySettingsSecret {
-            mode: input.mode,
-            address,
-            auth_enabled: input.auth_enabled,
-            username: input.username.trim().to_owned(),
-            password,
-        };
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-            .bind(PROXY_SETTINGS_KEY)
-            .bind(value_json)
-            .bind(now_ms())
-            .execute(&self.pool)
-            .await?;
-        self.proxy_settings().await
+        .await;
+        if result.is_err() {
+            if let Some(reference) = &created_ref {
+                self.credentials.delete_best_effort(reference).await;
+            }
+        }
+        result
     }
 
     pub async fn tab_settings(&self) -> Result<TabSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(TAB_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
+        self.setting_json(TAB_SETTINGS_KEY)
+            .await?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .unwrap_or_else(|| Ok(TabSettings::default()))
     }
@@ -416,13 +801,8 @@ impl Store {
     }
 
     pub async fn port_settings(&self) -> Result<PortSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PORT_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
+        self.setting_json(PORT_SETTINGS_KEY)
+            .await?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .unwrap_or_else(|| Ok(PortSettings::default()))
     }
@@ -454,13 +834,8 @@ impl Store {
     }
 
     pub async fn desktop_settings(&self) -> Result<DesktopSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(DESKTOP_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
+        self.setting_json(DESKTOP_SETTINGS_KEY)
+            .await?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .unwrap_or_else(|| Ok(DesktopSettings::default()))
     }
@@ -480,44 +855,37 @@ impl Store {
     }
 
     pub async fn commit_settings(&self) -> Result<CommitSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(COMMIT_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
-            .map(|value| serde_json::from_str(&value).map_err(Into::into))
-            .unwrap_or_else(|| Ok(CommitSettings::default()))
+        let settings = self
+            .setting_json(COMMIT_SETTINGS_KEY)
+            .await?
+            .as_deref()
+            .map(serde_json::from_str::<CommitSettings>)
+            .transpose()?
+            .unwrap_or_default();
+        settings.validate()?;
+        Ok(settings)
     }
 
     pub async fn set_commit_settings(&self, settings: CommitSettings) -> Result<CommitSettings> {
+        settings.validate()?;
         let settings = CommitSettings {
             model_id: settings.model_id.trim().to_owned(),
             prompt: settings.prompt.trim().to_owned(),
-            prompt_locale: settings.prompt_locale,
+            ..settings
         };
-        let value_json = serde_json::to_string(&settings)?;
-        let _write = self.writes.lock().await;
-        sqlx::query(
-            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        self.write_model_setting(
+            COMMIT_SETTINGS_KEY,
+            serde_json::to_string(&settings)?,
+            (!settings.is_direct()).then_some(settings.model_id.as_str()),
+            "commit model is unavailable",
         )
-        .bind(COMMIT_SETTINGS_KEY)
-        .bind(value_json)
-        .bind(now_ms())
-        .execute(&self.pool)
         .await?;
         Ok(settings)
     }
 
     pub async fn pricing_settings(&self) -> Result<TokenPricingSettings> {
-        let value = sqlx::query_scalar::<_, String>(
-            "SELECT value_json FROM service_settings WHERE setting_key = ?",
-        )
-        .bind(PRICING_SETTINGS_KEY)
-        .fetch_optional(&self.pool)
-        .await?;
-        value
+        self.setting_json(PRICING_SETTINGS_KEY)
+            .await?
             .map(|value| serde_json::from_str(&value).map_err(Into::into))
             .unwrap_or_else(|| Ok(TokenPricingSettings::default()))
     }
@@ -526,6 +894,9 @@ impl Store {
         &self,
         settings: TokenPricingSettings,
     ) -> Result<TokenPricingSettings> {
+        if !settings.valid() {
+            return Err(crate::Error::Config("invalid token price".into()));
+        }
         let value_json = serde_json::to_string(&settings)?;
         let _write = self.writes.lock().await;
         sqlx::query(
@@ -544,14 +915,57 @@ impl Store {
 mod tests {
     use super::{
         read_proxy_settings, CommitPromptLocale, CommitSettings, ExternalApiSettings, ProxyMode,
-        ProxySettingsInput, ProxySettingsSecret, Store, TokenPricingSettings,
-        DEFAULT_COMMIT_PROMPT_EN_US, DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
+        ProxySettingsInput, Store, StoredProxy, TokenPricingSettings, DEFAULT_COMMIT_PROMPT_EN_US,
+        DEFAULT_COMMIT_PROMPT_ZH_CN, PROXY_SETTINGS_KEY,
     };
+    use crate::model::{ChannelInput, ProviderType};
 
     /// The `outbound_proxy` row exactly as builds before the `system` -> `default`
     /// rename wrote it.
     const LEGACY_PROXY_ROW: &str =
         r#"{"mode":"system","address":"","auth_enabled":false,"username":"","password":""}"#;
+
+    #[tokio::test]
+    async fn debug_omits_private_settings_without_changing_saved_values() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        let input = ProxySettingsInput {
+            mode: ProxyMode::Custom,
+            address: "https://private.invalid".into(),
+            auth_enabled: true,
+            username: "private-user".into(),
+            password: Some("private-password".into()),
+        };
+        let saved = store.set_proxy_settings(input.clone()).await.unwrap();
+        let secret = store.proxy_settings_secret().await.unwrap();
+        assert!(Some(&secret.password) == input.password.as_ref());
+        let external = ExternalApiSettings {
+            enabled: true,
+            port: 8123,
+            api_key: "private-key-000000000000000000000".into(),
+        };
+        let tab = super::TabSettings {
+            mode: super::TabMode::Custom,
+            address: "https://private.invalid".into(),
+        };
+        let commit = CommitSettings {
+            prompt: "private instructions".into(),
+            ..Default::default()
+        };
+        for value in [
+            &input as &dyn std::fmt::Debug,
+            &saved,
+            &secret,
+            &external,
+            &tab,
+            &commit,
+        ] {
+            assert!(!format!("{value:?}").contains("private"));
+            assert!(!format!("{value:#?}").contains("private"));
+        }
+        store.close().await;
+    }
 
     #[test]
     fn commit_prompt_locale_maps_unknown_interface_languages_to_english() {
@@ -599,6 +1013,157 @@ mod tests {
         }
     }
 
+    #[tokio::test]
+    async fn commit_selection_queued_behind_revocation_cannot_overwrite_saved_settings() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        let (mut channel, model_id) = commit_channel(&store).await;
+        channel.api_key.clear();
+        let original = CommitSettings {
+            model_id,
+            prompt: "original".into(),
+            ..Default::default()
+        };
+        store.set_commit_settings(original.clone()).await.unwrap();
+        let revision = store.channel_catalog().await.unwrap().0[0].revision.clone();
+        let write = store.writes.lock().await;
+        let disable = store.save_channel_draft(channel, &[], &revision);
+        tokio::pin!(disable);
+        assert!(futures_util::poll!(&mut disable).is_pending());
+        let save = store.set_commit_settings(CommitSettings {
+            prompt: "replacement".into(),
+            ..original.clone()
+        });
+        tokio::pin!(save);
+        assert!(futures_util::poll!(&mut save).is_pending());
+        drop(write);
+        let (disabled, saved) = tokio::time::timeout(std::time::Duration::from_secs(3), async {
+            tokio::join!(disable, save)
+        })
+        .await
+        .unwrap();
+        disabled.unwrap();
+        assert!(matches!(saved, Err(crate::Error::Config(_))));
+        assert_eq!(store.commit_settings().await.unwrap(), original);
+        store.set_commit_settings(Default::default()).await.unwrap();
+        assert!(store.commit_settings().await.unwrap().is_direct());
+        store.close().await;
+    }
+
+    async fn commit_channel(store: &Store) -> (ChannelInput, String) {
+        let channel = |id| ChannelInput {
+            id,
+            name: "Commit".into(),
+            protocol: ProviderType::OpenAiChat,
+            base_url: "https://fixture.invalid/v1".into(),
+            use_full_url: false,
+            api_key: "fixture".into(),
+        };
+        store
+            .save_channel(channel(None), &["model".into()])
+            .await
+            .unwrap();
+        let (channels, models) = store.channel_catalog().await.unwrap();
+        (
+            channel(Some(channels[0].id.clone())),
+            models[0].model_hash.clone(),
+        )
+    }
+
+    #[tokio::test]
+    async fn commit_settings_default_missing_budgets_and_round_trip_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        let initial = store.commit_settings().await.unwrap();
+        assert!(initial.is_direct());
+        assert_eq!(initial.diff_limit, 40_000);
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, 1)",
+        )
+        .bind(super::COMMIT_SETTINGS_KEY)
+        .bind(r#"{"model_id":"saved","prompt":"custom","prompt_locale":"en-US"}"#)
+        .execute(store.pool())
+        .await
+        .unwrap();
+        let saved = store.commit_settings().await.unwrap();
+        assert_eq!(saved.model_id, "saved");
+        assert_eq!(saved.prompt, "custom");
+        assert_eq!(saved.prompt_locale, CommitPromptLocale::EnUs);
+        assert_eq!(saved.diff_limit, 40_000);
+        assert!(store.set_commit_settings(saved.clone()).await.is_err());
+        assert_eq!(store.commit_settings().await.unwrap(), saved);
+
+        let (_, model_id) = commit_channel(&store).await;
+        for diff_limit in [1_000, 40_000] {
+            let settings = CommitSettings {
+                model_id: format!("  {model_id}  "),
+                prompt: "🙂".repeat(16 * 1024),
+                diff_limit,
+                ..Default::default()
+            };
+            let saved = store.set_commit_settings(settings).await.unwrap();
+            assert_eq!(saved.model_id, model_id);
+            assert_eq!(saved.prompt.len(), 64 * 1024);
+            assert_eq!(saved.diff_limit, diff_limit);
+            assert_eq!(store.commit_settings().await.unwrap(), saved);
+        }
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn invalid_commit_settings_cannot_overwrite_a_valid_row_or_fall_back_to_direct() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("test.db").display());
+        let store = Store::connect(&url).await.unwrap();
+        let (_, model_id) = commit_channel(&store).await;
+        let settings = CommitSettings {
+            model_id,
+            diff_limit: 2_000,
+            ..Default::default()
+        };
+        for invalid in [
+            CommitSettings {
+                diff_limit: 999,
+                ..Default::default()
+            },
+            CommitSettings {
+                diff_limit: 40_001,
+                ..Default::default()
+            },
+            CommitSettings {
+                prompt: "🙂".repeat(16 * 1024) + " ",
+                ..Default::default()
+            },
+            CommitSettings {
+                model_id: " \t\u{3000}".into(),
+                ..Default::default()
+            },
+        ] {
+            store.set_commit_settings(settings.clone()).await.unwrap();
+            let json = serde_json::to_string(&invalid).unwrap();
+            assert!(store.set_commit_settings(invalid).await.is_err());
+            assert_eq!(store.commit_settings().await.unwrap(), settings);
+            sqlx::query("UPDATE service_settings SET value_json = ? WHERE setting_key = ?")
+                .bind(json)
+                .bind(super::COMMIT_SETTINGS_KEY)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            assert!(store.commit_settings().await.is_err());
+        }
+        store.close().await;
+    }
+
+    #[test]
+    fn commit_settings_require_an_explicit_recipient_even_when_the_prompt_changes() {
+        assert!(serde_json::from_str::<CommitSettings>(r#"{"prompt":"test"}"#).is_err());
+        assert!(serde_json::from_str::<CommitSettings>(r#"{"model_id":null}"#).is_err());
+        let direct = serde_json::from_str::<CommitSettings>(r#"{"model_id":""}"#).unwrap();
+        assert!(direct.is_direct());
+    }
+
     #[test]
     fn default_proxy_mode_uses_the_default_wire_value() {
         assert_eq!(ProxyMode::default(), ProxyMode::Default);
@@ -615,9 +1180,9 @@ mod tests {
 
     #[test]
     fn an_unreadable_proxy_row_reads_as_no_proxy() {
-        assert!(serde_json::from_str::<ProxySettingsSecret>(LEGACY_PROXY_ROW).is_err());
+        assert!(serde_json::from_str::<StoredProxy>(LEGACY_PROXY_ROW).is_err());
 
-        let settings = read_proxy_settings(LEGACY_PROXY_ROW);
+        let settings = read_proxy_settings(LEGACY_PROXY_ROW).unwrap();
         assert_eq!(settings.mode, ProxyMode::Default);
         assert!(settings.address.is_empty());
         assert!(!settings.auth_enabled);
@@ -679,6 +1244,21 @@ mod tests {
         assert_eq!(saved, custom);
 
         assert_eq!(store.pricing_settings().await.unwrap(), custom);
+        for invalid in [-0.1, f64::NAN, f64::INFINITY, f64::MAX] {
+            assert!(store
+                .set_pricing_settings(TokenPricingSettings {
+                    input_per_million: invalid,
+                    ..custom
+                })
+                .await
+                .is_err());
+            assert_eq!(store.pricing_settings().await.unwrap(), custom);
+        }
+        let free = TokenPricingSettings {
+            input_per_million: 0.0,
+            ..custom
+        };
+        assert_eq!(store.set_pricing_settings(free).await.unwrap(), free);
     }
 
     #[tokio::test]
@@ -688,15 +1268,30 @@ mod tests {
         let store = Store::connect(&url).await.unwrap();
 
         assert_eq!(store.default_model_id().await.unwrap(), None);
-        store.set_default_model_id(Some("model-id")).await.unwrap();
+        store
+            .save_channel(
+                crate::model::ChannelInput {
+                    id: None,
+                    name: "Test".into(),
+                    protocol: crate::model::ProviderType::OpenAiChat,
+                    base_url: "https://test.invalid".into(),
+                    use_full_url: false,
+                    api_key: "unused".into(),
+                },
+                &["model-id".into()],
+            )
+            .await
+            .unwrap();
+        let model_id = store.model_summaries().await.unwrap().remove(0).model_hash;
+        store.set_default_model_id(Some(&model_id)).await.unwrap();
+        assert!(store.set_default_model_id(Some("   ")).await.is_err());
+        assert!(store.set_default_model_id(Some("model-id")).await.is_err());
         assert_eq!(
             store.default_model_id().await.unwrap().as_deref(),
-            Some("model-id")
+            Some(model_id.as_str())
         );
-        store.set_default_model_id(Some("   ")).await.unwrap();
-        assert_eq!(store.default_model_id().await.unwrap(), None);
-        store.set_default_model_id(Some("model-id")).await.unwrap();
         store.set_default_model_id(None).await.unwrap();
+        store.close().await;
         assert_eq!(
             Store::connect(&url)
                 .await
@@ -709,41 +1304,128 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn external_api_requires_a_key_and_persists_its_switch() {
+    async fn safe_defaults_keep_tab_direct_and_cursor_takeover_disabled() {
+        assert_eq!(super::TabMode::default(), super::TabMode::Direct);
+        assert_eq!(super::TabSettings::default().service_url(), None);
+
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}",
+            directory.path().join("defaults.db").display()
+        );
+        let store = Store::connect(&url).await.unwrap();
+        assert_eq!(
+            store.tab_settings().await.unwrap().mode,
+            super::TabMode::Direct
+        );
+        assert!(!store.cursor_takeover_enabled().await.unwrap());
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn external_api_requires_a_key_validates_port_and_preserves_reference_when_omitted() {
         let directory = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", directory.path().join("test.db").display());
-        let store = Store::connect(&url).await.unwrap();
+        let credentials = crate::store::Credentials::fixture();
+        let store = Store::connect_with_credentials(&url, credentials.clone())
+            .await
+            .unwrap();
 
         assert_eq!(
             store.external_api_settings().await.unwrap(),
             ExternalApiSettings::default()
         );
-        assert!(store
-            .set_external_api_settings(ExternalApiSettings {
+        for invalid in [
+            ExternalApiSettings {
                 enabled: true,
+                port: 0,
                 api_key: String::new(),
-            })
-            .await
-            .is_err());
+            },
+            ExternalApiSettings {
+                enabled: false,
+                port: 1023,
+                api_key: String::new(),
+            },
+            ExternalApiSettings {
+                enabled: true,
+                port: 8080,
+                api_key: "too-short".into(),
+            },
+            ExternalApiSettings {
+                enabled: true,
+                port: 8080,
+                api_key: "x".repeat(129),
+            },
+            ExternalApiSettings {
+                enabled: true,
+                port: 8080,
+                api_key: format!("{}!", "x".repeat(31)),
+            },
+        ] {
+            assert!(store.set_external_api_settings(invalid).await.is_err());
+        }
+        let key = "local-test-key_0123456789-abcdef0";
         let settings = ExternalApiSettings {
             enabled: true,
-            api_key: "local-test-key".into(),
+            port: 18080,
+            api_key: key.into(),
         };
         assert_eq!(
             store
                 .set_external_api_settings(settings.clone())
                 .await
                 .unwrap(),
-            settings
+            super::ExternalApiView {
+                enabled: true,
+                port: 18080,
+                has_api_key: true,
+            }
         );
+        let disabled = store
+            .set_external_api_settings(ExternalApiSettings {
+                enabled: false,
+                port: 19090,
+                api_key: String::new(),
+            })
+            .await
+            .unwrap();
         assert_eq!(
-            Store::connect(&url)
+            disabled,
+            super::ExternalApiView {
+                enabled: false,
+                port: 19090,
+                has_api_key: true,
+            }
+        );
+        let reenabled = store
+            .set_external_api_settings(ExternalApiSettings {
+                enabled: true,
+                port: 19090,
+                api_key: String::new(),
+            })
+            .await
+            .unwrap();
+        assert_eq!(
+            reenabled,
+            super::ExternalApiView {
+                enabled: true,
+                port: 19090,
+                has_api_key: true,
+            }
+        );
+        store.close().await;
+        assert_eq!(
+            Store::connect_with_credentials(&url, credentials)
                 .await
                 .unwrap()
                 .external_api_settings()
                 .await
                 .unwrap(),
-            settings
+            ExternalApiSettings {
+                enabled: true,
+                port: 19090,
+                api_key: key.into(),
+            }
         );
     }
 }

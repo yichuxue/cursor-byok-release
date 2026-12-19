@@ -1,7 +1,5 @@
-//! Exposes Cursor wire protocol primitives outside the Tool protocol.
+//! Exposes Cursor wire protocol primitives.
 
 pub mod connect;
-pub mod events;
 pub mod json;
-pub mod json_stream;
 pub mod proto;

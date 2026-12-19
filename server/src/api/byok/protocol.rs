@@ -120,6 +120,17 @@ fn text_content(value: Option<&Value>) -> Option<String> {
     }
 }
 
+pub(super) fn image_data_url(url: &str) -> Result<(&str, &str)> {
+    let (prefix, encoded) = url
+        .split_once(',')
+        .ok_or_else(|| Error::Protocol("invalid image data URL".into()))?;
+    let mime_type = prefix
+        .strip_prefix("data:")
+        .and_then(|prefix| prefix.strip_suffix(";base64"))
+        .ok_or_else(|| Error::Protocol("invalid image data URL".into()))?;
+    Ok((mime_type, encoded))
+}
+
 fn parse_parts(value: Option<&Value>) -> Result<Vec<ContentPart>> {
     let value = value.ok_or_else(|| Error::Protocol("message content is required".into()))?;
     if let Some(text) = value.as_str() {
@@ -128,51 +139,41 @@ fn parse_parts(value: Option<&Value>) -> Result<Vec<ContentPart>> {
     let array = value
         .as_array()
         .ok_or_else(|| Error::Protocol("message content must be text or an array".into()))?;
-    array
-        .iter()
-        .map(|part| {
-            let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
-            match kind {
-                "text" | "input_text" | "output_text" => Ok(ContentPart::Text {
-                    text: required_string(part, "text")?.into(),
-                }),
-                "image_url" | "input_image" | "image" => {
-                    let url = part
-                        .pointer("/image_url/url")
-                        .or_else(|| part.get("image_url"))
-                        .or_else(|| part.pointer("/source/data"))
-                        .and_then(Value::as_str)
-                        .ok_or_else(|| Error::Protocol("image data URL is required".into()))?;
-                    let data_url = if url.starts_with("data:") {
-                        url.to_owned()
-                    } else if let Some(mime) =
-                        part.pointer("/source/media_type").and_then(Value::as_str)
-                    {
-                        format!("data:{mime};base64,{url}")
-                    } else {
-                        return Err(Error::Protocol(
-                            "only base64 image data URLs are supported".into(),
-                        ));
-                    };
-                    let (prefix, encoded) = data_url
-                        .split_once(',')
-                        .ok_or_else(|| Error::Protocol("invalid image data URL".into()))?;
-                    let mime_type = prefix
-                        .strip_prefix("data:")
-                        .and_then(|prefix| prefix.strip_suffix(";base64"))
-                        .ok_or_else(|| Error::Protocol("invalid image data URL".into()))?;
-                    let data = base64::engine::general_purpose::STANDARD
-                        .decode(encoded)
-                        .map_err(|_| Error::Protocol("invalid base64 image".into()))?;
-                    Ok(ContentPart::Image {
-                        mime_type: mime_type.into(),
-                        data,
-                    })
-                }
-                _ => Err(Error::Protocol(format!("unsupported content type: {kind}"))),
-            }
-        })
-        .collect()
+    array.iter().map(parse_part).collect()
+}
+
+fn parse_part(part: &Value) -> Result<ContentPart> {
+    let kind = part.get("type").and_then(Value::as_str).unwrap_or("text");
+    match kind {
+        "text" | "input_text" | "output_text" => Ok(ContentPart::Text {
+            text: required_string(part, "text")?.into(),
+        }),
+        "image_url" | "input_image" | "image" => {
+            let url = part
+                .pointer("/image_url/url")
+                .or_else(|| part.get("image_url"))
+                .or_else(|| part.pointer("/source/data"))
+                .and_then(Value::as_str)
+                .ok_or_else(|| Error::Protocol("image data URL is required".into()))?;
+            let (mime_type, encoded) = if url.starts_with("data:") {
+                image_data_url(url)?
+            } else if let Some(mime) = part.pointer("/source/media_type").and_then(Value::as_str) {
+                (mime, url)
+            } else {
+                return Err(Error::Protocol(
+                    "only base64 image data URLs are supported".into(),
+                ));
+            };
+            let data = base64::engine::general_purpose::STANDARD
+                .decode(encoded)
+                .map_err(|_| Error::Protocol("invalid base64 image".into()))?;
+            Ok(ContentPart::Image {
+                mime_type: mime_type.into(),
+                data,
+            })
+        }
+        _ => Err(Error::Protocol(format!("unsupported content type: {kind}"))),
+    }
 }
 
 fn parse_chat_messages(
@@ -379,7 +380,7 @@ fn parse_anthropic_messages(
                             }),
                         });
                     }
-                    _ => text_parts.extend(parse_parts(Some(&Value::Array(vec![block.clone()])))?),
+                    _ => text_parts.push(parse_part(block)?),
                 }
             }
             if role == "assistant" {

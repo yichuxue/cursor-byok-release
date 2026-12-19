@@ -14,18 +14,46 @@ use axum::{
 };
 use base64::{engine::general_purpose::STANDARD_NO_PAD, Engine};
 use cursor_server::{
-    api::cursor,
-    cursor::prompting::{PromptAssets, PromptCompiler},
+    api::cursor::{self, proxy::CursorProxy},
     cursor::protocol::{
         connect,
-        proto::{agent::v1 as pb, aiserver::v1 as ai},
+        proto::{agent::v1 as pb, aiserver::v1 as ai, inference},
     },
-    cursor::transport::TransportRegistry,
+    model::{ModelConfigInput, ModelType, OPENAI_CHAT_ENDPOINT},
     network::NetworkClients,
+    provider::{FinishReason, ModelEvent},
 };
 use flate2::{write::GzEncoder, Compression};
+use futures_util::StreamExt;
 use prost::Message;
 use tower::ServiceExt;
+
+fn model_input() -> ModelConfigInput {
+    ModelConfigInput {
+        sort_order: 1,
+        display_name: "Wire Model".into(),
+        group_name: None,
+        model_type: ModelType::OpenAi,
+        base_url: "https://example.com/v1".into(),
+        use_full_url: false,
+        api_key: "test-key".into(),
+        tooltip_data: "Wire Model".into(),
+        model_id: "wire-model".into(),
+        reasoning_effort: None,
+        openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+        openai_extra_params_enabled: false,
+        openai_extra_params: serde_json::json!({}),
+        custom_headers_enabled: false,
+        custom_headers: serde_json::json!({}),
+        anthropic_extra_params_enabled: false,
+        anthropic_extra_params: serde_json::json!({}),
+        context_window_tokens: Some(128_000),
+        max_completion_tokens: None,
+        anthropic_max_tokens: None,
+        anthropic_thinking_effort: None,
+        thinking_budget_tokens: None,
+    }
+}
 
 #[test]
 fn connect_envelope_is_flag_plus_big_endian_length_plus_protobuf() {
@@ -97,37 +125,40 @@ fn captured_kv_ack_hex_decodes_as_agent_client_message() {
 #[tokio::test]
 async fn bidi_append_accepts_the_binary_and_hex_forms_from_cursor() {
     let (_directory, store) = fixtures::temp_store().await;
-    let assets = PromptAssets::load(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("prompt/cursor")
-            .as_path(),
-    )
-    .unwrap();
-    let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(
+    let model = store.create_model(&model_input()).await.unwrap();
+    let proxy =
+        CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+    let api = cursor::router_with_proxy(
         store,
         Arc::new(fake_provider::FakeProvider::default()),
-        PromptCompiler::new(assets),
+        proxy,
     );
-    let router = cursor::router(registry.clone(), clients).unwrap();
-    let heartbeat = pb::AgentClientMessage {
-        message: Some(pb::agent_client_message::Message::ClientHeartbeat(
-            pb::ClientHeartbeat {},
-        )),
+    let router = api.router();
+    let start = inference::RunInferenceClientMessage {
+        message: Some(
+            inference::run_inference_client_message::Message::RunRequest(
+                inference::RunInferenceRunRequest {
+                    conversation_id: "wire-conv".into(),
+                    requested_model: Some(inference::InferenceRequestedModel {
+                        model_id: model.model_hash,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            ),
+        ),
     }
     .encode_to_vec();
 
     for (request_id, data, data_binary) in [
-        ("binary", String::new(), heartbeat.clone()),
-        ("hex", hex::encode(&heartbeat), Vec::new()),
+        ("binary", String::new(), start.clone()),
+        ("hex", hex::encode(&start), Vec::new()),
     ] {
-        let handle = registry.get_or_create(request_id).await.unwrap();
-        let mut output = handle.subscribe();
         let wire = ai::BidiAppendRequest {
             request_id: Some(ai::BidiRequestId {
                 request_id: request_id.into(),
             }),
-            append_seqno: 1,
+            append_seqno: 0,
             data,
             data_binary,
         }
@@ -144,38 +175,44 @@ async fn bidi_append_accepts_the_binary_and_hex_forms_from_cursor() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK, "{request_id} append");
 
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), output.recv())
+        let sse = router
+            .clone()
+            .oneshot(
+                Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(
+                        connect::encode_message(&pb::BidiRequestId {
+                            request_id: request_id.into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse.status(), StatusCode::OK);
+        let mut stream = sse.into_body().into_data_stream();
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(2), stream.next())
             .await
             .unwrap()
+            .unwrap()
             .unwrap();
-        let message: pb::AgentServerMessage = fake_cursor::decode_single(&frame).unwrap();
+        let message: inference::RunInferenceServerMessage =
+            fake_cursor::decode_single(&frame).unwrap();
         assert!(matches!(
             message.message,
-            Some(pb::agent_server_message::Message::InteractionUpdate(
-                pb::InteractionUpdate {
-                    message: Some(pb::interaction_update::Message::Heartbeat(_)),
-                }
+            Some(inference::run_inference_server_message::Message::RunReady(
+                _
             ))
         ));
     }
-    registry.shutdown().await;
+    api.shutdown().await;
 }
 
 #[tokio::test]
 async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     let (_directory, store) = fixtures::temp_store().await;
-    let assets = PromptAssets::load(
-        std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .join("prompt/cursor")
-            .as_path(),
-    )
-    .unwrap();
     let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(
-        store,
-        Arc::new(fake_provider::FakeProvider::default()),
-        PromptCompiler::new(assets),
-    );
     let wire = ai::BidiAppendRequest {
         request_id: Some(ai::BidiRequestId {
             request_id: "gzip-request".into(),
@@ -187,8 +224,13 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
     encoder.write_all(&wire).unwrap();
     let compressed = encoder.finish().unwrap();
 
-    let response = cursor::router(registry, clients)
-        .unwrap()
+    let api = cursor::router(
+        store,
+        Arc::new(fake_provider::FakeProvider::default()),
+        clients,
+    );
+    let response = api
+        .router()
         .oneshot(
             Request::post("/aiserver.v1.BidiService/BidiAppend")
                 .header(header::CONTENT_TYPE, "application/proto")
@@ -207,11 +249,9 @@ async fn bidi_append_gzip_body_is_decompressed_before_protobuf_decode() {
 }
 
 #[tokio::test]
-async fn binary_first_append_routes_a_run_and_streams_protobuf_until_completion() {
-    use cursor_server::provider::{FinishReason, ModelEvent};
-    use futures_util::StreamExt;
-
+async fn binary_first_append_routes_run_inference_and_streams_protobuf_until_completion() {
     let (_directory, store) = fixtures::temp_store().await;
+    let model = store.create_model(&model_input()).await.unwrap();
     let provider = fake_provider::FakeProvider::default();
     provider.push(vec![
         ModelEvent::Start {
@@ -222,50 +262,73 @@ async fn binary_first_append_routes_a_run_and_streams_protobuf_until_completion(
         ModelEvent::TextEnd,
         ModelEvent::Done(FinishReason::Stop),
     ]);
-    let assets =
-        PromptAssets::load(&std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("prompt/cursor"))
-            .unwrap();
-    let clients = NetworkClients::new(store.clone());
-    let registry = TransportRegistry::new(
-        store,
-        Arc::new(provider.clone()),
-        PromptCompiler::new(assets),
-    );
-    let router = cursor::router(registry.clone(), clients).unwrap();
+    let proxy =
+        CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+    let api = cursor::router_with_proxy(store, Arc::new(provider.clone()), proxy);
+    let router = api.router();
     let request_id = "binary-first-append";
-    let message = pb::AgentClientMessage {
-        message: Some(pb::agent_client_message::Message::RunRequest(
-            pb::AgentRunRequest {
-                conversation_id: Some("binary-conversation".into()),
-                run_id: Some(request_id.into()),
-                requested_model: Some(pb::RequestedModel {
-                    model_id: "plugin:test/provider/model".into(),
-                    ..Default::default()
-                }),
-                action: Some(pb::ConversationAction {
-                    action: Some(pb::conversation_action::Action::UserMessageAction(
-                        pb::UserMessageAction {
-                            user_message: Some(pb::UserMessage {
-                                text: "Hello".into(),
-                                message_id: "binary-user".into(),
-                                mode: pb::AgentMode::Agent as i32,
-                                ..Default::default()
-                            }),
+    binary_append(
+        &router,
+        request_id,
+        0,
+        inference::RunInferenceClientMessage {
+            message: Some(
+                inference::run_inference_client_message::Message::RunRequest(
+                    inference::RunInferenceRunRequest {
+                        conversation_id: "binary-conversation".into(),
+                        requested_model: Some(inference::InferenceRequestedModel {
+                            model_id: model.model_hash,
                             ..Default::default()
-                        },
-                    )),
-                    ..Default::default()
-                }),
-                ..Default::default()
-            },
-        )),
-    };
-    binary_append(&router, request_id, 0, message).await;
-    assert!(registry.local(request_id).await.is_some());
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        },
+    )
+    .await;
+    binary_append(
+        &router,
+        request_id,
+        1,
+        inference::RunInferenceClientMessage {
+            message: Some(
+                inference::run_inference_client_message::Message::InvokeModel(
+                    inference::RunInferenceInvokeModel {
+                        invocation_id: "inv-1".into(),
+                        request: Some(inference::InferenceStreamRequest {
+                            messages: vec![inference::InferenceCoreMessage {
+                                role: 1,
+                                content: Some(inference::inference_core_message::Content::Text(
+                                    "Hello".into(),
+                                )),
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }),
+                        ..Default::default()
+                    },
+                ),
+            ),
+        },
+    )
+    .await;
+    binary_append(
+        &router,
+        request_id,
+        2,
+        inference::RunInferenceClientMessage {
+            message: Some(inference::run_inference_client_message::Message::FinishRun(
+                Default::default(),
+            )),
+        },
+    )
+    .await;
+
     let response = router
         .clone()
         .oneshot(
-            Request::post("/agent.v1.AgentService/RunSSE")
+            Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
                 .header(header::CONTENT_TYPE, "application/proto")
                 .body(Body::from(
                     connect::encode_message(&pb::BidiRequestId {
@@ -279,13 +342,12 @@ async fn binary_first_append_routes_a_run_and_streams_protobuf_until_completion(
         .unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     let mut stream = response.into_body().into_data_stream();
-    let mut seqno = 1;
     let mut text = String::new();
     loop {
-        let frame = tokio::time::timeout(std::time::Duration::from_secs(10), stream.next())
+        let frame = tokio::time::timeout(std::time::Duration::from_secs(5), stream.next())
             .await
-            .expect("RunSSE response timed out")
-            .expect("RunSSE ended before completion")
+            .expect("RunInferenceSSE response timed out")
+            .expect("RunInferenceSSE ended before completion")
             .unwrap();
         for (flags, payload) in connect::decode_frames(&frame).unwrap() {
             if flags & connect::END_STREAM_FLAG != 0 {
@@ -293,37 +355,19 @@ async fn binary_first_append_routes_a_run_and_streams_protobuf_until_completion(
                 assert!(end.get("error").is_none(), "{end}");
                 assert_eq!(text, "binary chat works");
                 assert_eq!(provider.requests().len(), 1);
-                registry.shutdown().await;
+                api.shutdown().await;
                 return;
             }
-            let message = pb::AgentServerMessage::decode(payload).unwrap();
-            match message.message {
-                Some(pb::agent_server_message::Message::KvServerMessage(kv)) => {
-                    binary_append(
-                        &router,
-                        request_id,
-                        seqno,
-                        pb::AgentClientMessage {
-                            message: Some(pb::agent_client_message::Message::KvClientMessage(
-                                pb::KvClientMessage {
-                                    id: kv.id,
-                                    message: Some(pb::kv_client_message::Message::SetBlobResult(
-                                        pb::SetBlobResult { error: None },
-                                    )),
-                                },
-                            )),
-                        },
-                    )
-                    .await;
-                    seqno += 1;
+            let message = inference::RunInferenceServerMessage::decode(payload).unwrap();
+            if let Some(inference::run_inference_server_message::Message::InvocationResponse(
+                inv_resp,
+            )) = message.message
+            {
+                if let Some(inference::inference_stream_response::Response::TextPart(part)) =
+                    inv_resp.response.and_then(|r| r.response)
+                {
+                    text.push_str(&part.text);
                 }
-                Some(pb::agent_server_message::Message::InteractionUpdate(update)) => {
-                    if let Some(pb::interaction_update::Message::TextDelta(delta)) = update.message
-                    {
-                        text.push_str(&delta.text);
-                    }
-                }
-                _ => {}
             }
         }
     }
@@ -333,7 +377,7 @@ async fn binary_append(
     router: &axum::Router,
     request_id: &str,
     seqno: i64,
-    message: pb::AgentClientMessage,
+    message: inference::RunInferenceClientMessage,
 ) {
     let response = router
         .clone()
@@ -360,30 +404,51 @@ async fn binary_append(
     assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
 }
 
-#[test]
-fn bidi_append_rejects_missing_ambiguous_and_invalid_payloads() {
-    let request = ai::BidiAppendRequest {
+#[tokio::test]
+async fn bidi_append_rejects_missing_ambiguous_and_invalid_payloads() {
+    let (_directory, store) = fixtures::temp_store().await;
+    let api = cursor::router(
+        store,
+        Arc::new(fake_provider::FakeProvider::default()),
+        NetworkClients::new(fixtures::temp_store().await.1),
+    );
+    let router = api.router();
+    let base = ai::BidiAppendRequest {
         request_id: Some(ai::BidiRequestId {
             request_id: "invalid-append".into(),
         }),
         ..Default::default()
     };
-    assert!(cursor::bidi::decode(&request).is_err());
     let heartbeat = pb::AgentClientMessage {
         message: Some(pb::agent_client_message::Message::ClientHeartbeat(
             pb::ClientHeartbeat {},
         )),
     }
     .encode_to_vec();
-    assert!(cursor::bidi::decode(&ai::BidiAppendRequest {
-        data: hex::encode(&heartbeat),
-        data_binary: heartbeat,
-        ..request.clone()
-    })
-    .is_err());
-    assert!(cursor::bidi::decode(&ai::BidiAppendRequest {
-        data_binary: vec![0xff],
-        ..request
-    })
-    .is_err());
+
+    for invalid in [
+        base.clone(),
+        ai::BidiAppendRequest {
+            data: hex::encode(&heartbeat),
+            data_binary: heartbeat,
+            ..base.clone()
+        },
+        ai::BidiAppendRequest {
+            data_binary: vec![0xff],
+            ..base
+        },
+    ] {
+        let response = router
+            .clone()
+            .oneshot(
+                Request::post("/aiserver.v1.BidiService/BidiAppend")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(invalid.encode_to_vec()))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    }
+    api.shutdown().await;
 }

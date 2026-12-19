@@ -6,6 +6,12 @@ use crate::{Error, Result};
 
 use super::Store;
 
+mod cleanup;
+mod preview;
+
+pub(crate) use cleanup::StatisticsCleanup;
+pub use preview::{StatisticsStoragePreview, StatisticsStorageRows};
+
 #[cfg(test)]
 mod tests;
 
@@ -15,7 +21,7 @@ pub struct StatisticsStorage {
     pub trace_count: i64,
 }
 
-#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, Eq, PartialEq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum StatisticsStorageScope {
     #[default]
@@ -49,7 +55,8 @@ impl Store {
         // A large cleanup must finish reclaiming the files even if the settings
         // page disconnects after the deletion transaction has committed.
         let store = self.clone();
-        tokio::spawn(async move { store.clear_statistics_inner(scope).await })
+        self.pending_cancellations
+            .spawn(async move { store.clear_statistics_inner(scope).await })
             .await
             .map_err(|error| Error::Store(format!("statistics cleanup task failed: {error}")))?
     }
@@ -61,22 +68,10 @@ impl Store {
         // Hold the existing write coordinator through deletion and compaction so
         // new trace chunks and conversation writes resume only after maintenance.
         let _write = self.writes.lock().await;
-        let mut transaction = self.pool.begin().await?;
-        match scope {
-            StatisticsStorageScope::Details => {
-                Self::clear_detail_storage_tx(&mut transaction).await?;
-            }
-            StatisticsStorageScope::All => {
-                Self::clear_trace_artifacts_tx(&mut transaction).await?;
-                sqlx::query("DELETE FROM llm_calls")
-                    .execute(&mut *transaction)
-                    .await?;
-                sqlx::query("DELETE FROM cursor_run_traces")
-                    .execute(&mut *transaction)
-                    .await?;
-            }
-        }
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        cleanup::clear(&mut transaction, scope, None).await?;
         transaction.commit().await?;
+        self.call_changes.send_replace(());
         self.reclaim_storage_space().await.map_err(|error| {
             Error::Store(format!(
                 "statistics records were cleared, but disk space reclamation did not finish: {error}"
@@ -100,59 +95,6 @@ impl Store {
                     .into(),
             ));
         }
-        Ok(())
-    }
-
-    async fn clear_detail_storage_tx(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    ) -> Result<()> {
-        sqlx::query("DELETE FROM llm_call_requests")
-            .execute(&mut **transaction)
-            .await?;
-        sqlx::query("DELETE FROM llm_call_response_chunks")
-            .execute(&mut **transaction)
-            .await?;
-        Self::clear_trace_artifacts_tx(transaction).await
-    }
-
-    async fn clear_trace_artifacts_tx(
-        transaction: &mut sqlx::Transaction<'_, sqlx::Sqlite>,
-    ) -> Result<()> {
-        sqlx::query(
-            "CREATE TEMP TABLE IF NOT EXISTS clear_statistics_blob_ids(
-                blob_id BLOB PRIMARY KEY
-             )",
-        )
-        .execute(&mut **transaction)
-        .await?;
-        sqlx::query("DELETE FROM clear_statistics_blob_ids")
-            .execute(&mut **transaction)
-            .await?;
-        sqlx::query(
-            "INSERT OR IGNORE INTO clear_statistics_blob_ids(blob_id)
-             SELECT blob_id FROM cursor_run_trace_artifacts",
-        )
-        .execute(&mut **transaction)
-        .await?;
-        sqlx::query("DELETE FROM cursor_run_trace_artifacts")
-            .execute(&mut **transaction)
-            .await?;
-        sqlx::query(
-            "DELETE FROM blobs
-             WHERE blob_id IN (SELECT blob_id FROM clear_statistics_blob_ids)
-               AND NOT EXISTS (
-                   SELECT 1 FROM cursor_run_trace_artifacts a WHERE a.blob_id = blobs.blob_id
-               )
-               AND NOT EXISTS (
-                   SELECT 1 FROM blob_edges e
-                   WHERE e.parent_blob_id = blobs.blob_id OR e.child_blob_id = blobs.blob_id
-               )",
-        )
-        .execute(&mut **transaction)
-        .await?;
-        sqlx::query("DROP TABLE clear_statistics_blob_ids")
-            .execute(&mut **transaction)
-            .await?;
         Ok(())
     }
 }

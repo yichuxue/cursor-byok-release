@@ -1,31 +1,51 @@
+#[path = "external_api/credential.rs"]
+mod credential;
 #[path = "support/fake_provider.rs"]
 mod fake_provider;
 #[path = "support/fixtures.rs"]
 mod fixtures;
+#[path = "external_api/invalid_stream.rs"]
+mod invalid_stream;
+#[path = "external_api/native_finish.rs"]
+mod native_finish;
+#[path = "external_api/projection.rs"]
+mod projection;
+#[path = "external_api/rejection.rs"]
+mod rejection;
+#[path = "external_api/responses_snapshot.rs"]
+mod responses_snapshot;
+#[path = "external_api/success_error.rs"]
+mod success_error;
+#[path = "external_api/usage.rs"]
+mod usage;
 
 use std::{collections::HashSet, sync::Arc, time::Duration};
 
 use axum::{
     body::{to_bytes, Body},
-    http::{header, HeaderMap, Request, StatusCode},
+    http::{header, HeaderMap, Request, StatusCode, Uri},
     response::IntoResponse,
     routing::post,
     Json, Router,
 };
 use cursor_server::{
     api::byok,
+    app::DesktopGateway,
     control,
     model::{
-        ModelConfigInput, ModelType, ProjectedContent, Usage, OPENAI_CHAT_ENDPOINT,
-        OPENAI_RESPONSES_ENDPOINT,
+        ChannelInput, ModelConfigInput, ModelType, ProjectedContent, ProviderType, SelectionReason,
+        SendState, Usage, OPENAI_CHAT_ENDPOINT, OPENAI_RESPONSES_ENDPOINT,
     },
     network::NetworkClients,
-    plugin::{PluginRegistry, PluginRuntime},
     provider::{FinishReason, ModelEvent, ProviderRouter},
-    store::ExternalApiSettings,
+    store::{Credentials, ExternalApiSettings, Store},
 };
+use futures_util::StreamExt;
 use serde_json::{json, Value};
 use tower::ServiceExt;
+
+pub(crate) const TEST_API_KEY: &str = "synthetic-external-api-key-0123456789";
+pub(crate) const TEST_BEARER: &str = "Bearer synthetic-external-api-key-0123456789";
 
 fn model_input() -> ModelConfigInput {
     ModelConfigInput {
@@ -62,106 +82,168 @@ async fn setup() -> (
 ) {
     let (directory, store) = fixtures::temp_store().await;
     store.create_model(&model_input()).await.unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime.clone(), "0.1.0".into()).unwrap();
     let provider = fake_provider::FakeProvider::default();
     let shared_provider = Arc::new(provider.clone());
-    let control = control::ControlService::new(
-        store.clone(),
-        shared_provider.clone(),
-        runtime,
-        plugins.clone(),
-        NetworkClients::new(store.clone()),
-    )
-    .unwrap();
-    let router = byok::router(store.clone(), plugins, shared_provider, None)
-        .merge(control::api_router(control));
+    let router = byok::router(store.clone(), shared_provider, None, Default::default());
     (router, provider, store, directory)
 }
 
 #[tokio::test]
 async fn management_settings_enable_the_external_route_without_restart() {
-    let (router, _provider, _store, _directory) = setup().await;
-    let (status, body) = send(
-        router.clone(),
-        "GET",
-        "/__byok-api__/api/settings/external-api",
-        None,
-        json!({}),
+    let directory = tempfile::tempdir().unwrap();
+    let credentials_dir = fixtures::credentials::path(directory.path());
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.recursive(true).create(&credentials_dir).unwrap();
+    let gateway = DesktopGateway::open_with_credentials(
+        directory.path(),
+        "test".into(),
+        Default::default(),
+        Credentials::provision(credentials_dir),
     )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        serde_json::from_str::<Value>(&body).unwrap()["enabled"],
-        false
-    );
-    let (status, _) = send(
-        router.clone(),
-        "PUT",
-        "/__byok-api__/api/settings/external-api",
-        None,
-        json!({"enabled":true,"api_key":"changed-key"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        send(
-            router,
-            "GET",
-            "/byok/v1/models",
-            Some("changed-key"),
-            json!({})
-        )
+    .await
+    .unwrap();
+    gateway
+        .control()
+        .create_models(&[model_input()])
         .await
-        .0,
-        StatusCode::OK
+        .unwrap();
+
+    let initial = gateway.external_api().await.unwrap();
+    assert!(
+        !initial.enabled
+            && !initial.running
+            && initial.configured_port == 0
+            && !initial.has_api_key
     );
+
+    let active = gateway
+        .configure_external_api(true, 0, TEST_API_KEY.into())
+        .await
+        .unwrap();
+    assert!(active.enabled && active.running && active.has_api_key);
+    let port = active.listening_port.unwrap();
+
+    let fetched = gateway.external_api().await.unwrap();
+    assert!(fetched.enabled && fetched.running && fetched.has_api_key);
+    assert_eq!(fetched.listening_port, Some(port));
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let response = client
+        .get(format!("http://127.0.0.1:{port}/byok/v1/models"))
+        .header(header::AUTHORIZATION, format!("bearer {TEST_API_KEY}"))
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    gateway.close().await;
 }
 
 #[tokio::test]
 async fn default_model_endpoint_persists_and_rejects_unknown_ids() {
-    let (router, _provider, store, _directory) = setup().await;
+    let (_router, provider, store, directory) = setup().await;
+    let control = control::ControlService::in_directory(
+        store.clone(),
+        Arc::new(provider),
+        NetworkClients::new(store.clone()),
+        directory.path(),
+    );
     let model = store.models().await.unwrap().remove(0);
 
-    let (status, body) = send(
-        router.clone(),
-        "GET",
-        "/__byok-api__/api/models/default",
-        None,
-        json!({}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let value: Value = serde_json::from_str(&body).unwrap();
-    assert_eq!(value["model_id"], model.model_hash);
+    assert_eq!(control.default_model_id().await.unwrap(), None);
+    assert_eq!(store.default_model_id().await.unwrap(), None);
 
-    let (status, _) = send(
-        router.clone(),
-        "PUT",
-        "/__byok-api__/api/models/default",
-        None,
-        json!({"model_id": model.model_hash}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        control
+            .set_default_model_id(Some(&model.model_hash))
+            .await
+            .unwrap()
+            .as_deref(),
+        Some(model.model_hash.as_str())
+    );
+    assert_eq!(
+        control.default_model_id().await.unwrap().as_deref(),
+        Some(model.model_hash.as_str())
+    );
     assert_eq!(
         store.default_model_id().await.unwrap().as_deref(),
         Some(model.model_hash.as_str())
     );
 
-    let (status, _) = send(
-        router,
-        "PUT",
-        "/__byok-api__/api/models/default",
-        None,
-        json!({"model_id": "missing-model"}),
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert!(control
+        .set_default_model_id(Some("missing-model"))
+        .await
+        .is_err());
+    assert!(control.set_default_model_id(Some("   ")).await.is_err());
     assert_eq!(
         store.default_model_id().await.unwrap().as_deref(),
         Some(model.model_hash.as_str())
     );
+    assert_eq!(control.set_default_model_id(None).await.unwrap(), None);
+    assert_eq!(store.default_model_id().await.unwrap(), None);
+}
+
+#[tokio::test]
+async fn model_management_responses_never_disclose_configured_credentials() {
+    const API_KEY: &str = "synthetic-api-key-response-sentinel";
+    const HEADER_VALUE: &str = "synthetic-authorization-header-sentinel";
+
+    let (_router, provider, store, directory) = setup().await;
+    let control = control::ControlService::in_directory(
+        store.clone(),
+        Arc::new(provider),
+        NetworkClients::new(store.clone()),
+        directory.path(),
+    );
+    let existing = store.models().await.unwrap().remove(0);
+    let mut update = model_input();
+    update.api_key = API_KEY.into();
+    update.custom_headers_enabled = true;
+    update.custom_headers = json!({"Authorization": HEADER_VALUE, "x-private": HEADER_VALUE});
+
+    let updated = control
+        .update_model(&existing.model_hash, &update, None)
+        .await
+        .unwrap();
+    let updated_json = serde_json::to_string(&updated).unwrap();
+    assert!(!updated_json.contains(API_KEY));
+    assert!(!updated_json.contains(&updated.credential_ref));
+
+    let listed = control.models().await.unwrap();
+    assert_eq!(listed.len(), 1);
+    let listed_json = serde_json::to_string(&listed).unwrap();
+    assert!(!listed_json.contains(API_KEY));
+    assert!(!listed_json.contains(&listed[0].credential_ref));
+
+    let mut create = model_input();
+    create.display_name = "Second model".into();
+    create.model_id = "qwen/new-model".into();
+    create.api_key = API_KEY.into();
+    create.custom_headers_enabled = true;
+    create.custom_headers = update.custom_headers.clone();
+    let created = control.create_models(&[create]).await.unwrap();
+    assert_eq!(created.len(), 1);
+    let created_json = serde_json::to_string(&created).unwrap();
+    assert!(!created_json.contains(API_KEY));
+    assert!(!created_json.contains(&created[0].credential_ref));
+
+    let hashes = vec![created[0].model_hash.clone(), existing.model_hash.clone()];
+    let reordered = control.reorder_models(&hashes).await.unwrap();
+    assert_eq!(reordered.len(), 2);
+    assert_eq!(reordered[0].model_hash, hashes[0]);
+    assert_eq!(reordered[1].model_hash, hashes[1]);
+
+    let models = store.models().await.unwrap();
+    assert_eq!(models.len(), 2);
+    for model in models {
+        assert!(uuid::Uuid::parse_str(&model.credential_ref).is_ok());
+        assert!(model.credential_ref != API_KEY);
+        let encoded = serde_json::to_string(&model).unwrap();
+        assert!(!encoded.contains(API_KEY) && !encoded.contains(&model.credential_ref));
+        assert!(!encoded.contains("\"credential_ref\"") && !encoded.contains("\"api_key\""));
+        assert!(model.custom_headers == update.custom_headers);
+    }
 }
 
 async fn send(
@@ -195,7 +277,7 @@ async fn disabled_and_unauthorized_requests_cannot_list_models() {
             router.clone(),
             "GET",
             "/byok/v1/models",
-            Some("secret"),
+            Some(TEST_API_KEY),
             json!({})
         )
         .await
@@ -205,7 +287,8 @@ async fn disabled_and_unauthorized_requests_cannot_list_models() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -227,7 +310,14 @@ async fn disabled_and_unauthorized_requests_cannot_list_models() {
         .0,
         StatusCode::UNAUTHORIZED
     );
-    let (status, body) = send(router, "GET", "/byok/v1/models", Some("secret"), json!({})).await;
+    let (status, body) = send(
+        router,
+        "GET",
+        "/byok/v1/models",
+        Some(TEST_API_KEY),
+        json!({}),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(
         serde_json::from_str::<Value>(&body).unwrap()["data"][0]["id"],
@@ -236,9 +326,8 @@ async fn disabled_and_unauthorized_requests_cannot_list_models() {
 }
 
 #[tokio::test]
-async fn duplicate_public_model_ids_use_the_first_configured_model() {
+async fn ambiguous_models_are_not_listed_or_sent_but_other_models_still_work() {
     let (router, provider, store, _directory) = setup().await;
-    let first = store.models().await.unwrap().remove(0);
     let mut duplicate = model_input();
     duplicate.sort_order = 1;
     duplicate.display_name = "Backup".into();
@@ -247,11 +336,12 @@ async fn duplicate_public_model_ids_use_the_first_configured_model() {
     let mut distinct = model_input();
     distinct.sort_order = 2;
     distinct.model_id = "qwen/other".into();
-    store.create_model(&distinct).await.unwrap();
+    let unique = store.create_model(&distinct).await.unwrap();
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -260,7 +350,7 @@ async fn duplicate_public_model_ids_use_the_first_configured_model() {
         router.clone(),
         "GET",
         "/byok/v1/models",
-        Some("secret"),
+        Some(TEST_API_KEY),
         json!({}),
     )
     .await;
@@ -272,7 +362,20 @@ async fn duplicate_public_model_ids_use_the_first_configured_model() {
         .iter()
         .map(|model| model["id"].as_str().unwrap())
         .collect::<Vec<_>>();
-    assert_eq!(ids, ["work/qwen/model", "work/qwen/other"]);
+    assert_eq!(ids, ["work/qwen/other"]);
+    for path in ["chat/completions", "responses", "messages"] {
+        let (status, body) = send(
+            router.clone(),
+            "POST",
+            &format!("/byok/v1/{path}"),
+            Some(TEST_API_KEY),
+            json!({"model":"work/qwen/model","messages":[{"role":"user","content":"hello"}]}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT, "{body}");
+        assert!(body.contains("ambiguous public model"));
+    }
+    assert!(provider.requests().is_empty());
 
     provider.push(vec![
         ModelEvent::TextDelta("ok".into()),
@@ -282,12 +385,12 @@ async fn duplicate_public_model_ids_use_the_first_configured_model() {
         router,
         "POST",
         "/byok/v1/chat/completions",
-        Some("secret"),
-        json!({"model":"work/qwen/model","messages":[{"role":"user","content":"hello"}]}),
+        Some(TEST_API_KEY),
+        json!({"model":"work/qwen/other","messages":[{"role":"user","content":"hello"}]}),
     )
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
-    assert_eq!(provider.requests()[0].model.model_id, first.model_hash);
+    assert_eq!(provider.requests()[0].model.model_id, unique.model_hash);
 }
 
 #[tokio::test]
@@ -296,7 +399,8 @@ async fn all_three_protocols_use_the_public_model_id() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -320,9 +424,11 @@ async fn all_three_protocols_use_the_public_model_id() {
             ModelEvent::TextEnd,
             ModelEvent::Done(FinishReason::Stop),
         ]);
-        let (status, response) = send(router.clone(), "POST", path, Some("secret"), body).await;
+        let (status, response) = send(router.clone(), "POST", path, Some(TEST_API_KEY), body).await;
         assert_eq!(status, StatusCode::OK, "{path}: {response}");
         assert!(response.contains("world"), "{path}: {response}");
+        let value = serde_json::from_str::<Value>(&response).unwrap();
+        assert_eq!(value.get("usage"), Some(&Value::Null), "{path}");
     }
     assert_eq!(provider.requests().len(), 3);
     assert!(provider
@@ -332,12 +438,113 @@ async fn all_three_protocols_use_the_public_model_id() {
 }
 
 #[tokio::test]
+async fn partial_usage_keeps_known_zero_and_unknown_tokens_distinct() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            port: 0,
+            api_key: TEST_API_KEY.into(),
+        })
+        .await
+        .unwrap();
+    for (path, input, output) in [
+        ("chat/completions", "prompt_tokens", "completion_tokens"),
+        ("responses", "input_tokens", "output_tokens"),
+        ("messages", "input_tokens", "output_tokens"),
+    ] {
+        provider.push(vec![
+            ModelEvent::Usage(Usage {
+                output_tokens: Some(0),
+                ..Usage::default()
+            }),
+            ModelEvent::Done(FinishReason::Stop),
+        ]);
+        let mut request = json!({"model":"work/qwen/model","stream":true});
+        if path == "responses" {
+            request["input"] = json!("hello");
+        } else {
+            request["messages"] = json!([{"role":"user","content":"hello"}]);
+            if path == "messages" {
+                request["max_tokens"] = json!(100);
+            }
+        }
+        let (status, body) = send(
+            router.clone(),
+            "POST",
+            &format!("/byok/v1/{path}"),
+            Some(TEST_API_KEY),
+            request,
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let events: Vec<Value> = body
+            .lines()
+            .filter_map(|line| line.strip_prefix("data: "))
+            .filter_map(|data| serde_json::from_str(data).ok())
+            .collect();
+        if path == "messages" {
+            assert!(events[0]["message"]["usage"].is_null(), "{body}");
+        }
+        let usage = events
+            .iter()
+            .find_map(|event| {
+                event
+                    .get("usage")
+                    .or_else(|| event.pointer("/response/usage"))
+            })
+            .unwrap();
+        assert!(
+            usage[input].is_null() && usage["total_tokens"].is_null(),
+            "{body}"
+        );
+        assert_eq!(usage[output], 0, "{body}");
+    }
+}
+
+#[tokio::test]
+async fn missing_provider_done_fails_streaming_and_buffered_calls_without_retry() {
+    let (router, provider, store, _directory) = setup().await;
+    store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            port: 0,
+            api_key: TEST_API_KEY.into(),
+        })
+        .await
+        .unwrap();
+    for stream in [false, true] {
+        provider.push(vec![ModelEvent::TextDelta("partial".into())]);
+        let (status, body) = send(
+            router.clone(),
+            "POST",
+            "/byok/v1/chat/completions",
+            Some(TEST_API_KEY),
+            json!({"model":"work/qwen/model","stream":stream,
+                "messages":[{"role":"user","content":"hello"}]}),
+        )
+        .await;
+        if stream {
+            assert_eq!(status, StatusCode::OK);
+            assert!(
+                body.contains("event: error") && !body.contains("[DONE]"),
+                "{body}"
+            );
+        } else {
+            assert_eq!(status, StatusCode::BAD_GATEWAY, "{body}");
+        }
+    }
+    assert_eq!(provider.requests().len(), 2);
+}
+
+#[tokio::test]
 async fn streaming_chat_returns_incremental_sse_and_tool_calls() {
     let (router, provider, store, _directory) = setup().await;
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -357,7 +564,7 @@ async fn streaming_chat_returns_incremental_sse_and_tool_calls() {
         ModelEvent::ToolCallEnd { index: 0 },
         ModelEvent::Done(FinishReason::ToolUse),
     ]);
-    let (status, body) = send(router, "POST", "/byok/v1/chat/completions", Some("secret"),
+    let (status, body) = send(router, "POST", "/byok/v1/chat/completions", Some(TEST_API_KEY),
         json!({"model":"work/qwen/model","stream":true,"messages":[{"role":"user","content":"hello"}]})).await;
     assert_eq!(status, StatusCode::OK);
     assert!(body.contains("chat.completion.chunk"));
@@ -372,7 +579,8 @@ async fn chat_tool_result_keeps_the_assistant_function_name() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -390,7 +598,7 @@ async fn chat_tool_result_keeps_the_assistant_function_name() {
             router,
             "POST",
             "/byok/v1/chat/completions",
-            Some("secret"),
+            Some(TEST_API_KEY),
             body
         )
         .await
@@ -410,7 +618,8 @@ async fn responses_and_messages_stream_with_protocol_end_events() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -430,7 +639,7 @@ async fn responses_and_messages_stream_with_protocol_end_events() {
             ModelEvent::TextDelta("world".into()),
             ModelEvent::Done(FinishReason::Stop),
         ]);
-        let (status, body) = send(router.clone(), "POST", path, Some("secret"), request).await;
+        let (status, body) = send(router.clone(), "POST", path, Some(TEST_API_KEY), request).await;
         assert_eq!(status, StatusCode::OK);
         assert!(body.contains(terminal), "{path}: {body}");
     }
@@ -442,7 +651,8 @@ async fn responses_stream_emits_complete_text_and_tool_item_lifecycles() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -466,7 +676,7 @@ async fn responses_stream_emits_complete_text_and_tool_item_lifecycles() {
         router,
         "POST",
         "/byok/v1/responses",
-        Some("secret"),
+        Some(TEST_API_KEY),
         json!({"model":"work/qwen/model","input":"hello","stream":true}),
     )
     .await;
@@ -502,7 +712,8 @@ async fn messages_stream_closes_each_content_block_before_stopping() {
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -522,7 +733,7 @@ async fn messages_stream_closes_each_content_block_before_stopping() {
         ModelEvent::ToolCallEnd { index: 0 },
         ModelEvent::Done(FinishReason::ToolUse),
     ]);
-    let (status, body) = send(router, "POST", "/byok/v1/messages", Some("secret"),
+    let (status, body) = send(router, "POST", "/byok/v1/messages", Some(TEST_API_KEY),
         json!({"model":"work/qwen/model","max_tokens":100,"messages":[{"role":"user","content":"hello"}],"stream":true})).await;
     assert_eq!(status, StatusCode::OK);
     let events = body
@@ -552,7 +763,8 @@ async fn all_protocols_preserve_cached_usage_in_streaming_and_complete_responses
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
@@ -596,7 +808,8 @@ async fn all_protocols_preserve_cached_usage_in_streaming_and_complete_responses
             ]);
             let mut request = request.clone();
             request["stream"] = json!(stream);
-            let (status, body) = send(router.clone(), "POST", path, Some("secret"), request).await;
+            let (status, body) =
+                send(router.clone(), "POST", path, Some(TEST_API_KEY), request).await;
             assert_eq!(status, StatusCode::OK, "{path}: {body}");
             let response = if stream {
                 body.lines()
@@ -643,22 +856,26 @@ async fn all_protocols_preserve_cached_usage_in_streaming_and_complete_responses
 
 #[tokio::test]
 async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
-    let (_directory, store) = fixtures::temp_store().await;
-    store.create_model(&model_input()).await.unwrap();
+    let (directory, store) = fixtures::temp_store().await;
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime, "0.1.0".into()).unwrap();
     let fake = fake_provider::FakeProvider::default();
-    let inner = byok::router(store.clone(), plugins.clone(), Arc::new(fake.clone()), None);
+    let inner = byok::router(
+        store.clone(),
+        Arc::new(fake.clone()),
+        None,
+        Default::default(),
+    );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, inner).await.unwrap() });
+    let _directory = directory;
 
     for (order, group, model_type, endpoint) in [
         (1, "bridge-chat", ModelType::OpenAi, OPENAI_CHAT_ENDPOINT),
@@ -672,25 +889,27 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
     ] {
         let mut model = model_input();
         model.sort_order = order;
-        model.display_name = format!("Bridge {group}");
-        model.group_name = Some(group.into());
+        model.group_name = Some(format!("inner-{group}"));
         model.model_type = model_type;
         model.openai_endpoint = endpoint.into();
+        store.create_model(&model).await.unwrap();
+        model.sort_order = order + 3;
+        model.display_name = format!("Bridge {group}");
+        model.group_name = Some(group.into());
+        model.max_completion_tokens = (model_type == ModelType::OpenAi).then_some(222);
         model.base_url = format!("http://127.0.0.1:{port}/byok/v1");
-        model.model_id = "work/qwen/model".into();
-        model.api_key = "secret".into();
+        model.model_id = format!("inner-{group}/qwen/model");
+        model.api_key = TEST_API_KEY.into();
         store.create_model(&model).await.unwrap();
     }
     let provider = ProviderRouter::new(
         store.clone(),
-        plugins.clone(),
         NetworkClients::new(store.clone()),
         Duration::from_secs(10),
         Duration::from_secs(10),
     );
     let outer = byok::router(
         store.clone(),
-        plugins,
         Arc::new(provider),
         Some(byok::NativeForwarder::new(
             store.clone(),
@@ -698,6 +917,7 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
             Duration::from_secs(10),
             Duration::from_secs(10),
         )),
+        Default::default(),
     );
     for (path, request) in [
         (
@@ -707,7 +927,7 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
         ),
         (
             "/byok/v1/responses",
-            json!({"input":"hello",
+            json!({"input":"hello","max_output_tokens":121,
             "tools":[{"type":"function","name":"lookup","description":"Look up a value","parameters":{"type":"object","properties":{"q":{"type":"string"}}}}]}),
         ),
         (
@@ -750,10 +970,10 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
                     ModelEvent::Done(FinishReason::ToolUse),
                 ]);
                 let mut request = request.clone();
-                request["model"] = json!(format!("{group}/work/qwen/model"));
+                request["model"] = json!(format!("{group}/inner-{group}/qwen/model"));
                 request["stream"] = json!(stream);
                 let (status, body) =
-                    send(outer.clone(), "POST", path, Some("secret"), request).await;
+                    send(outer.clone(), "POST", path, Some(TEST_API_KEY), request).await;
                 assert_eq!(
                     status,
                     StatusCode::OK,
@@ -769,6 +989,18 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
                 );
                 let requests = fake.requests();
                 let forwarded = requests.last().unwrap();
+                let expected_limit = match (path, group) {
+                    ("/byok/v1/messages", _) => Some(100),
+                    ("/byok/v1/responses", _) => Some(121),
+                    ("/byok/v1/chat/completions", "bridge-responses") => Some(222),
+                    ("/byok/v1/chat/completions", "bridge-messages") => Some(65_000),
+                    ("/byok/v1/chat/completions", "bridge-chat") => None,
+                    _ => unreachable!(),
+                };
+                assert_eq!(
+                    forwarded.model.max_output_tokens, expected_limit,
+                    "{path} -> {group} stream={stream}"
+                );
                 assert_eq!(
                     forwarded.prompt.tools.len(),
                     1,
@@ -787,8 +1019,26 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
                     })
                     .unwrap();
                 assert_eq!(
+                    call.selection_reason,
+                    Some(SelectionReason::PublicName),
+                    "{path} -> {group} stream={stream}"
+                );
+                assert_eq!(
                     call.cache_read_tokens,
                     Some(800),
+                    "{path} -> {group} stream={stream}"
+                );
+                assert_eq!(
+                    call.status, "completed",
+                    "{path} -> {group} stream={stream}"
+                );
+                assert_eq!(call.finish_reason.as_deref(), Some("tool_use"));
+                assert!(call.ttft_ms.is_some(), "{path} -> {group} stream={stream}");
+                let attempts = store.llm_call_attempts(&call.call_id).await.unwrap();
+                assert_eq!(attempts.len(), 1);
+                assert_eq!(
+                    attempts[0].max_output_tokens,
+                    expected_limit.map(|limit| i64::try_from(limit).unwrap()),
                     "{path} -> {group} stream={stream}"
                 );
             }
@@ -798,25 +1048,55 @@ async fn all_entry_and_upstream_protocol_pairs_preserve_cache_usage() {
     server.abort();
 }
 
-#[tokio::test]
-async fn matching_http_protocols_forward_native_requests_and_responses() {
+struct NativeFixture {
+    router: Router,
+    store: Store,
+    control: control::ControlService,
+    port: u16,
+    requests: tokio::sync::mpsc::UnboundedReceiver<(HeaderMap, Value, Uri)>,
+    resume: Arc<tokio::sync::Notify>,
+    server: tokio::task::JoinHandle<()>,
+    _directory: tempfile::TempDir,
+}
+
+impl Drop for NativeFixture {
+    fn drop(&mut self) {
+        self.server.abort();
+    }
+}
+
+async fn native_fixture() -> NativeFixture {
+    native_fixture_with_error(None).await
+}
+
+async fn native_fixture_with_error(
+    error: Option<(StatusCode, &'static str, &'static str)>,
+) -> NativeFixture {
     let (directory, store) = fixtures::temp_store().await;
     store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
-            api_key: "secret".into(),
+            port: 0,
+            api_key: TEST_API_KEY.into(),
         })
         .await
         .unwrap();
-    let runtime = PluginRuntime::managed().unwrap();
-    let plugins = PluginRegistry::managed(store.clone(), runtime, "0.1.0".into()).unwrap();
-    let (sender, mut receiver) = tokio::sync::mpsc::unbounded_channel::<(HeaderMap, Value)>();
+    let (sender, requests) = tokio::sync::mpsc::unbounded_channel();
+    let resume = Arc::new(tokio::sync::Notify::new());
+    let gate = resume.clone();
     let upstream = Router::new().route(
         "/{*path}",
-        post(move |headers: HeaderMap, Json(body): Json<Value>| {
+        post(move |uri: Uri, headers: HeaderMap, Json(body): Json<Value>| {
             let sender = sender.clone();
+            let gate = gate.clone();
             async move {
-                sender.send((headers, body.clone())).unwrap();
+                sender.send((headers, body.clone(), uri)).unwrap();
+                if let Some((status, media_type, raw)) = error {
+                    return (status, [(header::CONTENT_TYPE, media_type)], raw).into_response();
+                }
+                if body["hold_headers"] == true {
+                    return std::future::pending().await;
+                }
                 if body["native_error"] == true {
                     return (
                         StatusCode::TOO_MANY_REQUESTS,
@@ -824,46 +1104,42 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
                     )
                         .into_response();
                 }
-                if body["stream"] == true {
-                    (
+                if body["model"] == "bound" {
+                    return (
                         [(header::CONTENT_TYPE, "text/event-stream")],
-                        "data: {\"native_marker\":\"untouched-stream\"}\n\n",
-                    )
-                        .into_response()
-                } else {
-                    Json(json!({"native_marker":"untouched-complete","echo":body})).into_response()
+                        "data: {\"choices\":[{\"delta\":{\"content\":\"hello\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    ).into_response();
                 }
+                let content_type = if body["stream"] == true {
+                    "text/event-stream"
+                } else {
+                    "application/json"
+                };
+                let raw = body["raw"].as_str().unwrap();
+                let response = if let Some(split) = body["split"].as_u64() {
+                    let mut bytes = bytes::Bytes::from(raw.to_owned());
+                    let first = bytes.split_to(split as usize);
+                    let chunks = async_stream::stream! {
+                        yield Ok::<_, std::convert::Infallible>(first);
+                        gate.notified().await;
+                        yield Ok(bytes);
+                        std::future::pending::<()>().await;
+                    };
+                    Body::from_stream(chunks)
+                } else {
+                    Body::from(raw.to_owned())
+                };
+                ([(header::CONTENT_TYPE, content_type)], response).into_response()
             }
         }),
     );
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let port = listener.local_addr().unwrap().port();
     let server = tokio::spawn(async move { axum::serve(listener, upstream).await.unwrap() });
-    for (order, group, model_type, endpoint, path, request) in [
-        (
-            1,
-            "chat",
-            ModelType::OpenAi,
-            OPENAI_CHAT_ENDPOINT,
-            "/byok/v1/chat/completions",
-            json!({"messages":[{"role":"user","content":"hi"}],"native_extension":{"keep":1}}),
-        ),
-        (
-            2,
-            "responses",
-            ModelType::OpenAi,
-            OPENAI_RESPONSES_ENDPOINT,
-            "/byok/v1/responses",
-            json!({"input":[{"type":"native_unsupported","value":1}],"native_extension":{"keep":2}}),
-        ),
-        (
-            3,
-            "messages",
-            ModelType::Anthropic,
-            "",
-            "/byok/v1/messages",
-            json!({"max_tokens":100,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.com"}}]}],"native_extension":{"keep":3}}),
-        ),
+    for (order, group, model_type, endpoint) in [
+        (1, "chat", ModelType::OpenAi, OPENAI_CHAT_ENDPOINT),
+        (2, "responses", ModelType::OpenAi, OPENAI_RESPONSES_ENDPOINT),
+        (3, "messages", ModelType::Anthropic, ""),
     ] {
         let mut model = model_input();
         model.sort_order = order;
@@ -873,41 +1149,199 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
         model.base_url = format!("http://127.0.0.1:{port}/byok/v1");
         model.model_id = "native-model".into();
         store.create_model(&model).await.unwrap();
+    }
+    let clients = NetworkClients::new(store.clone());
+    let provider = Arc::new(ProviderRouter::new(
+        store.clone(),
+        clients.clone(),
+        Duration::from_secs(10),
+        Duration::from_secs(10),
+    ));
+    let control = control::ControlService::in_directory(
+        store.clone(),
+        provider.clone(),
+        clients.clone(),
+        directory.path(),
+    );
+    let router = byok::router(
+        store.clone(),
+        provider,
+        Some(byok::NativeForwarder::new(
+            store.clone(),
+            clients,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        )),
+        Default::default(),
+    );
+    NativeFixture {
+        router,
+        store,
+        control,
+        port,
+        requests,
+        resume,
+        server,
+        _directory: directory,
+    }
+}
+
+#[tokio::test]
+async fn external_streams_pin_destinations_but_recheck_revocation_before_sending() {
+    let mut fixture = native_fixture().await;
+    let channel = |id: Option<String>, path: &str| ChannelInput {
+        id,
+        name: "source".into(),
+        protocol: ProviderType::OpenAiChat,
+        base_url: format!("http://127.0.0.1:{}/{path}/v1", fixture.port),
+        use_full_url: false,
+        api_key: "upstream".into(),
+    };
+    let selected = ["bound".into()];
+    fixture
+        .control
+        .save_channel_draft(channel(None, "first"), &selected, "")
+        .await
+        .unwrap();
+    let source = fixture
+        .control
+        .channel_catalog()
+        .await
+        .unwrap()
+        .0
+        .into_iter()
+        .find(|channel| channel.name == "source")
+        .unwrap();
+    let request = || {
+        let body = json!({"model":"source/bound", "stream":true, "input":"hi"});
+        let request = Request::post("/byok/v1/responses")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, TEST_BEARER)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        fixture.router.clone().oneshot(request)
+    };
+    let read = |response: axum::response::Response| async move {
+        let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
+        String::from_utf8(bytes.to_vec()).unwrap()
+    };
+    let pending = request().await.unwrap();
+    let updated = || channel(Some(source.id.clone()), "second");
+    fixture
+        .control
+        .save_channel_draft(updated(), &selected, &source.revision)
+        .await
+        .unwrap();
+    assert!(fixture.requests.is_empty());
+    assert!(read(pending).await.contains("response.completed"));
+    assert!(read(request().await.unwrap())
+        .await
+        .contains("response.completed"));
+    let channel_revision = |control: &cursor_server::control::ControlService, id: String| {
+        let control = control.clone();
+        async move {
+            control
+                .channel_catalog()
+                .await
+                .unwrap()
+                .0
+                .into_iter()
+                .find(|channel| channel.id == id)
+                .unwrap()
+                .revision
+        }
+    };
+    let revoked = request().await.unwrap();
+    let active_revision = channel_revision(&fixture.control, source.id.clone()).await;
+    fixture
+        .control
+        .save_channel_draft(updated(), &[], &active_revision)
+        .await
+        .unwrap();
+    assert_eq!(request().await.unwrap().status(), StatusCode::NOT_FOUND);
+    let disabled_revision = channel_revision(&fixture.control, source.id.clone()).await;
+    fixture
+        .control
+        .save_channel_draft(updated(), &selected, &disabled_revision)
+        .await
+        .unwrap();
+    let error = read(revoked).await;
+    assert!(
+        error.contains("event: error") && !error.contains("response.completed"),
+        "{error}"
+    );
+    let calls = fixture.store.llm_calls(10).await.unwrap();
+    assert_eq!(calls.len(), 3);
+    let origin = format!("http://127.0.0.1:{}", fixture.port);
+    assert!(calls
+        .iter()
+        .all(|call| call.request_url == origin && call.provider_url == origin));
+    assert_eq!(
+        calls
+            .iter()
+            .filter(|call| call.status == "completed")
+            .count(),
+        2
+    );
+    for path in ["first", "second"] {
+        let (_, body, uri) = fixture.requests.try_recv().unwrap();
+        assert_eq!(uri.path(), format!("/{path}/v1/chat/completions"));
+        assert_eq!(body["model"], "bound");
+    }
+    assert!(fixture.requests.is_empty());
+    let failed = calls.iter().find(|call| call.status == "error").unwrap();
+    assert_eq!(failed.send_state, SendState::FailedBeforeSend);
+    assert!(failed.request_started_at_ms.is_none());
+}
+
+#[tokio::test]
+async fn matching_http_protocols_forward_native_requests_and_responses() {
+    let mut fixture = native_fixture().await;
+    for (group, path, request) in [
+        (
+            "chat",
+            "/byok/v1/chat/completions",
+            json!({"messages":[{"role":"user","content":"hi"}],"native_extension":{"keep":1}}),
+        ),
+        (
+            "responses",
+            "/byok/v1/responses",
+            json!({"input":[{"type":"native_unsupported","value":1}],"native_extension":{"keep":2}}),
+        ),
+        (
+            "messages",
+            "/byok/v1/messages",
+            json!({"max_tokens":100,"messages":[{"role":"user","content":[{"type":"document","source":{"type":"url","url":"https://example.com"}}]}],"native_extension":{"keep":3}}),
+        ),
+    ] {
         for stream in [false, true] {
             let mut request = request.clone();
             request["model"] = json!(format!("{group}/native-model"));
             request["stream"] = json!(stream);
+            let raw = match (group, stream) {
+                ("chat", true) => "data: {\"native_marker\":1,\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                ("chat", false) => r#"{"native_marker":1,"choices":[{"finish_reason":"stop"}]}"#,
+                ("responses", true) => "data: {\"native_marker\":2,\"type\":\"response.completed\"}\n\n",
+                ("responses", false) => r#"{"native_marker":2,"status":"completed"}"#,
+                ("messages", true) => "data: {\"native_marker\":3,\"type\":\"message_stop\"}\n\n",
+                ("messages", false) => r#"{"native_marker":3,"stop_reason":"end_turn"}"#,
+                _ => unreachable!(),
+            };
+            request["raw"] = json!(raw);
             let (status, body) = send(
-                byok::router(
-                    store.clone(),
-                    plugins.clone(),
-                    Arc::new(fake_provider::FakeProvider::default()),
-                    Some(byok::NativeForwarder::new(
-                        store.clone(),
-                        NetworkClients::new(store.clone()),
-                        Duration::from_secs(10),
-                        Duration::from_secs(10),
-                    )),
-                ),
+                fixture.router.clone(),
                 "POST",
                 path,
-                Some("secret"),
+                Some(TEST_API_KEY),
                 request.clone(),
             )
             .await;
             assert_eq!(status, StatusCode::OK, "{path} stream={stream}: {body}");
-            if stream {
-                assert_eq!(body, "data: {\"native_marker\":\"untouched-stream\"}\n\n");
-            } else {
-                assert_eq!(
-                    serde_json::from_str::<Value>(&body).unwrap()["native_marker"],
-                    "untouched-complete"
-                );
-            }
-            let (upstream_headers, forwarded) = receiver.recv().await.unwrap();
+            assert_eq!(body, raw);
+            let (upstream_headers, forwarded, _) = fixture.requests.recv().await.unwrap();
             request["model"] = json!("native-model");
             assert_eq!(forwarded, request);
-            if model_type == ModelType::Anthropic {
+            if group == "messages" {
                 assert_eq!(upstream_headers["x-api-key"], "upstream");
                 assert_eq!(upstream_headers["anthropic-version"], "2023-06-01");
                 assert!(!upstream_headers.contains_key(header::AUTHORIZATION));
@@ -917,22 +1351,15 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
             }
         }
     }
+    let calls = fixture.store.llm_calls(10).await.unwrap();
+    assert_eq!(calls.len(), 6);
+    assert!(calls.iter().all(|call| call.status == "completed"));
     let mut error_request = json!({"model":"chat/native-model","messages":[],"native_error":true});
     let (status, body) = send(
-        byok::router(
-            store.clone(),
-            plugins,
-            Arc::new(fake_provider::FakeProvider::default()),
-            Some(byok::NativeForwarder::new(
-                store.clone(),
-                NetworkClients::new(store.clone()),
-                Duration::from_secs(10),
-                Duration::from_secs(10),
-            )),
-        ),
+        fixture.router.clone(),
         "POST",
         "/byok/v1/chat/completions",
-        Some("secret"),
+        Some(TEST_API_KEY),
         error_request.clone(),
     )
     .await;
@@ -942,7 +1369,243 @@ async fn matching_http_protocols_forward_native_requests_and_responses() {
         "native-rate-limit"
     );
     error_request["model"] = json!("native-model");
-    assert_eq!(receiver.recv().await.unwrap().1, error_request);
-    server.abort();
-    drop(directory);
+    assert_eq!(fixture.requests.recv().await.unwrap().1, error_request);
+}
+
+#[tokio::test]
+async fn native_split_utf8_and_usage_finish_before_the_client_reads_eof() {
+    let mut fixture = native_fixture().await;
+    let raw = concat!(
+        "event: message_start\r\ndata: {\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":7,\"cache_read_input_tokens\":2}}}\r\n\r\n",
+        "data: {\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"你好\"}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"},\"usage\":{\"output_tokens\":4}}\n\n",
+        "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+    );
+    let split = raw.find('你').unwrap() + 1;
+    let body = json!({"model":"messages/native-model", "stream":true,
+        "raw":raw,"split":split,"output_config":{"effort":"high"}});
+    let response = fixture
+        .router
+        .clone()
+        .oneshot(
+            Request::post("/byok/v1/messages")
+                .header(header::CONTENT_TYPE, "application/json")
+                .header(header::AUTHORIZATION, TEST_BEARER)
+                .body(Body::from(body.to_string()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let mut stream = response.into_body().into_data_stream();
+    let mut actual = stream.next().await.unwrap().unwrap().to_vec();
+    assert_eq!(actual, &raw.as_bytes()[..split]);
+    let running = fixture.store.llm_calls(1).await.unwrap().remove(0);
+    assert_eq!(running.status, "running");
+    assert!(running.ttft_ms.is_none());
+    fixture.resume.notify_one();
+    actual.extend_from_slice(&stream.next().await.unwrap().unwrap());
+    assert_eq!(actual, raw.as_bytes());
+    let call = fixture
+        .store
+        .llm_call(&running.call_id)
+        .await
+        .unwrap()
+        .unwrap();
+    assert_eq!(call.status, "completed");
+    assert_eq!(call.finish_reason.as_deref(), Some("length"));
+    assert_eq!(call.reasoning_effort.as_deref(), Some("high"));
+    assert!(call.ttft_ms.is_some());
+    assert_eq!(call.input_tokens, Some(7));
+    assert_eq!(call.cache_read_tokens, Some(2));
+    assert_eq!(call.output_tokens, Some(4));
+    assert_eq!(call.total_tokens, Some(13));
+    assert!(call.estimated_cost_usd.is_some());
+    assert!(fixture.requests.try_recv().is_ok() && fixture.requests.is_empty());
+    assert!(tokio::time::timeout(Duration::from_secs(2), stream.next())
+        .await
+        .expect("native message_stop should not wait for HTTP EOF")
+        .is_none());
+}
+
+#[tokio::test]
+async fn dropping_native_calls_before_headers_or_during_the_body_cancels_once() {
+    for stage in ["headers", "unpolled", "partial"] {
+        let mut fixture = native_fixture().await;
+        let hold_headers = stage == "headers";
+        let partial = stage == "partial";
+        let first = "data: {\"usage\":{\"prompt_tokens\":4}}\n\n";
+        let body = json!({"model":"chat/native-model", "stream":true,
+            "hold_headers":hold_headers,"split":first.len(),"raw":format!("{first}data: [DONE]\n\n")});
+        let request = Request::post("/byok/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .header(header::AUTHORIZATION, TEST_BEARER)
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let task = tokio::spawn(fixture.router.clone().oneshot(request));
+        let timeout = Duration::from_secs(3);
+        tokio::time::timeout(timeout, fixture.requests.recv())
+            .await
+            .unwrap()
+            .unwrap();
+        if hold_headers {
+            task.abort();
+            assert!(task.await.unwrap_err().is_cancelled());
+        } else {
+            let response = task.await.unwrap().unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+            let mut stream = response.into_body().into_data_stream();
+            if partial {
+                assert_eq!(stream.next().await.unwrap().unwrap(), first);
+            }
+            drop(stream);
+        }
+        let call = tokio::time::timeout(timeout, async {
+            loop {
+                let mut calls = fixture.store.llm_calls(10).await.unwrap();
+                assert_eq!(calls.len(), 1);
+                if calls[0].status != "running" {
+                    break calls.pop().unwrap();
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .expect("abandoned native request must not stay running");
+        assert_eq!(call.status, "cancelled");
+        assert!(call.error_message.is_none() && call.estimated_cost_usd.is_none());
+        assert_eq!(call.input_tokens, partial.then_some(4));
+        assert_eq!(call.output_tokens, None);
+        assert_eq!(
+            call.send_state,
+            if hold_headers {
+                SendState::SendStarted
+            } else {
+                SendState::ResponseReceived
+            }
+        );
+        assert!(fixture.requests.is_empty());
+    }
+}
+
+#[tokio::test]
+async fn records_only_the_suppliers_first_valid_response_model_without_rewriting_the_request() {
+    let mut fixture = native_fixture().await;
+    for (group, path, raw) in [
+        ("chat", "chat/completions", concat!(
+            "data: {\"model\":\"org/chat-v2:latest\",\"choices\":[{\"delta\":{\"content\":\"ok\"}}]}\n\n",
+            "data: {\"model\":\"later\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+        )),
+        ("responses", "responses", "data: {\"type\":\"response.completed\",\"response\":{\"model\":\"responses-v3.1\"}}\n\n"),
+        ("messages", "messages", "data: {\"type\":\"message_start\",\"message\":{\"model\":\"messages-2026\"}}\n\ndata: {\"type\":\"message_stop\"}\n\n"),
+        ("chat", "chat/completions", "data: {\"model\":\"private text\",\"choices\":[{\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n"),
+    ] {
+        let (status, body) = send(
+            fixture.router.clone(),
+            "POST",
+            &format!("/byok/v1/{path}"),
+            Some(TEST_API_KEY),
+            json!({"model":format!("{group}/native-model"), "stream":true,"raw":raw}),
+        ).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, raw);
+        assert_eq!(fixture.requests.recv().await.unwrap().1["model"], "native-model");
+    }
+    let calls = fixture.store.llm_calls(10).await.unwrap();
+    assert_eq!(calls.len(), 4);
+    assert!(calls
+        .iter()
+        .all(|call| call.model_id == "native-model" && call.status == "completed"));
+    let mut reported = calls
+        .iter()
+        .map(|call| call.response_model_id.as_deref())
+        .collect::<Vec<_>>();
+    reported.sort_unstable();
+    assert_eq!(
+        reported,
+        [
+            None,
+            Some("messages-2026"),
+            Some("org/chat-v2:latest"),
+            Some("responses-v3.1")
+        ]
+    );
+}
+
+#[tokio::test]
+async fn native_invalid_or_unfinished_replies_are_never_counted_as_success() {
+    let mut fixture = native_fixture().await;
+    let cases = [
+        (
+            "chat",
+            "chat/completions",
+            true,
+            "event: error\ndata: [DONE]\n\n",
+        ),
+        ("chat", "chat/completions", false, "invalid json"),
+        (
+            "chat",
+            "chat/completions",
+            true,
+            "data: {\"choices\":[{\"delta\":{\"content\":\"first\"}}]}\n\n",
+        ),
+        (
+            "chat",
+            "chat/completions",
+            true,
+            "data: bad json\n\ndata: [DONE]\n\n",
+        ),
+        (
+            "responses",
+            "responses",
+            false,
+            r#"{"status":"failed","error":{"message":"private-text"}}"#,
+        ),
+        (
+            "responses",
+            "responses",
+            true,
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"partial\"}\n\n",
+        ),
+        (
+            "responses",
+            "responses",
+            true,
+            "event: error\ndata: {\"message\":\"private-text\"}\n\n",
+        ),
+        (
+            "messages",
+            "messages",
+            true,
+            "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"}}\n\n",
+        ),
+        (
+            "messages",
+            "messages",
+            true,
+            "data: {\"type\":\"message_stop\"}",
+        ),
+    ];
+    for (group, path, stream, raw) in cases {
+        let (status, body) = send(
+            fixture.router.clone(),
+            "POST",
+            &format!("/byok/v1/{path}"),
+            Some(TEST_API_KEY),
+            json!({"model":format!("{group}/native-model"), "stream":stream,"raw":raw}),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(body, raw);
+        assert_eq!(fixture.requests.recv().await.unwrap().1["raw"], raw);
+    }
+    let calls = fixture.store.llm_calls(100).await.unwrap();
+    assert_eq!(calls.len(), cases.len());
+    assert!(fixture.requests.is_empty());
+    for call in calls {
+        assert_eq!(call.status, "error", "{call:?}");
+        assert_eq!(call.send_state, SendState::ResponseReceived);
+        assert_eq!(call.error_kind.as_deref(), Some("provider"));
+        assert!(!call.error_message.unwrap().contains("private-text"));
+        assert!(call.finish_reason.is_none() && call.estimated_cost_usd.is_none());
+    }
 }

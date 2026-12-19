@@ -11,14 +11,20 @@ pub type Result<T, E = Error> = std::result::Result<T, E>;
 pub enum Error {
     #[error("configuration error: {0}")]
     Config(String),
+    #[error("credentials unavailable; check protected storage and access permissions")]
+    CredentialsUnavailable,
     #[error("protocol error: {0}")]
     Protocol(String),
+    #[error("capacity exceeded: {0}")]
+    Capacity(&'static str),
     #[error("provider error: {0}")]
     Provider(String),
     #[error("store error: {0}")]
     Store(String),
     #[error("run was cancelled")]
     Cancelled,
+    #[error("model access revoked, start a new request with an enabled model")]
+    ModelRevoked,
     #[error("run not found: {0}")]
     RunNotFound(String),
     #[error("database error: {0}")]
@@ -30,7 +36,7 @@ pub enum Error {
     )]
     MigrationTimeout { stage: String, timeout_seconds: u64 },
     #[error("http error: {0}")]
-    Http(#[from] reqwest::Error),
+    Http(#[source] reqwest::Error),
     #[error("protobuf decode error: {0}")]
     Decode(#[from] prost::DecodeError),
     #[error("protobuf encode error: {0}")]
@@ -41,6 +47,12 @@ pub enum Error {
     Io(#[from] std::io::Error),
 }
 
+impl From<reqwest::Error> for Error {
+    fn from(error: reqwest::Error) -> Self {
+        Self::Http(error.without_url())
+    }
+}
+
 impl IntoResponse for Error {
     fn into_response(self) -> Response {
         let status = match self {
@@ -48,6 +60,9 @@ impl IntoResponse for Error {
                 StatusCode::BAD_REQUEST
             }
             Self::RunNotFound(_) => StatusCode::NOT_FOUND,
+            Self::ModelRevoked => StatusCode::FORBIDDEN,
+            Self::CredentialsUnavailable => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Capacity(_) => StatusCode::TOO_MANY_REQUESTS,
             Self::Provider(_) | Self::Http(_) => StatusCode::BAD_GATEWAY,
             Self::Cancelled => StatusCode::CONFLICT,
             Self::Store(_)
@@ -61,9 +76,11 @@ impl IntoResponse for Error {
         tracing::warn!(%status, error = %self, "request failed");
         let code = match status {
             StatusCode::BAD_REQUEST => "invalid_argument",
+            StatusCode::FORBIDDEN => "permission_denied",
             StatusCode::NOT_FOUND => "not_found",
+            StatusCode::TOO_MANY_REQUESTS => "resource_exhausted",
             StatusCode::CONFLICT => "aborted",
-            StatusCode::BAD_GATEWAY => "unavailable",
+            StatusCode::BAD_GATEWAY | StatusCode::SERVICE_UNAVAILABLE => "unavailable",
             _ => "internal",
         };
         (

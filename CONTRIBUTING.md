@@ -6,7 +6,7 @@ Issues and pull requests are welcome. Keep each change focused, follow the exist
 
 ## Development
 
-Install Rust stable (and Node.js 22+ when editing `apps/docs`).
+Install Rust stable, Node.js 22+, and the pinned NSH CLI (`0.9.0`, matching `apps/desktop/ext/cursor-byok-native/Cargo.toml`).
 
 ```bash
 make dev-desktop
@@ -20,22 +20,22 @@ make check
 
 ## Dependency updates
 
-Dependabot checks on Mondays at 09:00 Asia/Shanghai. Ordinary patch updates are grouped; ordinary minor and major updates get individual PRs. React, Babel, Tauri, and Protobuf packages are grouped by family at every version level, including major upgrades. SQLx, similar, json5, and auto-launch stay out of the general Rust patch group. Security updates remain enabled and are not included in version-update groups.
+Dependabot checks on Mondays at 09:00 Asia/Shanghai across GitHub Actions, `apps/docs` (npm), the root Cargo workspace (`server/`), and `/apps/desktop/ext/cursor-byok-native` (Cargo). Ordinary patch updates are grouped; ordinary minor and major updates get individual PRs. Protobuf packages (`prost`, `prost-*`, `protoc-bin-vendored*`) are grouped by family at every version level, including major upgrades. `sqlx*` and `json5` stay out of the general root Rust patch group, and `nsh-*` crates in `cursor-byok-native` are excluded from automated bumps so pinned crate versions stay aligned with the pinned NSH CLI version. Security updates remain enabled and are not included in version-update groups.
 
-All updates require passing CI and maintainer review. Patch updates need checks of affected behavior; minor updates need runtime regression checks; major updates also need a migration review. React and React DOM must stay aligned, and Protobuf code generation and runtime versions must remain compatible. Tauri's npm and Cargo groups are separate PRs and must be checked together when their requirements change.
+All updates require passing CI and maintainer review. Patch updates need checks of affected behavior; minor updates need runtime regression checks; major updates also need a migration review. Protobuf code generation and runtime versions must remain compatible, and NSH CLI + `nsh-*` crate upgrades must be updated and verified together.
 
-For sensitive changes, verify Cursor protocol encoding, database behavior, file diffs, preservation of Cursor settings, or desktop startup/relaunch/update behavior as applicable. Check Node.js requirements when upgrading build tools. A green CI run does not replace these checks, and dependency PRs are not automatically merged.
+For sensitive changes, verify Cursor protocol encoding, SQLite migration/storage behavior, preservation of Cursor settings, or NSH desktop startup/tray/shutdown behavior as applicable. Check Node.js requirements when upgrading docs build tools. A green CI run does not replace these checks, and dependency PRs are not automatically merged.
 
-依赖更新按普通补丁、独立版本升级和关联依赖家族组织。所有更新都需要 CI 和维护者审查；涉及协议、数据库、文件差异、Cursor 配置或桌面生命周期时，需补充对应的运行验证。
+依赖更新按普通补丁、独立版本升级和关联依赖家族组织。所有更新都需要 CI 和维护者审查；涉及协议、数据库、Cursor 配置或 NSH 桌面生命周期时，需补充对应的运行验证。
 
 ## Releases
 
-Desktop versions must match in `apps/desktop/Cargo.toml` and the `cursor-byok-desktop` entry in `Cargo.lock`.
+Desktop identity and version live in `apps/desktop/nsh.json`; `server/Cargo.toml` (`cursor-server`) must stay aligned with `Cargo.lock`, and `apps/desktop/ext/cursor-byok-native/Cargo.toml` must stay linked to `../../../../server` with an exact `=nsh-core` pin.
 
-Write the release notes in `.github/release-notes/MAJOR.MINOR.PATCH.md`. The workflow appends the platform download guide before publication.
+Write the release notes in `.github/release-notes/MAJOR.MINOR.PATCH.md` (first line `# Cursor BYOK vMAJOR.MINOR.PATCH`).
 
-Run `node .github/scripts/check-release.mjs`, then validate the desktop build with `cargo build --release --package cursor-byok-desktop`.
+Run `node .github/scripts/check-release.mjs` and `make check` (which runs Rust checks, docs build, and `make check-nsh` / `nsh build`).
 
-The maintainer publishes releases by pushing a matching `vMAJOR.MINOR.PATCH` tag after CI passes on `main`. The release workflow builds all platforms, verifies the updater manifests, and publishes only after every build succeeds. Ordinary commits do not publish releases. To recover an unpublished release after fixing the workflow, run `Release desktop app` manually from `main` with its existing tag. The workflow validates and builds the tag commit without moving it; published versions are rejected.
+The maintainer tags `vMAJOR.MINOR.PATCH` after CI passes on `main`. The `Release desktop app` workflow validates the tag commit on `main`, runs CI, and archives signed macOS (`macos-aarch64`, `macos-x86_64`) build artifacts and offline evidence (Windows x64 is built on a Windows host via `support/release/build-windows.ps1` and signed on Mac). Ordinary commits do not publish releases. To recover an unpublished release after fixing the workflow, run `Release desktop app` manually from `main` with its existing tag; published versions are rejected. OSS publication is run locally by the maintainer (see `RELEASING.md`).
 
-Updater signing uses the repository's `TAURI_SIGNING_PRIVATE_KEY` Actions secret. Its public key must match `tauri.conf.json`. Keep a secure backup of the private key outside Git; changing it breaks updates for installed clients. These signatures are separate from Apple notarization and Windows code signing.
+Updater signing uses a minisign private key (`TAURI_SIGNING_PRIVATE_KEY` in GitHub Actions or a local key file outside Git). Its derived public key must match `updater_pubkey` in `support/release/channel.json`. Keep a secure backup of the private key outside Git; changing it breaks signature verification for existing update manifests. These signatures are separate from Apple notarization and Windows code signing.

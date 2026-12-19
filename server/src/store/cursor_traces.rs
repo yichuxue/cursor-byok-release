@@ -8,6 +8,9 @@ use crate::{
 
 use super::{now_ms, BlobId, Store};
 
+#[cfg(test)]
+mod tests;
+
 #[derive(Clone, Debug)]
 pub(crate) struct BufferedCursorTraceChunk {
     pub(crate) source: String,
@@ -38,10 +41,10 @@ impl Store {
             return Ok(false);
         }
         let _write = self.writes.lock().await;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT OR IGNORE INTO cursor_run_traces(
-                request_id, conversation_id, route, model_id, status, received_at_ms
-             ) VALUES (?, ?, ?, ?, 'running', ?)",
+                request_id, conversation_id, route, model_id, status, received_at_ms, detail_status
+             ) VALUES (?, ?, ?, ?, 'running', ?, 'recording')",
         )
         .bind(request_id)
         .bind(conversation_id)
@@ -50,6 +53,9 @@ impl Store {
         .bind(now_ms())
         .execute(&self.pool)
         .await?;
+        if route == "cursor_official" && inserted.rows_affected() > 0 {
+            self.call_changes.send_replace(());
+        }
         Ok(true)
     }
 
@@ -62,6 +68,93 @@ impl Store {
         .await?)
     }
 
+    #[cfg(test)]
+    pub(crate) async fn mark_cursor_trace_details_incomplete(
+        &self,
+        request_id: &str,
+        reason: &str,
+    ) -> Result<bool> {
+        let _write = self.writes.lock().await;
+        let updated = sqlx::query(
+            "UPDATE cursor_run_traces SET detail_status = 'incomplete',
+                    detail_error = COALESCE(detail_error, ?)
+             WHERE request_id = ?",
+        )
+        .bind(reason)
+        .bind(request_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(updated.rows_affected() > 0)
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn finish_cursor_trace_recording(
+        &self,
+        request_id: &str,
+        error: Option<&str>,
+        detail_error: Option<&str>,
+    ) -> Result<bool> {
+        let _write = self.writes.lock().await;
+        let official = sqlx::query_scalar::<_, String>(
+            "UPDATE cursor_run_traces
+             SET status = ?, finished_at_ms = ?, error_message = ?,
+                 detail_status = CASE WHEN ? IS NOT NULL THEN 'incomplete'
+                                      WHEN detail_status = 'recording' THEN 'complete'
+                                      ELSE detail_status END,
+                 detail_error = COALESCE(detail_error, ?)
+             WHERE request_id = ? RETURNING route",
+        )
+        .bind(if error.is_some() {
+            "error"
+        } else {
+            "completed"
+        })
+        .bind(now_ms())
+        .bind(error)
+        .bind(detail_error)
+        .bind(detail_error)
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        if official.as_deref() == Some("cursor_official") {
+            self.call_changes.send_replace(());
+        }
+        Ok(official.is_some())
+    }
+
+    #[cfg(test)]
+    pub(crate) async fn cursor_trace_request_matches(
+        &self,
+        request_id: &str,
+        sequence: i64,
+        data: &[u8],
+        metadata: &serde_json::Value,
+    ) -> Result<Option<bool>> {
+        let previous = sqlx::query(
+            "SELECT blob_id, metadata_json FROM cursor_run_trace_artifacts
+             WHERE request_id = ? AND artifact_type = 'bidi_request'
+               AND json_extract(metadata_json, '$.append_seqno') = ?
+               AND json_extract(metadata_json, '$.accepted') = 1
+               AND json_extract(metadata_json, '$.route_outcome') = 'local'
+             ORDER BY seq DESC LIMIT 1",
+        )
+        .bind(request_id)
+        .bind(sequence)
+        .fetch_optional(&self.pool)
+        .await?;
+        previous
+            .map(|row| {
+                let blob_id: Vec<u8> = row.try_get("blob_id")?;
+                let previous: serde_json::Value =
+                    serde_json::from_str(row.try_get("metadata_json")?)?;
+                Ok(
+                    blob_id.as_slice() == BlobId::digest(data).as_bytes().as_slice()
+                        && previous == *metadata,
+                )
+            })
+            .transpose()
+    }
+
     pub async fn append_cursor_trace_request(
         &self,
         request_id: &str,
@@ -69,13 +162,13 @@ impl Store {
         source: &str,
         data: &[u8],
         metadata: &serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let metadata_json = serde_json::to_string(metadata)?;
         let blob_id = BlobId::digest(data);
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
-        Self::link_cursor_trace_artifact_tx(
+        Self::put_trace_blob_tx(&mut tx, &blob_id, data).await?;
+        let written = Self::link_cursor_trace_artifact_tx(
             &mut tx,
             request_id,
             artifact_type,
@@ -84,6 +177,10 @@ impl Store {
             &metadata_json,
         )
         .await?;
+        if !written {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         sqlx::query(
             "UPDATE cursor_run_traces
              SET request_bytes = request_bytes + ? WHERE request_id = ?",
@@ -93,7 +190,7 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn append_cursor_trace_artifact(
@@ -103,13 +200,13 @@ impl Store {
         source: &str,
         data: &[u8],
         metadata: &serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let metadata_json = serde_json::to_string(metadata)?;
         let blob_id = BlobId::digest(data);
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::put_blob_tx(&mut tx, &blob_id, data, &[]).await?;
-        Self::link_cursor_trace_artifact_tx(
+        Self::put_trace_blob_tx(&mut tx, &blob_id, data).await?;
+        let written = Self::link_cursor_trace_artifact_tx(
             &mut tx,
             request_id,
             artifact_type,
@@ -118,8 +215,12 @@ impl Store {
             &metadata_json,
         )
         .await?;
+        if !written {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
     pub async fn link_cursor_trace_artifact(
@@ -129,11 +230,11 @@ impl Store {
         source: &str,
         blob_id: &BlobId,
         metadata: &serde_json::Value,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let metadata_json = serde_json::to_string(metadata)?;
         let _write = self.writes.lock().await;
         let mut tx = self.pool.begin_with("BEGIN IMMEDIATE").await?;
-        Self::link_cursor_trace_artifact_tx(
+        let written = Self::link_cursor_trace_artifact_tx(
             &mut tx,
             request_id,
             artifact_type,
@@ -142,7 +243,28 @@ impl Store {
             &metadata_json,
         )
         .await?;
+        if !written {
+            tx.rollback().await?;
+            return Ok(false);
+        }
         tx.commit().await?;
+        Ok(true)
+    }
+
+    async fn put_trace_blob_tx(
+        tx: &mut Transaction<'_, Sqlite>,
+        blob_id: &BlobId,
+        data: &[u8],
+    ) -> Result<()> {
+        sqlx::query(
+            "INSERT INTO blobs(blob_id, data, created_at_ms, trace_only) VALUES (?, ?, ?, 1)
+             ON CONFLICT(blob_id) DO NOTHING",
+        )
+        .bind(blob_id.as_bytes().as_slice())
+        .bind(data)
+        .bind(now_ms())
+        .execute(&mut **tx)
+        .await?;
         Ok(())
     }
 
@@ -153,7 +275,7 @@ impl Store {
         source: &str,
         blob_id: &BlobId,
         metadata_json: &str,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let next: i64 = sqlx::query_scalar(
             "SELECT COALESCE(MAX(seq), -1) + 1
              FROM cursor_run_trace_artifacts WHERE request_id = ?",
@@ -161,10 +283,11 @@ impl Store {
         .bind(request_id)
         .fetch_one(&mut **tx)
         .await?;
-        sqlx::query(
+        let inserted = sqlx::query(
             "INSERT INTO cursor_run_trace_artifacts(
                 request_id, seq, artifact_type, source, blob_id, metadata_json, created_at_ms
-             ) VALUES (?, ?, ?, ?, ?, ?, ?)",
+             ) SELECT ?, ?, ?, ?, ?, ?, ?
+               WHERE EXISTS(SELECT 1 FROM cursor_run_traces WHERE request_id = ?)",
         )
         .bind(request_id)
         .bind(next)
@@ -173,15 +296,16 @@ impl Store {
         .bind(blob_id.as_bytes().as_slice())
         .bind(metadata_json)
         .bind(now_ms())
+        .bind(request_id)
         .execute(&mut **tx)
         .await?;
-        Ok(())
+        Ok(inserted.rows_affected() > 0)
     }
 
-    pub async fn start_cursor_trace_response(&self, request_id: &str, status: u16) -> Result<()> {
+    pub async fn start_cursor_trace_response(&self, request_id: &str, status: u16) -> Result<bool> {
         let now = now_ms();
         let _write = self.writes.lock().await;
-        sqlx::query(
+        let updated = sqlx::query(
             "UPDATE cursor_run_traces
              SET status = 'running', http_status = ?,
                  first_response_at_ms = COALESCE(first_response_at_ms, ?),
@@ -193,7 +317,7 @@ impl Store {
         .bind(request_id)
         .execute(&self.pool)
         .await?;
-        Ok(())
+        Ok(updated.rows_affected() > 0)
     }
 
     pub async fn add_cursor_trace_response_chunk(
@@ -201,7 +325,7 @@ impl Store {
         request_id: &str,
         source: &str,
         data: &[u8],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.add_cursor_trace_response_chunks(
             request_id,
             &[BufferedCursorTraceChunk::new(source, data)],
@@ -213,9 +337,9 @@ impl Store {
         &self,
         request_id: &str,
         chunks: &[BufferedCursorTraceChunk],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if chunks.is_empty() {
-            return Ok(());
+            return self.cursor_trace_exists(request_id).await;
         }
         let response_bytes = chunks.iter().map(|chunk| chunk.data.len()).sum::<usize>();
         let _write = self.writes.lock().await;
@@ -224,8 +348,8 @@ impl Store {
             let metadata_json =
                 serde_json::to_string(&serde_json::json!({"byte_count": chunk.data.len()}))?;
             let blob_id = BlobId::digest(&chunk.data);
-            Self::put_blob_tx(&mut tx, &blob_id, &chunk.data, &[]).await?;
-            Self::link_cursor_trace_artifact_tx(
+            Self::put_trace_blob_tx(&mut tx, &blob_id, &chunk.data).await?;
+            let written = Self::link_cursor_trace_artifact_tx(
                 &mut tx,
                 request_id,
                 "run_sse_chunk",
@@ -234,6 +358,10 @@ impl Store {
                 &metadata_json,
             )
             .await?;
+            if !written {
+                tx.rollback().await?;
+                return Ok(false);
+            }
         }
         sqlx::query(
             "UPDATE cursor_run_traces
@@ -249,15 +377,15 @@ impl Store {
         .execute(&mut *tx)
         .await?;
         tx.commit().await?;
-        Ok(())
+        Ok(true)
     }
 
-    pub async fn finish_cursor_trace(&self, request_id: &str, error: Option<&str>) -> Result<()> {
+    pub async fn finish_cursor_trace(&self, request_id: &str, error: Option<&str>) -> Result<bool> {
         let _write = self.writes.lock().await;
-        sqlx::query(
+        let official = sqlx::query_scalar::<_, String>(
             "UPDATE cursor_run_traces
              SET status = ?, finished_at_ms = ?, error_message = ?
-             WHERE request_id = ?",
+             WHERE request_id = ? RETURNING route",
         )
         .bind(if error.is_some() {
             "error"
@@ -267,23 +395,34 @@ impl Store {
         .bind(now_ms())
         .bind(error)
         .bind(request_id)
-        .execute(&self.pool)
+        .fetch_optional(&self.pool)
         .await?;
-        Ok(())
+        if official.as_deref() == Some("cursor_official") {
+            self.call_changes.send_replace(());
+        }
+        Ok(official.is_some())
     }
 
     pub async fn cursor_trace(&self, request_id: &str) -> Result<Option<CursorRunTraceSummary>> {
-        sqlx::query("SELECT * FROM cursor_run_traces WHERE request_id = ?")
-            .bind(request_id)
-            .fetch_optional(&self.pool)
-            .await?
-            .map(trace_from_row)
-            .transpose()
+        sqlx::query(
+            "SELECT request_id, conversation_id, route, model_id, status, detail_status,
+                    detail_error, request_bytes, response_bytes, response_event_count,
+                    http_status, received_at_ms, first_response_at_ms, finished_at_ms, error_message
+             FROM cursor_run_traces WHERE request_id = ?",
+        )
+        .bind(request_id)
+        .fetch_optional(&self.pool)
+        .await?
+        .map(trace_from_row)
+        .transpose()
     }
 
     pub async fn official_cursor_traces(&self, limit: i64) -> Result<Vec<CursorRunTraceSummary>> {
         let rows = sqlx::query(
-            "SELECT * FROM cursor_run_traces
+            "SELECT request_id, conversation_id, route, model_id, status, detail_status,
+                    detail_error, request_bytes, response_bytes, response_event_count,
+                    http_status, received_at_ms, first_response_at_ms, finished_at_ms, error_message
+             FROM cursor_run_traces
              WHERE route = 'cursor_official'
              ORDER BY received_at_ms DESC LIMIT ?",
         )
@@ -329,6 +468,8 @@ fn trace_from_row(row: sqlx::sqlite::SqliteRow) -> Result<CursorRunTraceSummary>
         route: row.try_get("route")?,
         model_id: row.try_get("model_id")?,
         status: row.try_get("status")?,
+        detail_status: row.try_get("detail_status")?,
+        detail_error: row.try_get("detail_error")?,
         request_bytes: row.try_get("request_bytes")?,
         response_bytes: row.try_get("response_bytes")?,
         response_event_count: row.try_get("response_event_count")?,

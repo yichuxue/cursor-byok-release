@@ -1,82 +1,58 @@
 ---
 title: Frequently Asked Questions
-description: Answers to common Cursor BYOK questions about setup, accounts, models, and TAB completion.
+description: Answers on local CA trust, Cursor takeover, official feature coexistence, Gemini scope, the External API, and troubleshooting.
 icon: Wrench
 ---
 
-## Q: Why does Cursor show “not signed in,” omit the model, or show `An unexpected error occurred` after an upgrade or first setup?
+## Q: Why doesn't Cursor show my custom model or why does it show `An unexpected error occurred` after setup or an upgrade?
 
-**A:** After upgrading Cursor or configuring a model for the first time, Cursor needs to establish a new connection. If you see the following error, run the complete restart sequence instead of continuing in the current conversation:
+**A:** After configuring the local proxy for the first time or upgrading Cursor, existing windows and open conversations do not reload proxy and catalog settings automatically. Check these steps in order:
 
-```text
-An unexpected error occurred. Request ID: 3871795e-2a93-4628-8308-c641047e9e43
-```
+1. In Cursor BYOK under **System settings → Cursor integration**, confirm the status reads **CA trusted**.
+2. Confirm **Cursor takeover** in the bottom status bar is turned on and the card shows **Cursor settings applied**.
+3. Keep Cursor BYOK running (closing the window leaves it running in the system tray), **quit Cursor completely, and restart it**.
+4. **Start a new conversation** in Cursor and explicitly pick your enabled model from the model picker (do not continue an old conversation or select **Auto**).
 
-Complete these steps in order:
+## Q: What is the local CA certificate, and how do I fix “CA untrusted”?
 
-1. Keep Cursor BYOK running.
-2. Quit Cursor completely, confirm the process has stopped, and restart it.
-3. Start a new conversation instead of continuing one opened before setup or the switch.
-4. Select your configured model from the model list.
+**A:** The local CA (certificate authority) is generated and stored solely on your machine so the `127.0.0.1` managed HTTPS proxy can inspect and route Cursor's model requests locally. Its private key never leaves your device.
 
-The same sequence is required after a first-time Cursor upgrade or model setup. Conversations created through Cursor BYOK stay synchronized with official Cursor conversations and can continue with official models.
+Open **System settings → Cursor integration**:
 
-## Q: Do I need to sign in to my own Cursor account?
+1. If the status shows **CA missing** or **CA invalid**, click **Initialize certificate**.
+2. If the status shows **CA untrusted**, click **Select command**, copy the command with `⌘C` (macOS) or `Ctrl+C` (Windows/Linux), run it in your terminal, and click the top refresh button in Cursor BYOK to confirm **CA trusted**.
 
-**A:** No. You can use your own models without a Cursor account. Signing in to any Cursor account is recommended because it provides better access to official plugins, MCP, Skills, codebase indexing, and official models. Switching Cursor accounts does not require quitting Cursor BYOK.
+## Q: Do I need a Cursor account? Do official models, MCP, Skills, codebase indexing, and Tab completion still work?
 
-## Q: Are official Cursor models supported?
+**A:** Yes — everything coexists. You can use custom BYOK models even without an official quota, and signing in to your Cursor account lets you continue using official extensions, MCP, Skills, Cursor's official codebase indexing, official models (such as Auto and Composer), and official Tab code completion. When Cursor takeover is active, requests not targeting your BYOK models pass straight through to Cursor's official upstream.
 
-**A:** Yes. Official Cursor models and your configured local models can coexist. Auto, Composer, and other official models continue to use Cursor's official service, while your configured models are routed through Cursor BYOK.
+## Q: Why does selecting Auto report a quota or account error?
 
-## Q: Why does selecting Auto show a quota or account error?
+**A:** **Auto** always routes through Cursor's official service and models; it never automatically selects your local BYOK channels. When you have no official quota, pick your configured model explicitly from Cursor's model picker.
 
-**A:** Auto uses only official Cursor models and does not automatically use your configured models. If your account has no official quota, select your own model manually from the model list. With official quota, you can switch freely between official and configured models.
+## Q: Why can't I select my Gemini model for Cursor Agent conversations?
 
-## Q: Can I still use Cursor plugins, MCP, Skills, and codebase indexing?
+**A:** Gemini models are advertised with `supports_agent = false` and are not supported for Cursor Agent conversations or subagents. You can use Gemini in three places:
 
-**A:** Yes. Cursor BYOK coexists with Cursor's official service. After signing in to any Cursor account, you can continue using official plugins, MCP, Skills, Auto, and codebase indexing. Codebase indexing uses Cursor's official indexing service, so upgrade Cursor to the latest version.
+- **Local External API (`/byok/v1/*`)**: Supports text and inline static images (PNG, JPEG, WebP); `/byok/v1/chat/completions` also supports function tools and thought signatures, and both Chat and Responses support `json_object` output;
+- **System settings → Git commit messages**: As the dedicated generator for Cursor's native Git commit message button;
+- **Desktop model tests**: To verify text replies, tool calls, and image input.
 
-## Q: Why is the first semantic search slow?
+For Cursor Agent conversations, configure an **OpenAI Chat**, **OpenAI Responses**, or **Anthropic Messages** channel.
 
-**A:** The first semantic search call automatically downloads the embedding model. Later searches use the local model. Keep the network connection available and wait for the initial download to finish.
+## Q: Why do Agent requests fail even though the model test passed?
 
-## Q: Where do I configure TAB completion?
+**A:** A connectivity test verifies a short prompt, a single `byok_probe` tool call, or a synthetic test PNG, whereas full Agent turns send long context, rich tool schemas, and multi-turn histories. Check:
 
-**A:** Go to **System Settings → TAB Settings** in Cursor BYOK and choose one of these modes:
+- Whether the upstream model supports function/tool calling;
+- Whether **Context window** and **Maximum output** under **Models → Limits** fit the upstream model's real limits;
+- Whether the service base URL matches the chosen protocol (Chat vs Responses vs Messages);
+- The HTTP status code, error category, and request parameters under **Request log → Send attempts**.
 
-- **Direct**: connects to the official TAB service for the account signed in to Cursor.
-- **Public service**: connects to a free TAB service run by a third party. It is not guaranteed to be available; switch to Direct if Tab completion stops responding.
-- **Custom**: connects to a TAB completion service that you deployed yourself.
+## Q: How do other local CLI tools or scripts call my configured models?
 
-These TAB completion capabilities all come from Cursor's official service. Custom BYOK models are generally not suitable for code completion and are not used for TAB completion. After changing this setting, restart Cursor and start a new conversation.
+**A:** Go to **System settings → External API**, click **Start…**, choose an optional port (`1024`–`65535`, or leave blank for automatic assignment), and enter a dedicated 32–128 character random access key (letters, digits, `_`, `-`; never use a provider key). Point your local client at `http://127.0.0.1:<port>/byok/v1` with `Authorization: Bearer <key>` to use `/models`, `/chat/completions`, `/responses`, and `/messages`. While enabled, it restarts automatically on app launch and runs independently of **Cursor takeover**.
 
-## Q: Why do Agent requests fail even though the model test passes?
+## Q: What should I attach when reporting an issue?
 
-**A:** The model test verifies basic connectivity only. Agent requests also include longer context, tool definitions, and streaming responses. Check:
-
-- Whether the upstream model supports tool calling.
-- Whether the context window and maximum output tokens fit the model's limits.
-- Whether the model type, request protocol, and server address match.
-- Whether custom headers and extra parameters follow the upstream protocol.
-- The upstream status code and response body shown in **Call history**.
-
-## Q: What is the local CA, and what should I do if initialization fails?
-
-**A:** The local CA (certificate authority) allows Cursor BYOK to inspect HTTPS requests from Cursor. Its files stay on your machine. Go to **Cursor** under **Models** and click **Initialize CA**. When the system asks for authorization, follow the app's terminal instructions to install and trust it, then return to the app and click **I've initialized it — refresh**.
-
-If the status does not update, quit and restart Cursor BYOK completely, then open the page again.
-
-## Q: What should I do if the model connectivity test fails?
-
-**A:** Check the error category:
-
-- **Authentication error**: confirm the API key is valid and the account can access the target model.
-- **Endpoint not found**: confirm the model type, request protocol, and server address match.
-- **Model not found**: use **Fetch Models** to check the model identifiers returned by the upstream.
-- **Invalid parameters**: temporarily remove custom headers and extra parameters, then test again.
-- **Connection timeout**: check your network, system proxy, and upstream service status.
-
-## Q: What information should I include when reporting another issue?
-
-**A:** Send your operating system, Cursor BYOK version, model type, request protocol, redacted server address, error message, and reproduction steps to the maintainer of this software. Never share API keys or other credentials.
+**A:** Open **System settings → Local diagnostics** and click **Save diagnostic report**. It generates a local JSON file containing versions, runtime status, database schema summaries, and 24-hour call/error counts — excluding API keys, bodies, service URLs, model names, and call or session IDs. Review the file before sharing, and never share API keys or database backup files.

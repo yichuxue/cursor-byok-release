@@ -1,41 +1,29 @@
 //! Implements the OpenAI Responses provider adapter.
 use async_stream::try_stream;
 use base64::{engine::general_purpose::STANDARD, Engine};
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::{json, Map, Value};
 
 use crate::{
+    calls::usage::StreamUsage,
     config::ProviderConfig,
     model::{
-        ContentPart, ModelInvocation, ModelLatency, ProjectedContent, ProjectedMessage, Role, Usage,
+        ContentPart, ModelInvocation, ModelLatency, ProjectedContent, ProjectedMessage,
+        ProviderType, Role, Usage,
     },
     Error, Result,
 };
 
 use super::{
     apply_body_allowlist, apply_openai_prompt_cache_key,
-    attempt::{send_once, Attempt},
-    map_sse_error, merge_extra_params, provider_event_error,
-    recorder::recorded_headers,
-    CallRecorder, FinishReason, ModelEvent, Provider, ProviderStream,
+    attempt::{response_events, send_once, Attempt},
+    merge_extra_params,
+    normalize::OpenAiToolIds,
+    provider_event_error, CallRecorder, FinishReason, ModelEvent, OutputRejection, Provider,
+    ProviderStream,
 };
 
-#[derive(Default)]
-struct ResponseToolState {
-    call_id: Option<String>,
-    name: Option<String>,
-    arguments: String,
-    emitted_arguments: usize,
-    started: bool,
-    ended: bool,
-}
-
-enum ResponseToolArguments<'a> {
-    None,
-    Delta(&'a str),
-    Snapshot(&'a str),
-}
+mod output;
 
 pub struct OpenAiResponsesProvider {
     client: reqwest::Client,
@@ -68,6 +56,9 @@ impl Provider for OpenAiResponsesProvider {
         let config = self.config.clone();
         let recorder = self.recorder.clone();
         Box::pin(try_stream! {
+            if let Some(recorder) = &recorder {
+                recorder.preparing_request().await;
+            }
             let ModelInvocation { call_id, request, .. } = invocation;
             let input = responses_input(&request.history)?;
             let mut body = json!({
@@ -85,12 +76,10 @@ impl Provider for OpenAiResponsesProvider {
             merge_extra_params(&mut body, &request.model.extra_params)?;
             apply_openai_prompt_cache_key(&mut body, &request.model.model_id)?;
             apply_body_allowlist(&mut body, config.allowed_body_fields.as_ref())?;
-            let request_headers = recorded_headers(&config, &[("content-type", "application/json")]);
-            if let Some(recorder) = &recorder {
-                recorder.request(request_headers.clone(), &body).await?;
-            }
+            let recorder = recorder.map(|recorder| recorder.with_request_parameters(&body));
             let attempt = send_once(
                 "OpenAI Responses",
+                true,
                 || client.post(&config.request_url)
                     .bearer_auth(&config.api_key).headers(config.custom_headers.clone()).json(&body),
                 &cancellation,
@@ -98,264 +87,58 @@ impl Provider for OpenAiResponsesProvider {
             ).await?;
             let Attempt::Response(response) = attempt else { return };
             yield ModelEvent::Start { model_call_id: call_id };
-            let chunk_recorder = recorder.clone();
-            let chunks = response.bytes_stream()
-                .map(|chunk| chunk.map_err(Error::from))
-                .then(move |chunk| {
-                    let recorder = chunk_recorder.clone();
-                    async move {
-                        let chunk = chunk?;
-                        if let Some(recorder) = recorder { recorder.response_chunk(&chunk).await?; }
-                        Ok::<_, Error>(chunk)
-                    }
-                });
-            let source = chunks.eventsource();
+            let source = response_events(response, recorder.as_ref());
             futures_util::pin_mut!(source);
-            let mut text_open = false;
-            let mut text = String::new();
-            let mut thinking_open = false;
-            let mut tools = std::collections::BTreeMap::<usize, ResponseToolState>::new();
-            let mut reasoning_items = Vec::new();
-            let mut saw_tool = false;
-            let mut saw_completed_item = false;
-            let mut terminal = false;
+            let mut output = output::ResponseOutput::new(&body);
+            let mut usage = StreamUsage::default();
+            let mut rejection = OutputRejection::default();
             loop {
                 let event = tokio::select! {
+                    biased;
                     _ = cancellation.cancelled() => { return; }
                     event = source.next() => event,
                 };
                 let Some(event) = event else { break };
-                let event = event.map_err(|error| map_sse_error("OpenAI Responses", error))?;
+                let event = event?;
                 if event.data == "[DONE]" { break; }
-                let value: Value = serde_json::from_str(&event.data)?;
-                if let Some(error) = provider_event_error("OpenAI Responses", &value) {
+                let value = super::response_object("OpenAI Responses", event.data.as_bytes())?;
+                if let Some(update) = value.pointer("/response/usage").or_else(|| value.get("usage")).filter(|value| value.is_object()) {
+                    usage.observe(recorder.as_ref(), ProviderType::OpenAiResponses, responses_usage(update)).await?;
+                }
+                if let Some(error) = provider_event_error("OpenAI Responses", Some(&event.event), &value) {
                     Err(error)?;
                 }
                 let kind = value.get("type").and_then(Value::as_str).unwrap_or(&event.event);
-                match kind {
-                    "response.output_text.delta" => {
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
-                        if !text_open { text_open = true; yield ModelEvent::TextStart; }
-                        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                            text.push_str(delta);
-                            yield ModelEvent::TextDelta(delta.into());
-                        }
+                let terminal = matches!(kind, "response.completed" | "response.incomplete");
+                if rejection.observe(ProviderType::OpenAiResponses, Some(&event.event), &value) {
+                    if terminal {
+                        rejection.check()?;
                     }
-                    "response.output_text.done" => {
-                        if let Some(final_text) = value.get("text").and_then(Value::as_str) {
-                            for event in reconcile_response_text(&mut text_open, &mut text, final_text) { yield event; }
-                        }
-                        if text_open { text_open = false; yield ModelEvent::TextEnd; }
-                    }
-                    "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
-                        if !thinking_open { thinking_open = true; yield ModelEvent::ThinkingStart; }
-                        if let Some(delta) = value.get("delta").and_then(Value::as_str) { yield ModelEvent::ThinkingDelta(delta.into()); }
-                    }
-                    "response.reasoning_summary_text.done" | "response.reasoning_text.done"
-                        if thinking_open => { thinking_open = false; yield ModelEvent::ThinkingEnd; }
-                    "response.output_item.added" => {
-                        let item = value.get("item").unwrap_or(&Value::Null);
-                        if item.get("type").and_then(Value::as_str) == Some("function_call") {
-                            let index = required_u64(&value, "output_index")? as usize;
-                            saw_tool = true;
-                            for event in update_response_tool(index, item, ResponseToolArguments::None, false, &mut tools)? { yield event; }
-                        }
-                    }
-                    "response.output_item.done" => {
-                        let item = value.get("item").unwrap_or(&Value::Null);
-                        match item.get("type").and_then(Value::as_str) {
-                            Some("reasoning") => {
-                                if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
-                                reasoning_items.push(item.clone());
-                            }
-                            Some("message") => {
-                                saw_completed_item = true;
-                                if let Some(final_text) = response_item_text(item) {
-                                    for event in reconcile_response_text(&mut text_open, &mut text, &final_text) { yield event; }
-                                }
-                                if text_open { text_open = false; yield ModelEvent::TextEnd; }
-                            }
-                            Some("function_call") => {
-                                saw_completed_item = true;
-                                let index = required_u64(&value, "output_index")? as usize;
-                                saw_tool = true;
-                                let arguments = item
-                                    .get("arguments")
-                                    .and_then(Value::as_str)
-                                    .map_or(ResponseToolArguments::None, ResponseToolArguments::Snapshot);
-                                for event in update_response_tool(index, item, arguments, true, &mut tools)? { yield event; }
-                            }
-                            _ => {}
-                        }
-                    }
-                    "response.function_call_arguments.delta" => {
-                        let index = required_u64(&value, "output_index")? as usize;
-                        if let Some(delta) = value.get("delta").and_then(Value::as_str) {
-                            saw_tool = true;
-                            for event in update_response_tool(index, &Value::Null, ResponseToolArguments::Delta(delta), false, &mut tools)? { yield event; }
-                        }
-                    }
-                    "response.function_call_arguments.done" => {
-                        let index = required_u64(&value, "output_index")? as usize;
-                        match value.get("arguments").and_then(Value::as_str) {
-                            Some("") => {
-                                for event in update_response_tool(
-                                    index,
-                                    &Value::Null,
-                                    ResponseToolArguments::None,
-                                    false,
-                                    &mut tools,
-                                )? { yield event; }
-                            }
-                            arguments => {
-                                let arguments = arguments.map_or(
-                                    ResponseToolArguments::None,
-                                    ResponseToolArguments::Snapshot,
-                                );
-                                for event in update_response_tool(index, &Value::Null, arguments, true, &mut tools)? { yield event; }
-                            }
-                        }
-                    }
-                    "response.completed" => {
-                        if let Some(usage) = value.pointer("/response/usage") { yield ModelEvent::Usage(responses_usage(usage)); }
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
-                        if text_open { text_open = false; yield ModelEvent::TextEnd; }
-                        for (index, tool) in tools.iter_mut().filter(|(_, tool)| tool.started && !tool.ended) {
-                            tool.ended = true;
-                            yield ModelEvent::ToolCallEnd { index: *index };
-                        }
-                        if tools.values().any(|tool| !tool.started) {
-                            Err(Error::Provider("OpenAI Responses completed with incomplete tool metadata".into()))?;
-                        }
-                        terminal = true;
-                        if !reasoning_items.is_empty() {
-                            yield ModelEvent::ProviderReplayState(
-                                crate::model::ProviderReplayState {
-                                    provider_kind: "openai_responses".into(),
-                                    value: json!({"items": std::mem::take(&mut reasoning_items)}),
-                                },
-                            );
-                        }
-                        yield ModelEvent::Done(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop });
-                    }
-                    "response.incomplete" => {
-                        if thinking_open { thinking_open = false; yield ModelEvent::ThinkingEnd; }
-                        if text_open { text_open = false; yield ModelEvent::TextEnd; }
-                        for (index, tool) in tools.iter_mut().filter(|(_, tool)| tool.started && !tool.ended) {
-                            tool.ended = true;
-                            yield ModelEvent::ToolCallEnd { index: *index };
-                        }
-                        terminal = true;
-                        yield ModelEvent::Done(FinishReason::Length);
-                    }
-                    _ => {}
+                    continue;
                 }
-            }
-            if !terminal && saw_completed_item {
-                if thinking_open { yield ModelEvent::ThinkingEnd; }
-                if text_open { yield ModelEvent::TextEnd; }
-                if tools.values().any(|tool| !tool.ended) {
-                    Err(Error::Provider("OpenAI Responses stream ended with an incomplete tool call".into()))?;
+                output.check_envelope(&value, terminal)?;
+                if let Some(recorder) = &recorder { recorder.observe_response_model(&value).await; }
+                if terminal {
+                    let incomplete = kind == "response.incomplete" || event.event == "response.incomplete"
+                        || [&value, &value["response"]].into_iter().any(|response| {
+                            response["status"] == "incomplete" || !response["incomplete_details"].is_null()
+                        });
+                    if recorder.as_ref().is_some_and(CallRecorder::requires_explicit_finish)
+                        && (incomplete || value["response"]["status"] != "completed")
+                    {
+                        Err(Error::Provider("OpenAI Responses requires explicit completion".into()))?;
+                    }
+                    let (events, reason) = output.finish(value.get("response").unwrap_or(&value), incomplete)?;
+                    for event in events { yield event; }
+                    if let Some(measured) = usage.snapshot() { yield ModelEvent::Usage(measured); }
+                    yield ModelEvent::Done(reason);
+                    return;
                 }
-                terminal = true;
-                if !reasoning_items.is_empty() {
-                    yield ModelEvent::ProviderReplayState(crate::model::ProviderReplayState {
-                        provider_kind: "openai_responses".into(),
-                        value: json!({"items": std::mem::take(&mut reasoning_items)}),
-                    });
-                }
-                yield ModelEvent::Done(if saw_tool { FinishReason::ToolUse } else { FinishReason::Stop });
+                for event in output.observe(kind, &value)? { yield event; }
             }
-            if !terminal {
-                Err(Error::Provider("OpenAI Responses stream ended without response.completed or response.incomplete".into()))?;
-            }
+            Err(Error::Provider("OpenAI Responses stream ended without response.completed or response.incomplete".into()))?;
         })
     }
-}
-
-fn response_item_text(item: &Value) -> Option<String> {
-    let text = item
-        .get("content")?
-        .as_array()?
-        .iter()
-        .filter(|part| part.get("type").and_then(Value::as_str) == Some("output_text"))
-        .filter_map(|part| part.get("text").and_then(Value::as_str))
-        .collect::<String>();
-    Some(text)
-}
-
-fn reconcile_response_text(
-    open: &mut bool,
-    streamed: &mut String,
-    final_text: &str,
-) -> Vec<ModelEvent> {
-    let mut events = Vec::new();
-    if final_text.starts_with(streamed.as_str()) && final_text.len() > streamed.len() {
-        if !*open {
-            *open = true;
-            events.push(ModelEvent::TextStart);
-        }
-        let suffix = &final_text[streamed.len()..];
-        streamed.push_str(suffix);
-        events.push(ModelEvent::TextDelta(suffix.into()));
-    }
-    events
-}
-
-fn update_response_tool(
-    index: usize,
-    item: &Value,
-    arguments: ResponseToolArguments<'_>,
-    done: bool,
-    tools: &mut std::collections::BTreeMap<usize, ResponseToolState>,
-) -> Result<Vec<ModelEvent>> {
-    let tool = tools.entry(index).or_default();
-    if let Some(call_id) = item.get("call_id").and_then(Value::as_str) {
-        tool.call_id.get_or_insert_with(|| call_id.into());
-    }
-    if let Some(name) = item.get("name").and_then(Value::as_str) {
-        tool.name.get_or_insert_with(|| name.into());
-    }
-    match arguments {
-        ResponseToolArguments::None => {}
-        ResponseToolArguments::Delta(delta) => tool.arguments.push_str(delta),
-        ResponseToolArguments::Snapshot(snapshot) if snapshot == tool.arguments => {}
-        ResponseToolArguments::Snapshot(snapshot) if snapshot.starts_with(&tool.arguments) => {
-            tool.arguments.push_str(&snapshot[tool.arguments.len()..]);
-        }
-        ResponseToolArguments::Snapshot(_) => {
-            return Err(Error::Provider(
-                "OpenAI Responses final tool arguments do not match streamed arguments".into(),
-            ));
-        }
-    }
-
-    let mut events = Vec::new();
-    if !tool.started {
-        if let (Some(call_id), Some(name)) = (&tool.call_id, &tool.name) {
-            tool.started = true;
-            events.push(ModelEvent::ToolCallStart {
-                index,
-                call_id: call_id.clone(),
-                name: name.clone(),
-            });
-        }
-    }
-    if tool.started && tool.emitted_arguments < tool.arguments.len() {
-        let delta = tool.arguments[tool.emitted_arguments..].to_string();
-        tool.emitted_arguments = tool.arguments.len();
-        events.push(ModelEvent::ToolCallArgumentsDelta { index, delta });
-    }
-    if done && !tool.ended {
-        if !tool.started {
-            return Err(Error::Provider(
-                "OpenAI Responses function call is missing call_id or name".into(),
-            ));
-        }
-        tool.ended = true;
-        events.push(ModelEvent::ToolCallEnd { index });
-    }
-    Ok(events)
 }
 
 fn apply_model(
@@ -384,6 +167,7 @@ fn apply_model(
 }
 
 fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
+    let mut ids = OpenAiToolIds::default();
     let mut input = Vec::new();
     for message in messages {
         match &message.content {
@@ -398,7 +182,7 @@ fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
                 };
                 input.push(json!({
                     "type": "function_call_output",
-                    "call_id": result.call_id,
+                    "call_id": ids.encode(&result.call_id)?,
                     "output": output,
                 }));
             }
@@ -430,7 +214,7 @@ fn responses_input(messages: &[ProjectedMessage]) -> Result<Vec<Value>> {
                 for call in calls {
                     input.push(json!({
                         "type": "function_call",
-                        "call_id": call.call_id,
+                        "call_id": ids.encode(&call.call_id)?,
                         "name": call.name,
                         "arguments": serde_json::to_string(&call.arguments)?,
                     }));
@@ -515,13 +299,6 @@ fn role_name(role: &Role) -> &'static str {
     }
 }
 
-fn required_u64(value: &Value, name: &str) -> Result<u64> {
-    value
-        .get(name)
-        .and_then(Value::as_u64)
-        .ok_or_else(|| Error::Provider(format!("OpenAI Responses event is missing {name}")))
-}
-
 pub(crate) fn responses_usage(value: &Value) -> Usage {
     let input_tokens = value.get("input_tokens").and_then(Value::as_u64);
     Usage {
@@ -542,7 +319,47 @@ pub(crate) fn responses_usage(value: &Value) -> Usage {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::model::ProviderReplayState;
+    use crate::model::{ProviderReplayState, ToolCallContent, ToolResultContent};
+
+    #[test]
+    fn responses_shorten_only_the_wire_id_and_pair_both_sides() {
+        let original = "call_".repeat(18);
+        let history = [
+            ProjectedMessage {
+                message_id: "request".into(),
+                role: Role::Assistant,
+                content: ProjectedContent::Assistant {
+                    text: String::new(),
+                    thinking: String::new(),
+                    replay_state: None,
+                    calls: vec![ToolCallContent {
+                        index: 0,
+                        call_id: original.clone(),
+                        name: "preview".into(),
+                        arguments: json!({}),
+                    }],
+                },
+            },
+            ProjectedMessage {
+                message_id: "result".into(),
+                role: Role::Tool,
+                content: ProjectedContent::ToolResult(ToolResultContent {
+                    call_id: original.clone(),
+                    name: "preview".into(),
+                    content: "output".into(),
+                    is_error: false,
+                    image: None,
+                    provider_parts: Vec::new(),
+                }),
+            },
+        ];
+        let input = responses_input(&history).unwrap();
+        let expected = OpenAiToolIds::default().encode(&original).unwrap();
+        assert_eq!(input[0]["call_id"], expected);
+        assert_eq!(input[1]["call_id"], expected);
+        assert_eq!(input[1]["output"], "output");
+        assert_eq!(input, responses_input(&history).unwrap());
+    }
 
     #[test]
     fn reasoning_replay_projects_response_items_to_valid_input_items() {

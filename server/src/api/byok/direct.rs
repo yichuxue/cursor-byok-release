@@ -8,20 +8,60 @@ use axum::{
     response::Response,
 };
 use bytes::Bytes;
-use eventsource_stream::Eventsource;
 use futures_util::StreamExt;
 use serde_json::Value;
-use tokio_stream::wrappers::ReceiverStream;
+use tokio_util::sync::CancellationToken;
 
 use crate::{
-    model::{ModelConfig, NewLlmCall, Usage},
+    calls::external::{self, NativeOutcome},
+    model::ModelConfig,
     network::NetworkClients,
-    provider::{custom_headers, CallRecorder, FinishReason},
-    store::Store,
+    provider::{
+        bounded_response, custom_headers, is_failure_event, is_json_response, reported_usage,
+        response_media_type, CallRecorder, CallScope, FinishReason, NativeSse,
+    },
+    store::{ModelBinding, Store},
     Error, Result,
 };
 
 use super::protocol::Protocol;
+
+enum NativeFrame<'frame> {
+    Json,
+    Problem,
+    Event(&'frame str),
+}
+
+async fn observe_events(
+    events: &mut NativeSse,
+    chunk: Option<&[u8]>,
+    protocol: Protocol,
+    recorder: &CallRecorder,
+    outcome: &mut NativeOutcome,
+) -> Result<()> {
+    let mut bytes = chunk.unwrap_or_default();
+    while !recorder.is_finished() {
+        let Some(event) = events.next(&mut bytes, chunk.is_none()).await? else {
+            break;
+        };
+        if matches!(protocol, Protocol::Chat)
+            && event.data == "[DONE]"
+            && matches!(event.event.as_str(), "" | "message")
+        {
+            outcome.complete(recorder).await?;
+        } else {
+            observe_json(
+                protocol,
+                recorder,
+                outcome,
+                NativeFrame::Event(&event.event),
+                event.data.as_bytes(),
+            )
+            .await?;
+        }
+    }
+    Ok(())
+}
 
 #[derive(Clone)]
 pub struct NativeForwarder {
@@ -51,203 +91,214 @@ impl NativeForwarder {
         protocol: Protocol,
         incoming_headers: &HeaderMap,
         mut body: Value,
-        model: &ModelConfig,
+        binding: &ModelBinding,
+        shutdown: CancellationToken,
     ) -> Result<Response> {
-        let call_id = format!("external-api:{}", uuid::Uuid::new_v4());
+        let model = &binding.config;
         let request_url = model.request_url()?;
-        let new_call = NewLlmCall {
-            call_id: call_id.clone(),
-            run_id: call_id.clone(),
-            conversation_id: call_id.clone(),
-            provider_call_index: 0,
-            model_hash: model.model_hash.clone(),
-            provider_type: model.provider_type(),
-            provider_url: request_url.clone(),
-            request_type: model.provider_type(),
-            request_url: request_url.clone(),
-            model_id: model.model_id.clone(),
-            display_name: model.display_name.clone(),
-            reasoning_effort: model.reasoning_effort.clone(),
-            fast: false,
-            message_count: body
-                .get("messages")
-                .or_else(|| body.get("input"))
-                .and_then(Value::as_array)
-                .map_or(1, Vec::len),
-            tool_count: body
-                .get("tools")
-                .and_then(Value::as_array)
-                .map_or(0, Vec::len),
-            detailed: false,
-        };
         body["model"] = Value::String(model.model_id.clone());
-        let mut upstream_headers = HeaderMap::new();
-        for (name, value) in incoming_headers {
-            if !matches!(
-                name.as_str(),
-                "authorization"
-                    | "x-api-key"
-                    | "host"
-                    | "content-length"
-                    | "content-type"
-                    | "connection"
-                    | "transfer-encoding"
-                    | "accept-encoding"
-                    | "cookie"
-                    | "proxy-authorization"
-                    | "proxy-authenticate"
-                    | "te"
-                    | "trailer"
-                    | "upgrade"
-            ) {
-                upstream_headers.append(name, value.clone());
-            }
-        }
-        if model.custom_headers_enabled {
-            upstream_headers.extend(custom_headers(&model.custom_headers, &call_id)?);
-        }
-        match protocol {
-            Protocol::Messages => {
-                upstream_headers.insert(
-                    "x-api-key",
-                    model.api_key.parse().map_err(|error| {
-                        Error::Config(format!("invalid API key header: {error}"))
-                    })?,
-                );
-                if !upstream_headers.contains_key("anthropic-version") {
-                    upstream_headers.insert("anthropic-version", "2023-06-01".parse().unwrap());
-                }
-            }
-            Protocol::Chat | Protocol::Responses => {
-                upstream_headers.insert(
-                    header::AUTHORIZATION,
-                    format!("Bearer {}", model.api_key)
-                        .parse()
-                        .map_err(|error| {
-                            Error::Config(format!("invalid API key header: {error}"))
-                        })?,
-                );
-            }
-        }
-        let logged_headers = upstream_headers
-            .iter()
-            .filter(|(name, _)| !crate::model::is_sensitive_header(name.as_str()))
-            .filter_map(|(name, value)| {
-                value
-                    .to_str()
-                    .ok()
-                    .map(|value| (name.as_str().to_owned(), Value::String(value.to_owned())))
-            })
-            .collect::<serde_json::Map<_, _>>();
-        let client = self.clients.provider_client(self.request_timeout).await?;
-        let recorder = CallRecorder::start(self.store.clone(), new_call).await?;
-        recorder
-            .request(Value::Object(logged_headers), &body)
+        let (new_call, parameters) = external::native(model, &request_url, &body);
+        let call_id = new_call.call_id.clone();
+        let guard = CallScope::default();
+        let (recorder, api_key) = guard
+            .start_model(&self.store, new_call, binding, &shutdown)
             .await?;
-        let response = match client
-            .post(&request_url)
-            .headers(upstream_headers)
-            .json(&body)
-            .send()
-            .await
-        {
+        let recorder = recorder.with_parameters(parameters);
+        let send = async {
+            let headers = upstream_headers(protocol, incoming_headers, model, &api_key, &call_id)?;
+            let client = self.clients.provider_client(self.request_timeout).await?;
+            let request = client.post(&request_url).headers(headers).json(&body);
+            CallRecorder::send_request(request, Some(&recorder)).await
+        };
+        let result = tokio::select! {
+            biased;
+            _ = shutdown.cancelled() => Err(Error::Cancelled),
+            error = recorder.revocation() => Err(error),
+            result = send => result,
+        };
+        let response = match result {
             Ok(response) => response,
             Err(error) => {
-                let error = Error::Http(error);
                 recorder.failed(&error).await?;
                 return Err(error);
             }
         };
         let status = response.status();
-        recorder.response_headers(status.as_u16()).await?;
         let headers = response.headers().clone();
-        let stream = body.get("stream").and_then(Value::as_bool).unwrap_or(false);
-        if stream && status.is_success() {
-            Ok(self.stream_response(protocol, response, recorder, status, &headers))
-        } else {
-            let bytes = match response.bytes().await {
+        if body["stream"] != true || !status.is_success() || is_json_response(&response) {
+            let frame = if response_media_type(&response)
+                .is_some_and(|media| media.eq_ignore_ascii_case("application/problem+json"))
+            {
+                NativeFrame::Problem
+            } else {
+                NativeFrame::Json
+            };
+            let bytes = match tokio::select! {
+                biased;
+                _ = shutdown.cancelled() => {
+                    recorder.cancelled().await?;
+                    return Err(Error::Cancelled);
+                }
+                error = recorder.revocation() => Err(error),
+                result = bounded_response(response, Some(&recorder)) => result,
+            } {
                 Ok(bytes) => bytes,
                 Err(error) => {
-                    let error = Error::Http(error);
                     recorder.failed(&error).await?;
                     return Err(error);
                 }
             };
-            recorder.response_chunk(&bytes).await?;
             if status.is_success() {
-                if let Ok(value) = serde_json::from_slice::<Value>(&bytes) {
-                    let summary = NativeSummary::from_value(protocol, &value);
-                    if let Some(usage) = summary.usage {
-                        recorder.usage(usage).await?;
-                    }
-                    if let Some(message) = summary.failure {
-                        recorder.failed(&Error::Provider(message)).await?;
-                    } else {
-                        recorder
-                            .completed(summary.finish.unwrap_or(FinishReason::Stop))
-                            .await?;
-                    }
-                } else {
-                    recorder.completed(FinishReason::Stop).await?;
-                }
+                observe_json(
+                    protocol,
+                    &recorder,
+                    &mut NativeOutcome::default(),
+                    frame,
+                    &bytes,
+                )
+                .await?;
+                NativeOutcome::eof(&recorder).await?;
             } else {
                 recorder
                     .failed(&Error::Provider(format!("upstream returned {status}")))
                     .await?;
             }
-            Ok(build_response(status, &headers, Body::from(bytes)))
+            return Ok(build_response(status, &headers, Body::from(bytes)));
         }
-    }
 
-    fn stream_response(
-        &self,
-        protocol: Protocol,
-        response: reqwest::Response,
-        recorder: CallRecorder,
-        status: StatusCode,
-        headers: &HeaderMap,
-    ) -> Response {
+        let request_timeout = self.request_timeout;
         let idle_timeout = self.stream_idle_timeout;
         let output = try_stream! {
-            let _cancel = recorder.cancel_on_drop();
-            let (sender, receiver) = tokio::sync::mpsc::channel::<Bytes>(8);
-            let observer = tokio::spawn(observe_events(protocol, receiver));
+            let scope = guard;
+            let mut outcome = NativeOutcome::default();
             let mut upstream = response.bytes_stream();
-            loop {
-                let next = tokio::time::timeout(idle_timeout, upstream.next()).await;
-                let chunk = match next {
-                    Ok(Some(Ok(chunk))) => chunk,
-                    Ok(None) => break,
-                    Ok(Some(Err(error))) => {
-                        let error = Error::Http(error);
-                        recorder.failed(&error).await?;
-                        Err::<Bytes, Error>(error)?
+            let mut events = NativeSse::default();
+            enum StreamStep {
+                Shutdown,
+                Revoked(Error),
+                Next(
+                    std::result::Result<
+                        Option<std::result::Result<Bytes, reqwest::Error>>,
+                        tokio::time::error::Elapsed,
+                    >,
+                ),
+            }
+            while !recorder.is_finished() {
+                let next = match tokio::select! {
+                    biased;
+                    _ = shutdown.cancelled() => StreamStep::Shutdown,
+                    error = recorder.revocation() => StreamStep::Revoked(error),
+                    result = tokio::time::timeout(idle_timeout, upstream.next()) => StreamStep::Next(result),
+                } {
+                    StreamStep::Shutdown => {
+                        recorder.cancelled().await?;
+                        return;
                     }
-                    Err(_) => {
-                        let error = Error::Provider("native upstream stream idle timeout".into());
-                        recorder.failed(&error).await?;
-                        Err::<Bytes, Error>(error)?
+                    StreamStep::Revoked(error) => {
+                        let _ = recorder.failed(&error).await;
+                        if !matches!(error, Error::Cancelled) {
+                            Err::<(), Error>(error)?;
+                        }
+                        return;
                     }
+                    StreamStep::Next(result) => result,
                 };
-                recorder.response_chunk(&chunk).await?;
-                let _ = sender.send(chunk.clone()).await;
+                let chunk = match next {
+                    Ok(Some(Ok(chunk))) => Some(chunk),
+                    Ok(None) => None,
+                    Ok(Some(Err(error))) if error.is_timeout() => {
+                        fail_timeout(&scope, "request", request_timeout).await?
+                    }
+                    Ok(Some(Err(error))) => {
+                        let error = Error::Http(error.without_url());
+                        recorder.failed(&error).await?;
+                        Err::<Option<Bytes>, Error>(error)?
+                    }
+                    Err(_) => fail_timeout(&scope, "stream idle", idle_timeout).await?,
+                };
+                if let Some(bytes) = &chunk {
+                    if bytes.is_empty() { continue; }
+                    recorder.response_chunk(bytes).await?;
+                }
+                if let Err(error) = observe_events(&mut events, chunk.as_deref(), protocol, &recorder, &mut outcome).await {
+                    let _ = recorder.failed(&error).await;
+                    Err::<(), Error>(error)?;
+                }
+                let Some(chunk) = chunk else { break };
                 yield chunk;
             }
-            drop(sender);
-            if let Ok(summary) = observer.await {
-                if let Some(usage) = summary.usage { recorder.usage(usage).await?; }
-                if let Some(message) = summary.failure {
-                    recorder.failed(&Error::Provider(message)).await?;
-                } else {
-                    recorder.completed(summary.finish.unwrap_or(FinishReason::Stop)).await?;
-                }
-            } else {
-                recorder.completed(FinishReason::Stop).await?;
-            }
+            NativeOutcome::eof(&recorder).await?;
         };
         let output = output.map(|result: Result<Bytes>| result);
-        build_response(status, headers, Body::from_stream(output))
+        Ok(build_response(status, &headers, Body::from_stream(output)))
     }
+}
+
+async fn fail_timeout(
+    scope: &CallScope,
+    boundary: &str,
+    timeout: Duration,
+) -> Result<Option<Bytes>> {
+    let error = Error::Provider(format!(
+        "native upstream {boundary} timeout after {} ms",
+        timeout.as_millis()
+    ));
+    scope.fail("timeout", &error.to_string()).await?;
+    Err(error)
+}
+
+fn upstream_headers(
+    protocol: Protocol,
+    incoming_headers: &HeaderMap,
+    model: &ModelConfig,
+    api_key: &str,
+    call_id: &str,
+) -> Result<HeaderMap> {
+    let mut upstream_headers = HeaderMap::new();
+    for (name, value) in incoming_headers {
+        if !crate::model::is_sensitive_header(name.as_str())
+            && !matches!(
+                name.as_str(),
+                "host"
+                    | "content-length"
+                    | "content-type"
+                    | "connection"
+                    | "transfer-encoding"
+                    | "accept-encoding"
+                    | "proxy-authenticate"
+                    | "te"
+                    | "trailer"
+                    | "upgrade"
+            )
+        {
+            upstream_headers.append(name, value.clone());
+        }
+    }
+    if model.custom_headers_enabled {
+        upstream_headers.extend(custom_headers(&model.custom_headers, call_id)?);
+    }
+    let (name, value) = match protocol {
+        Protocol::Messages => {
+            if !upstream_headers.contains_key("anthropic-version") {
+                upstream_headers.insert(
+                    "anthropic-version",
+                    header::HeaderValue::from_static("2023-06-01"),
+                );
+            }
+            (
+                header::HeaderName::from_static("x-api-key"),
+                header::HeaderValue::from_str(api_key),
+            )
+        }
+        Protocol::Chat | Protocol::Responses => (
+            header::AUTHORIZATION,
+            header::HeaderValue::from_str(&format!("Bearer {api_key}")),
+        ),
+    };
+    let mut value = value.map_err(|_| Error::CredentialsUnavailable)?;
+    value.set_sensitive(true);
+    upstream_headers.insert(name, value);
+    Ok(upstream_headers)
 }
 
 fn build_response(status: StatusCode, headers: &HeaderMap, body: Body) -> Response {
@@ -264,116 +315,145 @@ fn build_response(status: StatusCode, headers: &HeaderMap, body: Body) -> Respon
     response
 }
 
-#[derive(Default)]
-struct NativeSummary {
-    usage: Option<Usage>,
-    finish: Option<FinishReason>,
-    failure: Option<String>,
+async fn observe_json(
+    protocol: Protocol,
+    recorder: &CallRecorder,
+    outcome: &mut NativeOutcome,
+    frame: NativeFrame<'_>,
+    bytes: &[u8],
+) -> Result<()> {
+    let event = match frame {
+        NativeFrame::Event(name) => Some(name),
+        NativeFrame::Json | NativeFrame::Problem => None,
+    };
+    let value = serde_json::from_slice::<Value>(bytes).unwrap_or_default();
+    if let Some(usage) = reported_usage(protocol.provider_type(), &value) {
+        outcome
+            .usage(recorder, protocol.provider_type(), usage)
+            .await?;
+    }
+    let failure = if !value.is_object() {
+        Some("invalid native upstream JSON")
+    } else if matches!(frame, NativeFrame::Problem) || is_failure_event(event, &value) {
+        Some("native upstream returned an error")
+    } else {
+        None
+    };
+    if let Some(message) = failure {
+        if event.is_none() {
+            recorder.response_size(bytes.len()).await?;
+        }
+        return NativeOutcome::fail(recorder, message).await;
+    }
+    let rejected = outcome
+        .rejection
+        .observe(protocol.provider_type(), event, &value);
+    let terminal =
+        observe_finish(protocol, outcome, event, &value) || (rejected && event.is_none());
+    let accepted = !rejected && (event.is_some() || terminal);
+    if event.is_none() {
+        if accepted {
+            recorder.response_chunk(bytes).await?;
+        } else {
+            recorder.response_size(bytes.len()).await?;
+        }
+    }
+    if accepted {
+        recorder.observe_response_model(&value).await;
+        outcome
+            .text(recorder, text::first(protocol, event, &value))
+            .await?;
+    }
+    if terminal {
+        outcome.complete(recorder).await?;
+    }
+    Ok(())
 }
 
-impl NativeSummary {
-    fn from_value(protocol: Protocol, value: &Value) -> Self {
-        let mut summary = Self::default();
-        summary.observe(protocol, value);
-        summary
-    }
-
-    fn observe(&mut self, protocol: Protocol, value: &Value) {
-        if matches!(
-            value.get("type").and_then(Value::as_str),
-            Some("error" | "response.failed")
-        ) || value.get("error").is_some_and(|error| !error.is_null())
-        {
-            self.failure = Some(
-                value
-                    .pointer("/error/message")
-                    .or_else(|| value.pointer("/response/error/message"))
-                    .or_else(|| value.get("message"))
-                    .and_then(Value::as_str)
-                    .unwrap_or("upstream error event")
-                    .to_owned(),
-            );
+fn observe_finish(
+    protocol: Protocol,
+    outcome: &mut NativeOutcome,
+    event: Option<&str>,
+    value: &Value,
+) -> bool {
+    let kind = value["type"].as_str().or(event);
+    match protocol {
+        Protocol::Chat => {
+            let Some(choices) = value["choices"].as_array() else {
+                return false;
+            };
+            let mut terminal = event.is_none() && !choices.is_empty();
+            for choice in choices {
+                let reason = choice["finish_reason"].as_str();
+                terminal &= reason.is_some_and(|reason| !reason.is_empty());
+                let has_tool = ["delta", "message"].into_iter().any(|field| {
+                    let message = &choice[field];
+                    message["tool_calls"]
+                        .as_array()
+                        .is_some_and(|tools| !tools.is_empty())
+                        || message["function_call"].is_object()
+                });
+                observe_reason(outcome, reason, has_tool);
+            }
+            terminal
         }
-        let usage = match protocol {
-            Protocol::Chat => value.get("usage"),
-            Protocol::Responses => value
-                .pointer("/response/usage")
-                .or_else(|| value.get("usage")),
-            Protocol::Messages => value
-                .pointer("/message/usage")
-                .or_else(|| value.get("usage")),
-        }
-        .filter(|usage| !usage.is_null())
-        .map(|usage| crate::provider::native_usage(protocol.provider_type(), usage));
-        if let Some(usage) = usage {
-            let current = self.usage.get_or_insert_default();
-            for (target, incoming) in [
-                (&mut current.input_tokens, usage.input_tokens),
-                (
-                    &mut current.context_input_tokens,
-                    usage.context_input_tokens,
-                ),
-                (&mut current.output_tokens, usage.output_tokens),
-                (&mut current.total_tokens, usage.total_tokens),
-                (&mut current.cache_read_tokens, usage.cache_read_tokens),
-                (&mut current.cache_write_tokens, usage.cache_write_tokens),
-                (&mut current.reasoning_tokens, usage.reasoning_tokens),
-            ] {
-                if incoming.is_some() {
-                    *target = incoming;
-                }
+        Protocol::Messages => {
+            let reason = value["delta"]["stop_reason"]
+                .as_str()
+                .or_else(|| value["stop_reason"].as_str());
+            let has_tool = value["content_block"]["type"] == "tool_use"
+                || value["content"]
+                    .as_array()
+                    .is_some_and(|items| items.iter().any(|item| item["type"] == "tool_use"));
+            observe_reason(outcome, reason, has_tool);
+            if event.is_some() {
+                kind == Some("message_stop")
+            } else {
+                reason.is_some_and(|reason| !reason.is_empty())
             }
         }
-        let reason = match protocol {
-            Protocol::Chat => value
-                .pointer("/choices/0/finish_reason")
-                .and_then(Value::as_str),
-            Protocol::Responses => value
-                .pointer("/response/incomplete_details/reason")
-                .and_then(Value::as_str),
-            Protocol::Messages => value
-                .pointer("/delta/stop_reason")
-                .or_else(|| value.get("stop_reason"))
-                .and_then(Value::as_str),
-        };
-        self.finish = match reason {
-            Some("tool_calls" | "tool_use") => Some(FinishReason::ToolUse),
-            Some("length" | "max_tokens" | "max_output_tokens") => Some(FinishReason::Length),
-            Some(_) => Some(FinishReason::Stop),
-            None => self.finish,
-        };
-        if matches!(protocol, Protocol::Responses)
-            && (value.pointer("/item/type").and_then(Value::as_str) == Some("function_call")
-                || value
-                    .pointer("/response/output")
-                    .and_then(Value::as_array)
-                    .is_some_and(|items| {
-                        items.iter().any(|item| {
-                            item.get("type").and_then(Value::as_str) == Some("function_call")
-                        })
-                    }))
-        {
-            self.finish = Some(FinishReason::ToolUse);
+        Protocol::Responses => {
+            let response = value.get("response").unwrap_or(value);
+            let status = response["status"]
+                .as_str()
+                .or_else(|| value["status"].as_str());
+            let incomplete =
+                kind == Some("response.incomplete") || event == Some("response.incomplete");
+            if incomplete || status == Some("incomplete") {
+                outcome.finish = Some(FinishReason::Length);
+            } else {
+                let has_tool = value["item"]["type"] == "function_call"
+                    || response["output"].as_array().is_some_and(|items| {
+                        items.iter().any(|item| item["type"] == "function_call")
+                    });
+                observe_reason(
+                    outcome,
+                    response["incomplete_details"]["reason"].as_str(),
+                    has_tool,
+                );
+            }
+            if event.is_some() {
+                incomplete || kind == Some("response.completed")
+            } else {
+                matches!(status, Some("completed" | "incomplete"))
+            }
         }
     }
 }
 
-async fn observe_events(
-    protocol: Protocol,
-    receiver: tokio::sync::mpsc::Receiver<Bytes>,
-) -> NativeSummary {
-    let source = ReceiverStream::new(receiver)
-        .map(Ok::<_, Error>)
-        .eventsource();
-    futures_util::pin_mut!(source);
-    let mut summary = NativeSummary::default();
-    while let Some(event) = source.next().await {
-        let Ok(event) = event else {
-            break;
-        };
-        if let Ok(value) = serde_json::from_str::<Value>(&event.data) {
-            summary.observe(protocol, &value);
-        }
+fn observe_reason(outcome: &mut NativeOutcome, reason: Option<&str>, has_tool: bool) {
+    if matches!(
+        reason,
+        Some("length" | "max_tokens" | "max_output_tokens" | "model_context_window_exceeded")
+    ) {
+        outcome.finish = Some(FinishReason::Length);
+    } else if outcome.finish.is_none()
+        && (has_tool || matches!(reason, Some("tool_calls" | "tool_use" | "function_call")))
+    {
+        outcome.finish = Some(FinishReason::ToolUse);
     }
-    summary
 }
+
+mod text;
+#[cfg(test)]
+mod timeout;

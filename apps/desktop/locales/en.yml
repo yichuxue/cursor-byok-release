@@ -1,0 +1,669 @@
+setup:
+  add: Add your first model
+  addHint: Add a channel for your provider, then fetch its models or enter a model ID. Saving does not send a test request.
+  enable: Choose a model to use
+  enableHint: Edit an existing channel, select a model, then save. You can test the model without making it the default.
+  enableAction: Manage channels
+  key: Add channel API key
+  keyHint: Edit the model’s channel and enter an API key before testing.
+  choose: Select Test next to a model, then check the provider before you send. No default is required.
+  test: Try a model
+  testHint: Choose a saved model and review the test request. Nothing is sent until you confirm. Your provider may charge for the test.
+  testAction: Review model test
+  scope: Test a text reply, a tool call or image input. Tests check the provider connection directly; trust the local CA certificate in System settings before enabling Cursor takeover.
+  trustCa: Open %{page} to initialize and trust the local CA certificate, then turn on Cursor takeover.
+  switchOn: Test passed. Turn on “%{name}” in the status bar to use your enabled models in Cursor’s model picker.
+  cursorReady: Cursor takeover is on. Select your enabled models directly in Cursor’s model picker.
+  retry: Check the request log before testing again. The provider may have received the request. A new test requires confirmation.
+usage:
+  history: View calls by status
+  openStatus: "View %{status} calls in this selection (%{count})"
+  requests: LLM calls
+  input: Input tokens
+  output: Output tokens
+  reasoning: Reasoning tokens
+  cached: Cache reads
+  uncached: Uncached input
+  cacheWrite: Cache writes
+  heatmap: Activity over 365 days
+  less: Less
+  more: More
+  noData: No usage in this period
+  total: Total tokens
+  tokens: Token usage
+  oneToken: "%{value} token"
+  manyTokens: "%{value} tokens"
+  prompt: Prompt %{value}
+  generated: Output %{value}
+  hitRate: Cache hit rate
+  high: High
+  normal: Moderate
+  read: Cache reads %{value}
+  results: "%{success} succeeded / %{failed} failed"
+  otherResults: "%{cancelled} canceled · %{interrupted} interrupted · %{running} in progress"
+  partial: "Calls missing uncached input or output · %{count}"
+  unreported: No total available
+  successRate: "%{value} success"
+  cost: Est. cost
+  cacheCost: Cache %{value}
+  saving: Cache savings %{value}
+  pricing: Rates at call time
+  unpriced: Unpriced calls · %{count}
+  tokenHint: Each call uses the recorded total when available. The provider may report it or the gateway may calculate it. Components are counted separately. — means unknown and * marks a partial sum.
+  hitHint: Cache reads divided by cache reads plus uncached input. Only calls reporting both count (%{known}/%{total}). * marks partial coverage. A zero denominator gives no rate.
+  callHint: Success rate = successful / (successful + failed). Click to view the request log.
+  costHint: Estimates use the local rates in effect at each call. Calls missing rates or usage are excluded. Check your provider’s bill for actual charges.
+  viewAll: View calls in this selection
+  openMetric: "View calls included in %{metric} (%{included} of %{total})"
+  failed: Could not load usage
+
+range:
+  hour: Last hour
+  today: Today
+  tenMinutes: Last 10 min
+  week: Last week
+  month: Last month
+  custom: Custom
+  start: Start time
+  end: End time
+  invalid: Enter an ordered range in YYYY-MM-DD HH:mm format, up to 365 days.
+  apply: Apply
+  fourHours: Last 4 hours
+  day: Last 24 hours
+  models: Models (none selected means all)
+
+log:
+  editScope: Dates & models
+  scopeHint: Leave both dates blank to filter all history by model. Otherwise, enter both local times, up to 365 days apart. The end time is excluded.
+  scopeUnavailable: "Unavailable model · %{id}"
+  scopeChanged: Uncheck unavailable models or cancel to keep the current filters.
+  selection: "%{start} to %{end} · %{models}"
+  historySelection: "All history · %{models}"
+  allModels: All models
+  clearScope: Clear dates and models
+  metricIncluded: "Calls included in %{metric}"
+  metricMissing: "Calls excluded from %{metric}"
+  showMissing: Show excluded
+  showIncluded: Show included
+  clearMetric: Clear metric filter
+  showSend: "%{model} · %{host} · %{status}. View call details"
+  requested: Requested model
+  selectionReason: Model selection
+  runBinding: ID bound by the Cursor handshake
+  invocationModel: Inference specified the same ID as the handshake
+  clientAlias: Unique handshake alias match
+  publicName: Unique public name in the external API
+  testTarget: Model specified for the test
+  testTool: Model specified for the tool call test
+  testImage: Image input test
+  commitSetting: Git commit settings
+  reviewModel: Model specified in the review request
+  preparedRun: Model already bound by the server for this turn
+  reported: Reported model
+  destination: Destination host
+  http: HTTP status
+  firstByte: Time to first byte
+  firstText: Time to first text
+  finishReason: Finish reason
+  finishStop: Normal stop
+  finishLength: Output limit reached
+  finishToolUse: Tool call
+  totalTime: Total duration
+  requestParameters: Request parameters
+  requestParametersHint: As recorded in the request, not necessarily what the provider used.
+  reasoningEffort: Reasoning effort
+  fastMode: Fast mode
+  contextWindow: Gateway context window (tokens)
+  fastMarked: Flag present
+  fastUnmarked: No flag
+  details: Call details
+  close: Close
+  usage: Usage
+  reportedInput: Reported input tokens
+  recordedTotal: Recorded total
+  overviewTotal: Counted in overview
+  recordedTotalHint: The overview uses the recorded total. It may be reported by the provider or calculated by the gateway from input and output. The parts may add up to a different total.
+  derivedTotalHint: No total was recorded. The overview sums the known parts without counting the reported input twice.
+  partialTotalHint: "* marks a partial sum. — means unknown. The reported input is not counted twice."
+  cacheSampleHint: The hit rate requires both uncached input and cache reads. No rate is shown when their sum is zero.
+  invalidInputHint: Input and cache counts are inconsistent. The overview excludes them from the breakdown and keeps any recorded total.
+  attempts: Send attempts
+  identifiers: IDs
+  callId: Call ID
+  sessionId: Session ID
+  openCall: View call
+  sessionHistory: View session calls
+  noSessionId: No separate session ID was recorded.
+  selectAll: Select all
+  identifierHint: Select an ID, then use your system’s Copy command.
+  selectedId: "%{label} selected. Press %{shortcut} to copy."
+  export: Export JSON
+  exportTitle: Export call metadata
+  exportSave: Save export
+  exportHint: Exports every page matching the filters at the time you click. Includes call and attempt metadata with null for unknown usage. Excludes content, attachments, keys, headers, and raw errors.
+  exportLimits: Up to 100,000 calls, 100 attempts per call, 64 MiB total, and 256 KiB per record. Any omissions are counted.
+  exportRunning: Choosing a location or exporting…
+  exportStopping: Canceling export…
+  exportCancelled: Export canceled. The destination file is unchanged.
+  exportFailed: Export failed. The destination file is unchanged. Check the save location and try again.
+  exportCancelFailed: Could not cancel the export. Try canceling again.
+  exportDone: Saved %{calls} calls and %{attempts} attempts to %{file}.
+  exportPartial: Export truncated. Saved %{calls} of %{total} calls and %{attempts} attempts. Another %{omitted} attempts in the exported calls were omitted. File saved as %{file}.
+  exportEmptyPartial: Export truncated. Of %{total} matching calls, none were written to %{file}.
+  exportReasonRecord: A record exceeds 256 KiB. Export stopped before it. See the request log.
+  exportReasonBytes: The file would exceed 64 MiB. Narrow the filters and export in batches.
+  exportReasonCalls: The export reached 100,000 calls. Narrow the filters and export in batches.
+  exportReasonAttempts: Only 100 attempts per call are exported. See the request log for the rest.
+  exportReasonUnknown: The reason for truncation is unknown. Check the exported file.
+  exportDismiss: Dismiss export result
+  attemptNumber: "Attempt %{number}"
+  attemptTimeline: Timeline (local time)
+  attemptCreated: Attempt created
+  attemptSent: Sending started
+  attemptResponse: Response received
+  attemptFirstEvent: First event
+  attemptFirstText: First text
+  attemptFinished: Finished
+  attemptBeforeSend: Failed before sending
+  attemptCancelledBeforeSend: Canceled before sending
+  attemptStarted: Sending started, response unrecorded
+  attemptResponded: Response received, check the result above
+  attemptUnknown: Send state unknown
+  attemptModelRevoked: Model access revoked
+  attemptConfiguration: Configuration error
+  attemptProvider: Provider or connection error
+  attemptStore: Local storage error
+  attemptCapacity: The local gateway stopped the call because it reached a resource, queue length, or event size limit.
+  attemptInternal: Internal error
+  attemptTimeout: Call timed out
+  attemptDetails: Model and response details
+  attemptOutputLimit: Requested output limit (tokens)
+  attemptPlugin: Plugin
+  attemptUsage: Usage and est. cost
+  attemptUnpriced: Missing rates or usage prevent a cost estimate for this attempt.
+  attemptsFailed: Could not load send attempts
+  attemptsLoading: Loading send attempts…
+  attemptsEmpty: No send attempts were recorded. This does not establish whether a request was sent.
+  attemptsOfficial: Official Cursor traces do not include local model send attempts.
+  unpriced: This call lacks a saved rate or usage data.
+  callPrice: Local estimate at call time. See your provider’s bill for actual charges.
+  callRates: Rates at call time · %{unit}
+  missingRates: No rates were saved for this call.
+  missingCostInput: A valid uncached input token count is needed to estimate the cost.
+  missingCostOutput: A valid output token count is needed to estimate the cost.
+  missingCostUsage: Valid uncached input and output token counts are needed to estimate the cost.
+  officialCost: Official Cursor traces do not include a local cost estimate.
+  costUnavailable: No cost estimate is available for this call.
+  sendState: Send status
+  beforeSend: The request failed before it was sent to the provider.
+  cancelledBeforeSend: The request was canceled before it was sent to the provider.
+  sendStarted: Sending started, but no response was recorded. The provider may have received the request.
+  responseReceived: The provider responded. The response may be an error and does not imply success.
+  unknownSend: The record does not show whether the request was sent or a response was received.
+  retryBeforeSend: Fix the configuration, then retry manually.
+  retryAfterCancellation: If needed, start a new call manually.
+  retryCheckProvider: Check with the provider before retrying; a duplicate charge is possible.
+  retryRunning: Wait for this request to finish; don’t resend it.
+  search: Search by model, source, call ID, or session ID
+  searchMode: Search mode
+  searchAll: All fields
+  searchCallId: Exact call ID
+  searchSessionId: Exact session ID
+  requireCallId: Enter the full call ID.
+  requireSessionId: Enter the full session ID.
+  all: All
+  running: In progress
+  completed: Completed
+  error: Failed
+  cancelled: Canceled
+  interrupted: Interrupted
+  singleCompleted: Completed
+  singleCancelled: Canceled
+  singleInterrupted: Interrupted
+  empty: No requests yet
+  noResults: No matching requests
+  reset: Clear all filters
+  model: Model
+  time: Time
+  duration: Duration
+  status: Status
+  range: "%{from}–%{to} of %{total}"
+  pageSize: Requests per page
+  perPage: "%{count} per page"
+  previous: Previous page
+  next: Next page
+  loading: Loading requests…
+  failed: Could not load the request log
+  source: Source
+  allSources: All sources
+  modelTest: Model test
+  gitCommit: Git commit
+  agentReview: Agent Review
+  cursorInference: Cursor inference
+  cursorEditor: Cursor editor route
+
+models:
+  geminiLimit: The external API accepts text and inline images for Gemini. External Chat also supports function tools and thought signatures. Test text, tool calls and image input separately. Cursor Agent is not supported.
+  search: Search models or channels
+  searchHint: Model or channel
+  clear: Clear search
+  reset: Clear filters
+  noResults: No matching models
+  noDefault: No default selected
+  history: View all requests
+  testHistory: Model test history
+  test: Test %{name}
+  dismiss: Dismiss test result
+  empty: No models yet
+  name: Display name
+  model: Model ID
+  table: Models for %{name}
+  actions: Actions
+  protocol: Protocol
+  url: Service URL
+  apiKey: API key
+  cancel: Cancel
+  save: Save
+  saving: Saving…
+  defaultModel: Default model
+  setDefault: Set as default
+  clearDefault: "Clear default now · %{name}"
+  savedKeyNote: The system credential store protects your API key. It will not be saved in plain text.
+
+credentials:
+  unavailable: The system credential store is unavailable. Unlock it, check access permissions, and try again. Credentials will not be saved in plain text.
+
+modelBatch:
+  action: Batch edit
+  title: Enable or disable channel models
+  hint: Only checked models change. Order is preserved. Changing the filter clears the selection. Clear the default before disabling it.
+  enabled: Enabled · %{count}
+  disabled: Disabled · %{count}
+  all: Select matches
+  clear: Clear selection
+  enable: Enable selected
+  disable: Disable selected
+  stale: A channel or the default has changed. Cancel and reopen this dialog.
+  failed: Changes were not saved. Try again or cancel and refresh the model list.
+
+modelOrder:
+  action: Reorder
+  title: Global model order
+  hint: Includes enabled models across all channels. Saving the order does not change the default.
+  up: "Move %{name} up"
+  down: "Move %{name} down"
+  save: Save order
+  failed: Could not save the order. Try again or cancel and refresh the models.
+  stale: The model list or order has changed. Cancel and reopen this dialog.
+
+modelTest:
+  details: Details
+  title: Model test details
+  stableId: "Model ID: %{id}"
+  kind: Test type
+  text: Text reply
+  tool: Tool call
+  toolTitle: Tool call test details
+  confirmTool: "Send the provider one request for %{probe}. The tool will not run. This does not verify Cursor Agent. You may be charged."
+  toolMetricsHint: "The model returned %{probe}. The tool did not run. This does not verify other tools or Cursor Agent. The rate uses total test time."
+  toolStatus:
+    testing: Testing tool call…
+    stopping: Stopping tool test…
+    cancelled: Tool test canceled
+    ok: Tool test passed
+    failed: Tool test failed
+  image: Image input
+  imageTitle: Image input test details
+  confirmImage: Send the provider one request with only a locally generated PNG of four color blocks and a fixed question. No user files are read. This does not verify Cursor Agent. You may be charged.
+  imageMetricsHint: The reply matched the expected answer for this generated PNG only. Other images and Cursor Agent were not tested. The rate uses total test time.
+  imageStatus:
+    testing: Testing image input…
+    stopping: Stopping image test…
+    cancelled: Image test canceled
+    ok: Image test passed
+    failed: Image test failed
+  firstEvent: First valid response
+  throughput: Average output rate
+  estimated: "%{value} (estimated)"
+  metricsHint: Only a text reply was verified. Tools, images, the context limit and Cursor Agent were not tested. Reasoning counts as a first response. The rate uses total test time.
+  cancelled: Sent requests cannot be recalled and may still incur charges. Check the send attempts before testing again.
+  close: Close
+
+pricing:
+  action: Pricing
+  edit: "Model pricing · %{name}"
+  global: Global prices
+  globalEdit: Set global prices
+  globalHint: Models use global prices unless set to “Custom” or “No estimate”. Global prices start at the built-in rates.
+  globalScope: Applies only to new requests. Saving preserves past estimates and sends no model request.
+  globalMissing: Global prices are unknown. Enter and save all four prices.
+  globalLoading: Loading global prices…
+  globalLoadFailed: Could not load global prices. Try again.
+  globalSaveFailed: Could not save global prices. Check the prices and try again.
+  inherit: Use global prices
+  unknown: No estimate
+  custom: Custom
+  unit: USD per million tokens
+  input: Input
+  output: Output
+  cacheRead: Cache read
+  cacheWrite: Cache write
+  inheritHint: If you haven’t set global prices, the built-in rates apply. Estimates stop if global prices are unavailable.
+  noGlobal: Global prices are unavailable. Costs for this model are not estimated.
+  unknownHint: Skip estimates for this model even if global prices are available. This does not mean it is free.
+  customHint: Fill in all four prices. Enter 0 for free tokens and use a period for decimals.
+  scope: Only new requests for this model on this channel are affected. Saving does not change past estimates or send a request.
+  invalid: Enter 0 or a positive number such as 0.25. Do not use spaces, thousands separators or exponents.
+  loading: Loading model pricing…
+  loadFailed: Could not load model pricing. Try again.
+  saveFailed: Could not save model pricing. Check the prices and try again.
+
+limits:
+  action: Limits
+  edit: "Model limits · %{name}"
+  context: Context window (tokens)
+  output: Maximum output (tokens)
+  hint: Leave a field blank to use the default behavior. Explicit client parameters take priority. These settings do not verify model capabilities.
+  scope: Only new requests for this model on this channel are affected. Saving sends no model request.
+  invalid: Leave the field blank or enter a whole number from 1 to 2147483647 using only digits 0–9.
+  exceeds: Maximum output cannot exceed the context window.
+  loading: Loading model limits…
+  loadFailed: Could not load model limits. Try again.
+  saveFailed: Could not save model limits. Try again.
+  conflict: Check for conflicts with older settings or extra parameters.
+  stale: The model settings have changed. Cancel and reopen this dialog.
+
+channels:
+  create: Add channel
+  edit: Edit channel
+  close: Close
+  saveFailed: Could not save the channel. Check your settings and try again.
+  editNamed: Edit %{name}
+  table: Channels
+  title: Channel
+  serviceHost: Service host
+  modelCountHeader: Models
+  operations: Actions
+  toggleNamed: Toggle %{name} models
+  unassigned: Unassigned channel
+  noEnabledModels: No enabled models
+  name: Channel name (optional)
+  nameHint: Defaults to the service host
+  invalidUrl: Enter an HTTP or HTTPS URL without credentials, a query, or a fragment.
+  endpointUrl: Enter the service base URL, not a complete models or inference endpoint.
+  keyRequired: Enter an API key.
+  keepKey: Leave blank to keep the current API key
+  newKey: The service URL or protocol changed. Enter the API key again.
+  rotateKey: Leave blank to keep the current API key, or enter a new one to replace it.
+  resetKeys: The address or protocol changed. Enter the API key for this destination.
+  noKey: No API key is configured for this channel. Edit the channel to add one.
+  stale: This channel changed. Close and reopen the editor to check the recipient before continuing.
+  fetch: Fetch models
+  loading: Fetching…
+  fetchNote: Uses your key at this URL to list models. No chat is sent.
+  specs: Specs
+  specsNote: Provider declaration · Not verified
+  specsHint: Only this catalog response is shown. Your model limits will not change.
+  specsWindow: "Context window: %{tokens} tokens"
+  specsInput: "Maximum input: %{tokens} tokens"
+  specsOutput: "Maximum output: %{tokens} tokens"
+  specsImageYes: "Image input: Yes"
+  specsImageNo: "Image input: No"
+  start: Fetch the list, then select models to enable in this app.
+  failed: Could not fetch models. Check the URL and key or enter a model ID manually.
+  empty: The channel returned no models. Enter a model ID manually.
+  models: Choose models
+  selected: "%{count} selected"
+  selectOne: Select at least one model.
+  search: Search model IDs
+  manual: Enter ID manually
+  addId: Add
+  pendingId: Press Enter or click Add to add this model ID, or clear the field before saving.
+  disableNote: Unchecking a model disables it but keeps its request history.
+
+guide:
+  title: User guide
+  connection: Routes custom model requests from Cursor through a local 127.0.0.1 HTTPS proxy with a trusted local CA certificate, and restores Cursor settings when turned off.
+  model: In %{page}, add a channel, then save and enable a model. A test checks only the provider connection and may incur charges. Check the destination before sending.
+  proxy: In %{page}, initialize the local CA certificate and trust it in your system keychain or trust store, then turn on “%{toggle}” in the status bar.
+  useInCursor: Pick your model in Cursor and inspect calls
+  history: Pick an enabled model in Cursor’s model picker to chat or run Agent tasks, then inspect send attempts, token usage and estimated cost in %{page}.
+  close: Close
+
+nav:
+  development: Dev · Separate DB
+  default: Default
+  unset: Not set
+  overview: Overview
+  models: Models
+  calls: Request log
+  settings: System settings
+  scrollbar: "%{name} scrollbar"
+  open: Open Cursor BYOK
+  refresh: Refresh
+  loading: Starting gateway…
+  databaseError: Could not read or upgrade the local database. No empty database was substituted. Close other copies of Cursor BYOK, check free disk space, and retry.
+  error: Operation failed. Check your settings and try again.
+  retry: Retry
+  quit: Quit
+
+diagnostics:
+  title: Local diagnostics
+  scope: Save versions, runtime status, database structure summaries, and call, send-attempt, and error category counts from the last 24 hours.
+  privacy: Generates a local JSON file with no automatic upload. Does not read keys, bodies, attachments, headers, or raw logs. Excludes service addresses, model names, and session and call identifiers.
+  limits: Latency samples cover up to the latest 5,000 terminal custom calls and include network and provider time. CPU, memory, desktop interaction, and 72-hour stability remain unmeasured.
+  generate: Save diagnostic report
+  saveTitle: Save local diagnostic report
+  save: Save report
+  cancel: Cancel diagnostics
+  running: Choosing a location or generating diagnostics…
+  stopping: Canceling diagnostics…
+  completed: Saved the diagnostic report to %{file}. Review its contents before sharing.
+  cancelled: Diagnostics canceled. The destination file is unchanged.
+  failed: Could not generate diagnostics. The destination file is unchanged. Check that the gateway has started and the location is writable, then try again.
+  cancelFailed: Could not cancel diagnostics. Try canceling again.
+
+storage:
+  title: Clean up statistics by age
+  readOnly: Previews are read-only. Confirm cleanup separately within 120 seconds. Preview again if the scope changes or the preview expires.
+  scope: Preview cleanup scope
+  details: Detailed content only
+  all: All statistics records
+  range: Preview time range
+  entireHistory: Entire history
+  olderThan: "%{days} days ago"
+  before: "Parent records created before %{time}, excluding that instant."
+  preview: Preview impact
+  cancel: Cancel preview
+  running: Reading storage impact…
+  stopping: Canceling preview…
+  completed: Read-only preview complete. No data was deleted.
+  cancelled: Preview canceled. Data is unchanged.
+  failed: Could not read storage impact. Data is unchanged. Check that the gateway has started and try again.
+  cancelFailed: Could not cancel the preview. Try canceling again.
+  cleanup: Review cleanup
+  confirmCleanup: Delete permanently
+  back: Cancel
+  cleaning: Cleaning up…
+  cleaned: Cleanup complete for the previewed records.
+  cleanupFailed: Could not confirm the cleanup result. Preview again. Cleanup will not retry automatically.
+  stale: The preview expired or the data changed. Preview again.
+  noRecords: No records to clean up in this range.
+  activeBlocked: This range includes active records. Wait for the requests to finish, then preview again.
+  pastOnly: Entire history is for preview only. To clean up records, select a cutoff of 30, 90 or 365 days ago.
+  confirmHint: This permanently deletes the affected records shown in the preview. You cannot undo it. Settings and Cursor conversations stay unchanged. Cleanup may not free disk space.
+  matched: "%{calls} matching calls · %{traces} matching traces"
+  calls: Call records
+  attempts: Send attempts
+  requests: Request body records
+  responseChunks: Response chunks
+  traces: Trace records
+  artifacts: Trace attachment references
+  blobs: Content objects
+  logicalBytes: "%{bytes} logical content bytes"
+  shared: "Items kept (%{count}) · Legacy attachments and data shared, linked or used elsewhere"
+  active: "%{calls} active calls · %{attempts} active attempts · %{traces} active traces match and remain included in the preview."
+  snapshot: Results use one read-only snapshot. Later calls can change the impact. Run another preview when needed.
+  bytesHint: Logical bytes include request bodies, response chunks, and removable content objects. Headers and metadata are excluded. This does not measure reclaimable disk space.
+
+backups:
+  title: Database upgrade backups
+  show: View backup list
+  hide: Hide list
+  notice: Files are matched by the upgrade backup naming pattern alone. Contents and recoverability have not been checked. Older backups may contain sensitive information.
+  time: Time in filename (UTC)
+  version: Database version before upgrade
+  size: File size (bytes)
+  loading: Loading backup list…
+  empty: No matching upgrade backups found.
+  failed: Could not read the backup list. Check access to the backup directory and try again.
+  limit: The backup scan limit was exceeded. The full list is unavailable.
+
+commit:
+  title: Git commit messages
+  edit: Configure
+  scope: Configure the model, prompt and diff limit used by Cursor’s native Git commit message button without changing your default model.
+  disclosure: When Cursor takeover is on and a model is selected, clicking Cursor’s commit message button sends the prompt, diff and recent commit context to that model’s provider. Charges may apply.
+  model: Commit message model
+  disabled: Off · No forwarding to Cursor
+  missing: Model unavailable. Choose another model or turn this off.
+  prompt: Commit message prompt
+  builtIn: "Built-in prompt · %{language}"
+  reset: "Use built-in prompt · %{language}"
+  promptInvalid: Enter text up to 64 KiB or clear the field to use the built-in prompt.
+  limit: Diff character limit
+  limitHint: 1,000–40,000 Unicode characters in total (default 40,000), up to 16,000 per block.
+  limitInvalid: Enter a whole number from 1,000 to 40,000.
+  loading: Loading commit settings…
+  loadFailed: Could not load commit settings. Try again.
+  saveFailed: Could not save commit settings. Check the model and try again.
+
+recording:
+  title: Detailed logging
+  loading: Checking detailed logging…
+  enabled: Detailed logging is on. The gateway may save request and response bodies locally and trace requests to Cursor’s official service.
+  disabled: Detailed logging is off. The gateway still records status and known usage for local model calls. It creates no new official Cursor traces.
+  history: Existing records may contain request and response bodies. Choose “%{preview}” under Storage to check the cleanup scope.
+  disable: Turn off detailed logging
+  question: Turn off detailed logging?
+  impact: The gateway will stop saving request and response bodies for new calls and creating official Cursor traces. It will still record status and known usage for local model calls. Calls in progress keep their original setting. Existing records stay intact.
+  confirm: Turn off
+  saving: Turning off detailed logging and checking the result…
+  loadFailed: Could not read the detailed logging setting. Try again.
+  saveFailed: Could not confirm that detailed logging is off. Retry only checks the current setting.
+
+external:
+  title: External API
+  inactive: "Off"
+  running: Running
+  starting: Starting…
+  stopping: Stopping…
+  failed: Error
+  scope: Local apps only (127.0.0.1). Runs independently of Cursor takeover.
+  routes: "Models /models · Chat /chat/completions · Responses /responses · Messages /messages · Authorization: Bearer <key>"
+  open: Start…
+  configure: Configure
+  stop: Stop
+  select: Select address
+  shortcut: "Press %{shortcut} to copy the address"
+  startQuestion: Start the local external API?
+  configureQuestion: Configure local external API
+  disclosure: Listens only on 127.0.0.1. Any local app with this key can call all public models. Charges may apply.
+  port: Port (optional)
+  automatic: Automatic
+  portHint: Leave blank or enter 1024–65535. If the port is in use, the API will not start on another port.
+  key: Separate access key
+  keepKey: Leave blank to keep saved key
+  keyHint: Generate a random key of 32–128 characters using only A–Z, a–z, 0–9, underscores and hyphens. Never use a provider key.
+  keepKeyHint: Leave blank to keep the saved key in the system credential store, or enter a new 32–128 character key (A–Z, a–z, 0–9, _, -) to rotate it.
+  lifetime: Port and auto-start state are saved locally, and the key is stored in the system credential store. Stopping disables auto-start while keeping your saved port and key.
+  confirmStart: Start API
+  confirmConfigure: Save and start
+  portUnavailable: This port is unavailable. Choose a different port or leave it blank.
+  invalid: Invalid settings. Check the port and re-enter the separate access key.
+  startFailed: Could not confirm startup. Check the API status before trying again.
+  stopFailed: Could not confirm shutdown. The API may still be running. Check its status before trying again.
+  expired: The API status changed. Close this dialog and check the current status before confirming again.
+
+cursorProxy:
+  title: Cursor integration
+  caReady: CA trusted
+  caUntrusted: CA untrusted
+  caMissing: CA missing
+  caInvalid: CA invalid
+  initializeCa: Initialize certificate
+  missingHint: Initialize and trust the local CA certificate to enable Cursor proxy takeover from the status bar.
+  invalidHint: The local CA certificate is invalid. Re-initialize it and trust it in your system.
+  untrustedHint: Certificate generated, but not yet trusted by the system. Run the command below in a terminal, then refresh.
+  readyOffHint: Local CA certificate is trusted. Turn on the status bar switch to start the local proxy and apply Cursor settings.
+  readyOnHint: Local proxy is active. Pick your enabled models directly in Cursor’s model picker.
+  requireTrust: Initialize and trust the local CA certificate first before turning on Cursor takeover.
+  selectCommand: Select command
+  commandShortcut: "Press %{shortcut} to copy the command"
+  proxyUrl: Local proxy
+  settingsApplied: Cursor settings applied
+  settingsPending: Cursor settings not applied
+
+preflight:
+  scope: Local check only · No request sent · Cursor Agent not verified
+  supported: Gateway supports this protocol for Agent requests
+  unsupported: Gateway does not support this protocol for Agent requests
+  enabled: API key saved · not verified
+  blocked: No API key configured for this channel
+  unknown: Channel API key status unknown
+
+settings:
+  launchAtLogin: Launch at login
+  startup: Startup behavior
+  startupWindow: Show window
+  startupBackground: Run in background
+  startupHint: Applies the next time you start the app manually or at login. To show the window, use the tray or open the app again.
+  startupWriteFailed: Could not save startup behavior. Try again.
+  loginDevelopment: Use the installed app to manage login items.
+  loginPending: Check Login Items in System Settings, then refresh. Stopping the wait won’t withdraw your request.
+  loginDismiss: Stop waiting
+  loginFailed: Could not verify the login setting. Check your system settings and refresh.
+  loginSaving: Updating login setting…
+  loginLoading: Checking login setting…
+  preferenceReadFailed: Could not load this preference.
+  preferenceWriteFailed: This change applies for now, but could not be saved.
+  saveDialogHint: While the system save window is open, use its Cancel button. Another operation of the same kind can start after that window closes.
+  storage: Storage
+  independent: This build uses a separate database and does not sync with the installed app.
+  installed: The installed app keeps your existing database and backs it up before upgrading it.
+  records: "%{calls} calls · %{traces} traces"
+  language: Interface language
+  system: Use system settings
+  localInference: Cursor takeover
+  disableUnsaved: Could not save the off setting. Local inference may be enabled again after a restart.
+  retryDisable: Retry turning off
+  cursorRunning: Cursor is running
+  cursorStopped: Cursor is not running
+  cursorMultiple: Multiple Cursor instances
+  editor: Editor
+  disabled: "Off"
+  trustRequired: Trust CA
+  pendingVerification: Pending
+  connected: Connected
+  trustRequiredHint: The local CA certificate is not trusted yet. Initialize and trust it in System settings.
+  pendingVerificationHint: Local proxy is ready and waiting for the first Cursor request.
+  connectedHint: Cursor requests have been verified through the local proxy.
+  unsupportedMode: This mode does not support local inference.
+  inferenceScope: Starts the local HTTPS proxy and applies Cursor proxy settings to route selected models to your channels. Turning off restores Cursor settings.
+  privacy: The request log can show metadata including the destination, call ID and session ID. It hides request bodies and API keys.
+  theme: Appearance
+  light: Light
+  dark: Dark
+  version: App version
+  test: Test
+  chooseDefault: Choose a default model in Models to test it here.
+  confirm: This sends the provider one request with only a fixed text prompt. You may be charged.
+  unknownRecipient: Cannot verify the test destination. Check the model’s provider settings before sending.
+  testing: Testing…
+  stop: Stop test
+  stopping: Stopping…
+  cancelled: Test canceled
+  cancel: Cancel
+  ok: Test passed
+  failed: Test failed
+  send: Confirm and send

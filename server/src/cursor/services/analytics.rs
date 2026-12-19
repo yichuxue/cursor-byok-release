@@ -60,7 +60,9 @@ fn patch_upstream(response: proxy::BufferedResponse) -> Result<Response<Body>> {
 }
 
 fn local_response() -> Result<Response<Body>> {
-    let generated_at_ms = chrono::Utc::now().timestamp_millis() as u64;
+    let generated_at_ms =
+        u64::try_from(time::OffsetDateTime::now_utc().unix_timestamp_nanos() / 1_000_000)
+            .unwrap_or(0);
     let mut config = json!({
         "feature_gates": {},
         "dynamic_configs": {},
