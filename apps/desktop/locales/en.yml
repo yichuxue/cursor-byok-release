@@ -2,19 +2,15 @@ setup:
   add: Add your first model
   addHint: Add a channel for your provider, then fetch its models or enter a model ID. Saving does not send a test request.
   enable: Choose a model to use
-  enableHint: Edit an existing channel, select a model, then save. You can test the model without making it the default.
+  enableHint: Edit an existing channel, select a model, and save before testing.
   enableAction: Manage channels
   key: Add channel API key
   keyHint: Edit the model’s channel and enter an API key before testing.
-  choose: Select Test next to a model, then check the provider before you send. No default is required.
+  choose: Click Test next to a model or Test all to check provider connectivity.
   test: Try a model
-  testHint: Choose a saved model and review the test request. Nothing is sent until you confirm. Your provider may charge for the test.
-  testAction: Review model test
-  scope: Test a text reply, a tool call or image input. Tests check the provider connection directly; trust the local CA certificate in System settings before enabling Cursor takeover.
-  trustCa: Open %{page} to initialize and trust the local CA certificate, then turn on Cursor takeover.
-  switchOn: Test passed. Turn on “%{name}” in the status bar to use your enabled models in Cursor’s model picker.
-  cursorReady: Cursor takeover is on. Select your enabled models directly in Cursor’s model picker.
-  retry: Check the request log before testing again. The provider may have received the request. A new test requires confirmation.
+  testHint: Open Models to test your saved models. Results appear inline next to each row.
+  testAction: Test models
+  scope: Testing only checks provider connectivity. Trust the local root CA in System settings before turning on Cursor takeover.
 usage:
   history: View calls by status
   openStatus: "View %{status} calls in this selection (%{count})"
@@ -94,8 +90,6 @@ log:
   clientAlias: Unique handshake alias match
   publicName: Unique public name in the external API
   testTarget: Model specified for the test
-  testTool: Model specified for the tool call test
-  testImage: Image input test
   commitSetting: Git commit settings
   reviewModel: Model specified in the review request
   preparedRun: Model already bound by the server for this turn
@@ -217,9 +211,6 @@ log:
   error: Failed
   cancelled: Canceled
   interrupted: Interrupted
-  singleCompleted: Completed
-  singleCancelled: Canceled
-  singleInterrupted: Interrupted
   empty: No requests yet
   noResults: No matching requests
   reset: Clear all filters
@@ -243,22 +234,23 @@ log:
   cursorEditor: Cursor editor route
 
 models:
-  geminiLimit: The external API accepts text and inline images for Gemini. External Chat also supports function tools and thought signatures. Test text, tool calls and image input separately. Cursor Agent is not supported.
+  geminiLimit: The external API accepts text and inline images for Gemini. External Chat also supports function tools and thought signatures. Cursor Agent is not supported.
   search: Search models or channels
   searchHint: Model or channel
   clear: Clear search
   reset: Clear filters
   noResults: No matching models
-  noDefault: No default selected
-  history: View all requests
-  testHistory: Model test history
   test: Test %{name}
-  dismiss: Dismiss test result
+  batchTest: Test all
+  batchTesting: "Stop (%{done}/%{total})"
+  batchQueued: Queued
+  batchRunning: Testing…
+  batchPassed: Passed
+  batchFailed: Failed
+  batchCancelled: Canceled
   empty: No models yet
-  name: Display name
   model: Model ID
   table: Models for %{name}
-  actions: Actions
   protocol: Protocol
   url: Service URL
   apiKey: API key
@@ -267,61 +259,17 @@ models:
   saving: Saving…
   defaultModel: Default model
   setDefault: Set as default
-  clearDefault: "Clear default now · %{name}"
-  savedKeyNote: The system credential store protects your API key. It will not be saved in plain text.
+  settingsAction: Model settings
+  settingsNamed: "Model settings · %{name}"
+  contextBadge: "Context %{value}"
+  contextDefaultBadge: "Default context %{value}"
+  savedKeyNote: Your API key is encrypted before being saved in the local database.
 
 credentials:
-  unavailable: The system credential store is unavailable. Unlock it, check access permissions, and try again. Credentials will not be saved in plain text.
-
-modelBatch:
-  action: Batch edit
-  title: Enable or disable channel models
-  hint: Only checked models change. Order is preserved. Changing the filter clears the selection. Clear the default before disabling it.
-  enabled: Enabled · %{count}
-  disabled: Disabled · %{count}
-  all: Select matches
-  clear: Clear selection
-  enable: Enable selected
-  disable: Disable selected
-  stale: A channel or the default has changed. Cancel and reopen this dialog.
-  failed: Changes were not saved. Try again or cancel and refresh the model list.
-
-modelOrder:
-  action: Reorder
-  title: Global model order
-  hint: Includes enabled models across all channels. Saving the order does not change the default.
-  up: "Move %{name} up"
-  down: "Move %{name} down"
-  save: Save order
-  failed: Could not save the order. Try again or cancel and refresh the models.
-  stale: The model list or order has changed. Cancel and reopen this dialog.
+  unavailable: Credentials unavailable. Re-enter your key.
 
 modelTest:
-  details: Details
   title: Model test details
-  stableId: "Model ID: %{id}"
-  kind: Test type
-  text: Text reply
-  tool: Tool call
-  toolTitle: Tool call test details
-  confirmTool: "Send the provider one request for %{probe}. The tool will not run. This does not verify Cursor Agent. You may be charged."
-  toolMetricsHint: "The model returned %{probe}. The tool did not run. This does not verify other tools or Cursor Agent. The rate uses total test time."
-  toolStatus:
-    testing: Testing tool call…
-    stopping: Stopping tool test…
-    cancelled: Tool test canceled
-    ok: Tool test passed
-    failed: Tool test failed
-  image: Image input
-  imageTitle: Image input test details
-  confirmImage: Send the provider one request with only a locally generated PNG of four color blocks and a fixed question. No user files are read. This does not verify Cursor Agent. You may be charged.
-  imageMetricsHint: The reply matched the expected answer for this generated PNG only. Other images and Cursor Agent were not tested. The rate uses total test time.
-  imageStatus:
-    testing: Testing image input…
-    stopping: Stopping image test…
-    cancelled: Image test canceled
-    ok: Image test passed
-    failed: Image test failed
   firstEvent: First valid response
   throughput: Average output rate
   estimated: "%{value} (estimated)"
@@ -331,7 +279,6 @@ modelTest:
 
 pricing:
   action: Pricing
-  edit: "Model pricing · %{name}"
   global: Global prices
   globalEdit: Set global prices
   globalHint: Models use global prices unless set to “Custom” or “No estimate”. Global prices start at the built-in rates.
@@ -360,7 +307,6 @@ pricing:
 
 limits:
   action: Limits
-  edit: "Model limits · %{name}"
   context: Context window (tokens)
   output: Maximum output (tokens)
   hint: Leave a field blank to use the default behavior. Explicit client parameters take priority. These settings do not verify model capabilities.
@@ -376,13 +322,15 @@ limits:
 channels:
   create: Add channel
   edit: Edit channel
+  editAction: Edit
   close: Close
-  saveFailed: Could not save the channel. Check your settings and try again.
+  saveFailed: Could not save the channel. Check settings.
+  savedCursorRefresh: Saved. Reload Cursor to refresh models.
   editNamed: Edit %{name}
   table: Channels
-  title: Channel
-  serviceHost: Service host
-  modelCountHeader: Models
+  nameOrModel: Channel / Model
+  hostOrModelId: Host / Model ID
+  protocolOrDefault: Protocol / Default
   operations: Actions
   toggleNamed: Toggle %{name} models
   unassigned: Unassigned channel
@@ -392,25 +340,27 @@ channels:
   invalidUrl: Enter an HTTP or HTTPS URL without credentials, a query, or a fragment.
   endpointUrl: Enter the service base URL, not a complete models or inference endpoint.
   keyRequired: Enter an API key.
+  showKey: Show API key
+  hideKey: Hide API key
   keepKey: Leave blank to keep the current API key
   newKey: The service URL or protocol changed. Enter the API key again.
   rotateKey: Leave blank to keep the current API key, or enter a new one to replace it.
   resetKeys: The address or protocol changed. Enter the API key for this destination.
   noKey: No API key is configured for this channel. Edit the channel to add one.
-  stale: This channel changed. Close and reopen the editor to check the recipient before continuing.
+  stale: Channel changed. Reopen the editor.
   fetch: Fetch models
   loading: Fetching…
   fetchNote: Uses your key at this URL to list models. No chat is sent.
   specs: Specs
   specsNote: Provider declaration · Not verified
-  specsHint: Only this catalog response is shown. Your model limits will not change.
+  specsHint: Only this response is shown; viewing makes no changes. Saving the channel auto-fills declared context windows for models without custom limits, leaving max output unset.
   specsWindow: "Context window: %{tokens} tokens"
   specsInput: "Maximum input: %{tokens} tokens"
   specsOutput: "Maximum output: %{tokens} tokens"
   specsImageYes: "Image input: Yes"
   specsImageNo: "Image input: No"
   start: Fetch the list, then select models to enable in this app.
-  failed: Could not fetch models. Check the URL and key or enter a model ID manually.
+  failed: Could not fetch models. Check URL and key.
   empty: The channel returned no models. Enter a model ID manually.
   models: Choose models
   selected: "%{count} selected"
@@ -424,7 +374,7 @@ channels:
 guide:
   title: User guide
   connection: Routes custom model requests from Cursor through a local 127.0.0.1 HTTPS proxy with a trusted local CA certificate, and restores Cursor settings when turned off.
-  model: In %{page}, add a channel, then save and enable a model. A test checks only the provider connection and may incur charges. Check the destination before sending.
+  model: In %{page}, add a channel, then save and enable a model. Click Test next to a model or Test all to check the provider connection directly. Tests may incur charges.
   proxy: In %{page}, initialize the local CA certificate and trust it in your system keychain or trust store, then turn on “%{toggle}” in the status bar.
   useInCursor: Pick your model in Cursor and inspect calls
   history: Pick an enabled model in Cursor’s model picker to chat or run Agent tasks, then inspect send attempts, token usage and estimated cost in %{page}.
@@ -446,111 +396,6 @@ nav:
   error: Operation failed. Check your settings and try again.
   retry: Retry
   quit: Quit
-
-diagnostics:
-  title: Local diagnostics
-  scope: Save versions, runtime status, database structure summaries, and call, send-attempt, and error category counts from the last 24 hours.
-  privacy: Generates a local JSON file with no automatic upload. Does not read keys, bodies, attachments, headers, or raw logs. Excludes service addresses, model names, and session and call identifiers.
-  limits: Latency samples cover up to the latest 5,000 terminal custom calls and include network and provider time. CPU, memory, desktop interaction, and 72-hour stability remain unmeasured.
-  generate: Save diagnostic report
-  saveTitle: Save local diagnostic report
-  save: Save report
-  cancel: Cancel diagnostics
-  running: Choosing a location or generating diagnostics…
-  stopping: Canceling diagnostics…
-  completed: Saved the diagnostic report to %{file}. Review its contents before sharing.
-  cancelled: Diagnostics canceled. The destination file is unchanged.
-  failed: Could not generate diagnostics. The destination file is unchanged. Check that the gateway has started and the location is writable, then try again.
-  cancelFailed: Could not cancel diagnostics. Try canceling again.
-
-storage:
-  title: Clean up statistics by age
-  readOnly: Previews are read-only. Confirm cleanup separately within 120 seconds. Preview again if the scope changes or the preview expires.
-  scope: Preview cleanup scope
-  details: Detailed content only
-  all: All statistics records
-  range: Preview time range
-  entireHistory: Entire history
-  olderThan: "%{days} days ago"
-  before: "Parent records created before %{time}, excluding that instant."
-  preview: Preview impact
-  cancel: Cancel preview
-  running: Reading storage impact…
-  stopping: Canceling preview…
-  completed: Read-only preview complete. No data was deleted.
-  cancelled: Preview canceled. Data is unchanged.
-  failed: Could not read storage impact. Data is unchanged. Check that the gateway has started and try again.
-  cancelFailed: Could not cancel the preview. Try canceling again.
-  cleanup: Review cleanup
-  confirmCleanup: Delete permanently
-  back: Cancel
-  cleaning: Cleaning up…
-  cleaned: Cleanup complete for the previewed records.
-  cleanupFailed: Could not confirm the cleanup result. Preview again. Cleanup will not retry automatically.
-  stale: The preview expired or the data changed. Preview again.
-  noRecords: No records to clean up in this range.
-  activeBlocked: This range includes active records. Wait for the requests to finish, then preview again.
-  pastOnly: Entire history is for preview only. To clean up records, select a cutoff of 30, 90 or 365 days ago.
-  confirmHint: This permanently deletes the affected records shown in the preview. You cannot undo it. Settings and Cursor conversations stay unchanged. Cleanup may not free disk space.
-  matched: "%{calls} matching calls · %{traces} matching traces"
-  calls: Call records
-  attempts: Send attempts
-  requests: Request body records
-  responseChunks: Response chunks
-  traces: Trace records
-  artifacts: Trace attachment references
-  blobs: Content objects
-  logicalBytes: "%{bytes} logical content bytes"
-  shared: "Items kept (%{count}) · Legacy attachments and data shared, linked or used elsewhere"
-  active: "%{calls} active calls · %{attempts} active attempts · %{traces} active traces match and remain included in the preview."
-  snapshot: Results use one read-only snapshot. Later calls can change the impact. Run another preview when needed.
-  bytesHint: Logical bytes include request bodies, response chunks, and removable content objects. Headers and metadata are excluded. This does not measure reclaimable disk space.
-
-backups:
-  title: Database upgrade backups
-  show: View backup list
-  hide: Hide list
-  notice: Files are matched by the upgrade backup naming pattern alone. Contents and recoverability have not been checked. Older backups may contain sensitive information.
-  time: Time in filename (UTC)
-  version: Database version before upgrade
-  size: File size (bytes)
-  loading: Loading backup list…
-  empty: No matching upgrade backups found.
-  failed: Could not read the backup list. Check access to the backup directory and try again.
-  limit: The backup scan limit was exceeded. The full list is unavailable.
-
-commit:
-  title: Git commit messages
-  edit: Configure
-  scope: Configure the model, prompt and diff limit used by Cursor’s native Git commit message button without changing your default model.
-  disclosure: When Cursor takeover is on and a model is selected, clicking Cursor’s commit message button sends the prompt, diff and recent commit context to that model’s provider. Charges may apply.
-  model: Commit message model
-  disabled: Off · No forwarding to Cursor
-  missing: Model unavailable. Choose another model or turn this off.
-  prompt: Commit message prompt
-  builtIn: "Built-in prompt · %{language}"
-  reset: "Use built-in prompt · %{language}"
-  promptInvalid: Enter text up to 64 KiB or clear the field to use the built-in prompt.
-  limit: Diff character limit
-  limitHint: 1,000–40,000 Unicode characters in total (default 40,000), up to 16,000 per block.
-  limitInvalid: Enter a whole number from 1,000 to 40,000.
-  loading: Loading commit settings…
-  loadFailed: Could not load commit settings. Try again.
-  saveFailed: Could not save commit settings. Check the model and try again.
-
-recording:
-  title: Detailed logging
-  loading: Checking detailed logging…
-  enabled: Detailed logging is on. The gateway may save request and response bodies locally and trace requests to Cursor’s official service.
-  disabled: Detailed logging is off. The gateway still records status and known usage for local model calls. It creates no new official Cursor traces.
-  history: Existing records may contain request and response bodies. Choose “%{preview}” under Storage to check the cleanup scope.
-  disable: Turn off detailed logging
-  question: Turn off detailed logging?
-  impact: The gateway will stop saving request and response bodies for new calls and creating official Cursor traces. It will still record status and known usage for local model calls. Calls in progress keep their original setting. Existing records stay intact.
-  confirm: Turn off
-  saving: Turning off detailed logging and checking the result…
-  loadFailed: Could not read the detailed logging setting. Try again.
-  saveFailed: Could not confirm that detailed logging is off. Retry only checks the current setting.
 
 external:
   title: External API
@@ -575,15 +420,15 @@ external:
   key: Separate access key
   keepKey: Leave blank to keep saved key
   keyHint: Generate a random key of 32–128 characters using only A–Z, a–z, 0–9, underscores and hyphens. Never use a provider key.
-  keepKeyHint: Leave blank to keep the saved key in the system credential store, or enter a new 32–128 character key (A–Z, a–z, 0–9, _, -) to rotate it.
-  lifetime: Port and auto-start state are saved locally, and the key is stored in the system credential store. Stopping disables auto-start while keeping your saved port and key.
+  keepKeyHint: Leave blank to keep the encrypted saved key, or enter a new 32–128 character key (A–Z, a–z, 0–9, _, -) to rotate it.
+  lifetime: Port, auto-start state, and encrypted key are saved in the local database. Stopping disables auto-start while keeping your saved port and key.
   confirmStart: Start API
   confirmConfigure: Save and start
   portUnavailable: This port is unavailable. Choose a different port or leave it blank.
-  invalid: Invalid settings. Check the port and re-enter the separate access key.
-  startFailed: Could not confirm startup. Check the API status before trying again.
-  stopFailed: Could not confirm shutdown. The API may still be running. Check its status before trying again.
-  expired: The API status changed. Close this dialog and check the current status before confirming again.
+  invalid: Invalid port or access key.
+  startFailed: Could not confirm startup. Check status.
+  stopFailed: Could not confirm shutdown. Check status.
+  expired: Status changed. Close and check again.
 
 cursorProxy:
   title: Cursor integration
@@ -597,20 +442,12 @@ cursorProxy:
   untrustedHint: Certificate generated, but not yet trusted by the system. Run the command below in a terminal, then refresh.
   readyOffHint: Local CA certificate is trusted. Turn on the status bar switch to start the local proxy and apply Cursor settings.
   readyOnHint: Local proxy is active. Pick your enabled models directly in Cursor’s model picker.
-  requireTrust: Initialize and trust the local CA certificate first before turning on Cursor takeover.
+  requireTrust: Initialize and trust the local CA first.
   selectCommand: Select command
   commandShortcut: "Press %{shortcut} to copy the command"
   proxyUrl: Local proxy
   settingsApplied: Cursor settings applied
   settingsPending: Cursor settings not applied
-
-preflight:
-  scope: Local check only · No request sent · Cursor Agent not verified
-  supported: Gateway supports this protocol for Agent requests
-  unsupported: Gateway does not support this protocol for Agent requests
-  enabled: API key saved · not verified
-  blocked: No API key configured for this channel
-  unknown: Channel API key status unknown
 
 settings:
   launchAtLogin: Launch at login
@@ -628,10 +465,7 @@ settings:
   preferenceReadFailed: Could not load this preference.
   preferenceWriteFailed: This change applies for now, but could not be saved.
   saveDialogHint: While the system save window is open, use its Cancel button. Another operation of the same kind can start after that window closes.
-  storage: Storage
   independent: This build uses a separate database and does not sync with the installed app.
-  installed: The installed app keeps your existing database and backs it up before upgrading it.
-  records: "%{calls} calls · %{traces} traces"
   language: Interface language
   system: Use system settings
   localInference: Cursor takeover
@@ -650,20 +484,14 @@ settings:
   connectedHint: Cursor requests have been verified through the local proxy.
   unsupportedMode: This mode does not support local inference.
   inferenceScope: Starts the local HTTPS proxy and applies Cursor proxy settings to route selected models to your channels. Turning off restores Cursor settings.
-  privacy: The request log can show metadata including the destination, call ID and session ID. It hides request bodies and API keys.
   theme: Appearance
   light: Light
   dark: Dark
-  version: App version
+  defaultContext: Default context
+  defaultContextHint: Default for models without a custom context window. Context windows declared when fetching models are filled in automatically on save.
   test: Test
-  chooseDefault: Choose a default model in Models to test it here.
-  confirm: This sends the provider one request with only a fixed text prompt. You may be charged.
-  unknownRecipient: Cannot verify the test destination. Check the model’s provider settings before sending.
-  testing: Testing…
-  stop: Stop test
+  stop: Stop
   stopping: Stopping…
   cancelled: Test canceled
-  cancel: Cancel
   ok: Test passed
   failed: Test failed
-  send: Confirm and send

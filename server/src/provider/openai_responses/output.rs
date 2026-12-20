@@ -33,14 +33,43 @@ fn index(field: &Value) -> Result<usize> {
         .ok_or_else(conflict)
 }
 
-fn bind(slot: &mut Option<String>, value: &Value, bytes: &mut usize) -> Result<bool> {
+fn non_empty_str(value: &Value) -> Result<Option<&str>> {
     if value.is_null() {
-        return Ok(false);
+        return Ok(None);
     }
-    let text = value
+    value
         .as_str()
         .filter(|text| !text.trim().is_empty())
-        .ok_or_else(conflict)?;
+        .map(Some)
+        .ok_or_else(conflict)
+}
+
+fn normalize_reasoning_summary(value: &Value) -> Value {
+    let Some(entries) = value.as_array() else {
+        return value.clone();
+    };
+    let normalized = entries
+        .iter()
+        .map(|entry| {
+            let Some(object) = entry.as_object() else {
+                return entry.clone();
+            };
+            if object.contains_key("text") && !object.contains_key("type") {
+                let mut canonical = object.clone();
+                canonical.insert("type".into(), json!("summary_text"));
+                Value::Object(canonical)
+            } else {
+                entry.clone()
+            }
+        })
+        .collect();
+    Value::Array(normalized)
+}
+
+fn bind(slot: &mut Option<String>, value: &Value, bytes: &mut usize) -> Result<bool> {
+    let Some(text) = non_empty_str(value)? else {
+        return Ok(false);
+    };
     if let Some(previous) = slot {
         if previous != text {
             return Err(conflict());
@@ -109,6 +138,7 @@ pub(super) struct ResponseOutput {
     declared: HashSet<String>,
     items: HashMap<usize, (&'static str, Option<String>)>,
     item_ids: HashMap<String, usize>,
+    done_items: HashSet<usize>,
     parts: BTreeMap<Part, String>,
     open_text: Option<Part>,
     closed_text: Option<Part>,
@@ -156,9 +186,32 @@ impl ResponseOutput {
     }
 
     fn identify(&mut self, index: usize, kind: &'static str, id: &Value) -> Result<()> {
+        self.identify_with(index, kind, id, None)
+    }
+
+    fn identify_with(
+        &mut self,
+        index: usize,
+        kind: &'static str,
+        id: &Value,
+        terminal_ids: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
         let (previous, known_id) = self.items.entry(index).or_insert((kind, None));
         if *previous != kind {
             return Err(conflict());
+        }
+        if let Some(terminal_ids) = terminal_ids {
+            if let Some(text) = non_empty_str(id)? {
+                if !terminal_ids.insert(text.to_owned()) {
+                    return Err(conflict());
+                }
+            }
+            // Relays translating Chat Completions -> Responses (e.g. sub2api) may
+            // mint fresh synthetic item IDs in the final response.completed snapshot
+            // after output_item.done already completed this output_index.
+            if self.done_items.contains(&index) && known_id.is_some() {
+                return Ok(());
+            }
         }
         if bind(known_id, id, &mut self.bytes)? {
             let key = known_id.as_ref().ok_or_else(conflict)?;
@@ -244,26 +297,49 @@ impl ResponseOutput {
         Ok(())
     }
 
-    fn reasoning(&mut self, index: usize, item: &Value) -> Result<()> {
+    fn reasoning(&mut self, index: usize, item: &Value, from_terminal: bool) -> Result<()> {
         self.end_thinking();
+        let completed_item = from_terminal && self.done_items.contains(&index);
         let saved = self
             .reasoning
             .entry(index)
             .or_insert_with(|| json!({"type":"reasoning"}));
         for field in ["id", "summary", "content", "encrypted_content"] {
-            if !item[field].is_null() {
-                if saved[field].is_null() {
-                    reserve(&mut self.bytes, item[field].to_string().len())?;
-                    saved[field] = item[field].clone();
-                } else if saved[field] != item[field] {
-                    return Err(conflict());
-                }
+            if item[field].is_null() {
+                continue;
+            }
+            if field == "id" && completed_item && !saved[field].is_null() {
+                continue;
+            }
+            let incoming = if field == "summary" {
+                normalize_reasoning_summary(&item[field])
+            } else {
+                item[field].clone()
+            };
+            let empty_summary =
+                field == "summary" && incoming.as_array().is_some_and(Vec::is_empty);
+            let saved_empty_summary =
+                field == "summary" && saved[field].as_array().is_some_and(Vec::is_empty);
+            if saved[field].is_null() || (saved_empty_summary && !empty_summary) {
+                reserve(&mut self.bytes, incoming.to_string().len())?;
+                saved[field] = incoming;
+            } else if empty_summary {
+                continue;
+            } else if saved[field] != incoming {
+                return Err(conflict());
             }
         }
         Ok(())
     }
 
-    fn item(&mut self, index: usize, item: &Value, done: bool, incomplete: bool) -> Result<()> {
+    fn item(
+        &mut self,
+        index: usize,
+        item: &Value,
+        done: bool,
+        incomplete: bool,
+        terminal_ids: Option<&mut HashSet<String>>,
+    ) -> Result<()> {
         if !item["error"].is_null()
             || (done
                 && !item["status"].is_null()
@@ -272,15 +348,16 @@ impl ResponseOutput {
         {
             return Err(conflict());
         }
+        let from_terminal = terminal_ids.is_some();
         match item["type"].as_str() {
             Some("reasoning") => {
-                self.identify(index, "reasoning", &item["id"])?;
+                self.identify_with(index, "reasoning", &item["id"], terminal_ids)?;
                 if done {
-                    self.reasoning(index, item)?;
+                    self.reasoning(index, item, from_terminal)?;
                 }
             }
             Some("message") => {
-                self.identify(index, "message", &item["id"])?;
+                self.identify_with(index, "message", &item["id"], terminal_ids)?;
                 if let Some(content) = item.get("content") {
                     let parts = content
                         .as_array()
@@ -304,7 +381,7 @@ impl ResponseOutput {
                 }
             }
             Some("function_call") => {
-                self.identify(index, "function_call", &item["id"])?;
+                self.identify_with(index, "function_call", &item["id"], terminal_ids)?;
                 let arguments = match item.get("arguments") {
                     None => None,
                     Some(Value::String(text)) if !done && text.is_empty() => None,
@@ -348,10 +425,7 @@ impl ResponseOutput {
             return Ok(Vec::new());
         }
         match kind {
-            "response.output_text.delta"
-            | "response.output_text.done"
-            | "response.content_part.added"
-            | "response.content_part.done" => {
+            "response.output_text.delta" | "response.output_text.done" => {
                 let position = self.position(value, false)?;
                 self.identify(position, "message", &value["item_id"])?;
                 let key = (
@@ -373,17 +447,40 @@ impl ResponseOutput {
                         Fragment::Snapshot(value["text"].as_str().ok_or_else(conflict)?),
                         true,
                     )?,
-                    _ => self.part(key, &value["part"], done)?,
+                    _ => unreachable!(),
+                }
+            }
+            "response.content_part.added" | "response.content_part.done" => {
+                let position = self.position(value, false)?;
+                let part = &value["part"];
+                if matches!(
+                    part["type"].as_str(),
+                    Some("reasoning_text" | "summary_text")
+                ) {
+                    self.identify(position, "reasoning", &value["item_id"])?;
+                    if done {
+                        self.end_thinking();
+                    }
+                } else {
+                    self.identify(position, "message", &value["item_id"])?;
+                    let key = (
+                        position,
+                        value
+                            .get("content_index")
+                            .map(index)
+                            .transpose()?
+                            .unwrap_or(0),
+                    );
+                    self.part(key, part, done)?;
                 }
             }
             "response.output_item.added" | "response.output_item.done" => {
                 let item = &value["item"];
-                self.item(
-                    self.position(value, item["type"] == "function_call")?,
-                    item,
-                    done,
-                    false,
-                )?;
+                let position = self.position(value, item["type"] == "function_call")?;
+                self.item(position, item, done, false, None)?;
+                if done {
+                    self.done_items.insert(position);
+                }
             }
             "response.function_call_arguments.delta" | "response.function_call_arguments.done" => {
                 let position = self.position(value, true)?;
@@ -430,11 +527,12 @@ impl ResponseOutput {
             if !incomplete && self.items.keys().any(|index| *index >= items.len()) {
                 return Err(conflict());
             }
+            let mut terminal_ids = HashSet::new();
             for (position, item) in items.iter().enumerate() {
                 if incomplete && item["type"] != "message" {
                     continue;
                 }
-                self.item(position, item, true, incomplete)?;
+                self.item(position, item, true, incomplete, Some(&mut terminal_ids))?;
                 structured |= item["type"] == "message"
                     && item["content"]
                         .as_array()

@@ -26,7 +26,7 @@ use sqlx::{
     Connection, Row, SqliteConnection, SqlitePool,
 };
 
-use crate::{store::Credentials, Error, Result};
+use crate::{store::credentials::CredentialStore, Error, Result};
 
 pub use backup::UpgradeBackup;
 pub(super) use backup::{cleanup_failed_fresh_init, prepare};
@@ -149,13 +149,25 @@ pub(super) async fn run(
     pool: &SqlitePool,
     database_path: &Path,
     fresh: bool,
-    credentials: &Credentials,
+    writable: bool,
+    credentials: &CredentialStore,
 ) -> Result<()> {
     tracing::info!("running database migrations with diagnostics");
     log_database_files(database_path);
     log_sqlite_state(pool).await?;
 
     let mut connection = pool.acquire().await?;
+    if !writable {
+        let mut transaction = connection.begin().await?;
+        let (migrator, applied) = validated_history(&mut transaction, false).await?;
+        transaction.commit().await?;
+        if applied.len() != migrator.iter().count() {
+            return Err(Error::Store(
+                "read-only database requires pending migrations".into(),
+            ));
+        }
+        return Ok(());
+    }
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let (migrator, applied) = validated_history(&mut transaction, fresh).await?;
     if applied.len() == migrator.iter().count() {
@@ -223,7 +235,6 @@ pub(super) async fn run(
         }
     };
     if let Err(error) = commit {
-        assignments.cleanup(credentials).await;
         if backup.is_some() {
             connection.close_on_drop();
         }
@@ -249,7 +260,7 @@ async fn apply_pending(
     migrator: &Migrator,
     completed: usize,
     assignments: &mut credentials::Assignments,
-    credentials: &Credentials,
+    credentials: &CredentialStore,
 ) -> Result<()> {
     let result = async {
         for (index, migration) in migrator.iter().enumerate().skip(completed) {
@@ -537,7 +548,8 @@ mod tests {
                 &pool,
                 Path::new("line-ending-compatibility.db"),
                 false,
-                &Credentials::default(),
+                true,
+                &CredentialStore::unavailable(pool.clone()),
             )
             .await
             .unwrap();
@@ -587,7 +599,7 @@ mod tests {
                 vec![
                     1, 2, 3, 4, 5, 6, 7, 8, 9, 1000, 1001, 1002, 1003, 1004, 1005, 1006, 1007,
                     1008, 1009, 1010, 1011, 1012, 1013, 1014, 1015, 1016, 1017, 1018, 1019, 1020,
-                    1021, 1022, 1023, 1024, 1025
+                    1021, 1022, 1023, 1024, 1025, 1026, 1027
                 ]
             );
             assert_eq!(checkpoint_table_exists, 1);
@@ -624,7 +636,8 @@ mod tests {
             &pool,
             Path::new("stable-identity.db"),
             false,
-            &Credentials::fixture(),
+            true,
+            &CredentialStore::ephemeral(pool.clone()),
         )
         .await
         .unwrap();
@@ -861,10 +874,7 @@ mod tests {
         }
         pool.close().await;
 
-        let credentials = Credentials::fixture();
-        let store = crate::store::Store::connect_with_credentials(&database_url, credentials)
-            .await
-            .unwrap();
+        let store = crate::store::Store::connect(&database_url).await.unwrap();
         let original_a = store.model("legacy-a").await.unwrap().unwrap();
         let original_b = store.model("legacy-b").await.unwrap().unwrap();
         assert_eq!(original_a.model_id, "model-a");
@@ -968,7 +978,10 @@ mod tests {
             .delete_model("legacy-a", Some(&refreshed.revision))
             .await
             .unwrap();
-        assert_eq!(store.default_model_id().await.unwrap(), None);
+        assert_eq!(
+            store.default_model_id().await.unwrap().as_deref(),
+            Some("legacy-b")
+        );
         assert!(store.model("legacy-a").await.unwrap().is_none());
         assert_eq!(
             store.model("legacy-b").await.unwrap().unwrap().model_id,

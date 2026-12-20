@@ -3,6 +3,7 @@ import { cleanup, effect, platform, signal, Text, View, type ViewRef } from "nsh
 import { Button, Dialog, Input } from "nsh/base";
 import { t } from "nsh/i18n";
 import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
+import { DEFAULT_TOAST_TIMEOUT, ToastViewport, useToast } from "../ui/Toast";
 
 export type ExternalApiChange = "starting" | "stopping";
 
@@ -19,7 +20,7 @@ interface ExternalProps {
   actions: ExternalApiActions;
 }
 
-const buttonClass = "h-8 shrink-0 justify-center rounded-lg border border-border px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const buttonClass = "h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 const fieldClass = "h-8 rounded-lg border border-input bg-background px-2.5 text-[13px] text-foreground disabled:opacity-50 focus:border-primary placeholder:text-muted-foreground";
 const address = (port: number) => `http://127.0.0.1:${port}/byok/v1`;
 
@@ -71,6 +72,7 @@ function sameExternalState(left: ExternalApiState, right: ExternalApiState) {
 }
 
 function ApiDialog(props: ExternalProps & { initial: ExternalApiState; close: () => void }) {
+  const toast = useToast();
   const initial = props.initial;
   const baseline = signal(initial);
   const reconfiguring = initial.enabled || initial.running;
@@ -95,6 +97,21 @@ function ApiDialog(props: ExternalProps & { initial: ExternalApiState; close: ()
   cleanup(() => {
     active = false;
     key.set("");
+    toast.clear("external-dialog");
+  });
+  effect(() => {
+    const message = issue();
+    if (!message) {
+      toast.clear("external-dialog");
+      return;
+    }
+    toast.show({
+      id: "external-dialog",
+      testID: "external-error",
+      tone: "error",
+      message: () => t(message),
+      timeout: expired() ? null : DEFAULT_TOAST_TIMEOUT,
+    });
   });
   effect(() => {
     if (submitting()) return;
@@ -153,10 +170,10 @@ function ApiDialog(props: ExternalProps & { initial: ExternalApiState; close: ()
       accessibilityDescription={t("external.disclosure")} animation="fade" backdropClass="bg-black/45"
       closeOnEscape={!submitting()} closeOnBackdropPress={false} closeOnSwipe={false} onOpenChange={cancel}
       class="m-auto w-[90%] max-w-[620px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl">
-      <View class="border-b border-border bg-muted/50 px-[18px] py-3">
+      <View selectable class="border-b border-border bg-muted/50 px-[18px] py-3">
         <Text role="header" class="text-sm font-semibold text-foreground">{title()}</Text>
       </View>
-      <View class="gap-3 px-[18px] py-4">
+      <View selectable class="gap-3 px-[18px] py-4">
         <Text testID="external-disclosure" role="text" class="text-[13px] font-medium text-foreground">{t("external.disclosure")}</Text>
         <View class="gap-1">
           <Text class="text-xs font-medium text-foreground">{t("external.port")}</Text>
@@ -176,9 +193,6 @@ function ApiDialog(props: ExternalProps & { initial: ExternalApiState; close: ()
           <Text class={invalidKey() ? "text-xs text-destructive" : "text-xs text-muted-foreground"}>{keyHint()}</Text>
         </View>
         <Text testID="external-lifetime" role="text" class="text-xs text-muted-foreground">{t("external.lifetime")}</Text>
-        <If when={issue()}>
-          {message => <Text testID="external-error" role="alert" class="text-xs text-destructive">{t(message())}</Text>}
-        </If>
       </View>
       <View class="flex-row justify-end gap-2 border-t border-border px-[18px] py-3">
         <Button testID="external-cancel" disabled={submitting()} onPress={cancel} class={buttonClass}>
@@ -190,11 +204,13 @@ function ApiDialog(props: ExternalProps & { initial: ExternalApiState; close: ()
           <Text class="text-[13px] font-medium text-primary-foreground">{confirmLabel()}</Text>
         </Button>
       </View>
+      <ToastViewport inDialog />
     </Dialog>
   );
 }
 
 export function ExternalApi(props: ExternalProps) {
+  const toast = useToast();
   const dialog = signal<ExternalApiState>();
   const stopFailed = signal(false);
   const active = () => props.current.enabled || props.current.running;
@@ -214,6 +230,23 @@ export function ExternalApi(props: ExternalProps) {
     if (!active() && !props.current.stopping) stopFailed.set(false);
   });
 
+  effect(() => {
+    const message = dialog() ? undefined : cardError();
+    if (!message) {
+      toast.clear("external-card");
+      return;
+    }
+    toast.show({
+      id: "external-card",
+      testID: "external-card-error",
+      tone: "error",
+      message: () => t(message),
+      timeout: props.current.error ? null : DEFAULT_TOAST_TIMEOUT,
+    });
+  });
+
+  cleanup(() => toast.clear("external-card"));
+
   function openConfigure() {
     if (configureBlocked()) return;
     stopFailed.set(false);
@@ -232,7 +265,7 @@ export function ExternalApi(props: ExternalProps) {
 
   return (
     <View testID="external-card" class="rounded-[14px] border border-border bg-card">
-      <View class="h-11 flex-row items-center justify-between gap-3 rounded-t-[14px] border-b border-border bg-muted/50 px-[18px]">
+      <View selectable class="h-11 flex-row items-center justify-between gap-3 rounded-t-[14px] border-b border-border bg-muted/50 px-[18px]">
         <Text role="header" class="text-sm font-semibold text-foreground">{t("external.title")}</Text>
         <Text testID="external-state" role="text" accessibilityLiveRegion="polite"
           class={status() === "running" ? "text-xs font-medium text-primary" : status() === "failed" ? "text-xs font-medium text-destructive" : "text-xs text-muted-foreground"}>
@@ -242,13 +275,12 @@ export function ExternalApi(props: ExternalProps) {
       <View class="flex-row items-center gap-3 px-[18px] py-3.5">
         <View class="min-w-0 flex-1 gap-1">
           <If when={props.current.running && props.current.listeningPort ? props.current.listeningPort : undefined}
-            else={<Text class="text-[13px] text-foreground">{t("external.scope")}</Text>}>
+            else={<View selectable><Text class="text-[13px] text-foreground">{t("external.scope")}</Text></View>}>
             {port => <ApiAddress port={port()} disabled={stopBlocked()} />}
           </If>
-          <If when={cardError()}>
-            {message => <Text testID="external-card-error" role="alert" class="text-xs text-destructive">{t(message())}</Text>}
-          </If>
-          <Text testID="external-routes" role="text" class="text-xs text-muted-foreground">{t("external.routes")}</Text>
+          <View selectable>
+            <Text testID="external-routes" role="text" class="text-xs text-muted-foreground">{t("external.routes")}</Text>
+          </View>
         </View>
         <If when={active()} else={
           <Button testID="external-open" hasPopup disabled={configureBlocked()} onPress={openConfigure}

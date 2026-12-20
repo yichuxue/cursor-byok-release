@@ -3,10 +3,10 @@ import { Radio, RadioGroup } from "nsh/base";
 import { t } from "nsh/i18n";
 
 export const protocols = [
-  { value: "openai-chat", label: "OpenAI Chat", path: "/chat/completions" },
-  { value: "openai-responses", label: "OpenAI Responses", path: "/responses" },
-  { value: "anthropic", label: "Anthropic", path: "/messages" },
-  { value: "gemini", label: "Gemini", path: "/models" },
+  { value: "openai-chat", label: "OpenAI Chat" },
+  { value: "openai-responses", label: "OpenAI Responses" },
+  { value: "anthropic", label: "Anthropic" },
+  { value: "gemini", label: "Gemini" },
 ];
 
 export function protocolLabel(value: string) {
@@ -19,7 +19,12 @@ export function ProtocolSelector(props: {
   disabled?: boolean;
 }) {
   return (
-    <RadioGroup axis="horizontal" accessibilityLabel={t("models.protocol")} class="shrink-0 flex-row gap-0.5 rounded-[9px] border border-border bg-capsule p-0.5">
+    <RadioGroup
+      axis="horizontal"
+      accessibilityLabel={t("models.protocol")}
+      style={{ userSelect: "none" }}
+      class="shrink-0 flex-row gap-0.5 rounded-[9px] border border-foreground/[0.08] bg-background p-0.5"
+    >
       <Each of={protocols}>
         {option => {
           const selected = () => props.value === option().value;
@@ -30,11 +35,15 @@ export function ProtocolSelector(props: {
               checked={selected()}
               disabled={props.disabled}
               onChange={({ checked }) => { if (checked) props.select(option().value); }}
-              class={`h-6 flex-row items-center justify-center gap-1.5 rounded-[7px] px-[9px] focus-visible:ring-2 focus-visible:ring-primary disabled:opacity-50 ${
-                selected() ? "bg-selected shadow-sm" : "hover:bg-muted"
+              class={`group h-6 flex-row items-center justify-center rounded-[7px] border px-2.5 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:opacity-50 ${
+                selected()
+                  ? "cursor-default border-foreground/[0.16] bg-selected shadow-sm"
+                  : "cursor-pointer border-transparent bg-transparent hover:bg-foreground/[0.07] active:bg-foreground/[0.12]"
               }`}
             >
-              <Text class={selected() ? "text-xs font-semibold text-foreground" : "text-xs font-medium text-muted-foreground"}>{option().label}</Text>
+              <Text class={`text-xs font-medium transition-colors duration-150 ${
+                selected() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+              }`}>{option().label}</Text>
             </Radio>
           );
         }}

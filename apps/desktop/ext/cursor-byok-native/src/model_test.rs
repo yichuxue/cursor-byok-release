@@ -8,6 +8,7 @@ pub struct ModelTestReceipt {
     pub call_id: String,
     pub status: String,
     pub issue: Option<String>,
+    pub detail: Option<String>,
     pub metrics: Option<ModelTestMetrics>,
 }
 
@@ -36,12 +37,42 @@ impl From<ModelConnectivityResult> for ModelTestMetrics {
     }
 }
 
+fn safe_error_code(code: &str) -> Option<&str> {
+    let valid = !code.is_empty()
+        && code.len() <= 32
+        && !code.to_ascii_lowercase().starts_with("sk-")
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    valid.then_some(code)
+}
+
+fn provider_error_detail(error: &cursor_server::Error) -> Option<String> {
+    let cursor_server::Error::Provider(message) = error else {
+        return None;
+    };
+    let status = message
+        .split_whitespace()
+        .find(|token| token.len() == 3 && token.bytes().all(|byte| byte.is_ascii_digit()))
+        .and_then(|token| token.parse::<u16>().ok())
+        .filter(|status| (400..=599).contains(status))?;
+    let code = message
+        .rsplit_once("(code ")
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .and_then(safe_error_code);
+    Some(match code {
+        Some(code) => format!("HTTP {status} · {code}"),
+        None => format!("HTTP {status}"),
+    })
+}
+
 impl ModelTestReceipt {
     pub(crate) fn cancelled(call_id: String) -> Self {
         Self {
             call_id,
             status: "cancelled".into(),
             issue: None,
+            detail: None,
             metrics: None,
         }
     }
@@ -55,15 +86,20 @@ impl From<cursor_server::control::ModelTestReceipt> for ModelTestReceipt {
                 call_id,
                 status: "ok".into(),
                 issue: None,
+                detail: None,
                 metrics: Some(metrics.into()),
             },
             Err(cursor_server::Error::Cancelled) => Self::cancelled(call_id),
-            Err(error) => Self {
-                call_id,
-                status: "failed".into(),
-                issue: Some(gateway_error(error, "model test failed").into()),
-                metrics: None,
-            },
+            Err(error) => {
+                let detail = provider_error_detail(&error);
+                Self {
+                    call_id,
+                    status: "failed".into(),
+                    issue: Some(gateway_error(error, "model test failed").into()),
+                    detail,
+                    metrics: None,
+                }
+            }
         }
     }
 }
@@ -89,5 +125,34 @@ mod tests {
             assert_eq!(metrics.first_valid_response_ms, None);
             assert!(!format!("{metrics:?}").contains("private test text"));
         }
+    }
+
+    #[test]
+    fn provider_error_detail_extracts_status_and_safe_code_only() {
+        assert_eq!(
+            provider_error_detail(&cursor_server::Error::Provider(
+                "OpenAI Chat 429 Too Many Requests (code 1302)".into()
+            ))
+            .as_deref(),
+            Some("HTTP 429 · 1302")
+        );
+        assert_eq!(
+            provider_error_detail(&cursor_server::Error::Provider(
+                "OpenAI Chat 400 Bad Request".into()
+            ))
+            .as_deref(),
+            Some("HTTP 400")
+        );
+        assert_eq!(
+            provider_error_detail(&cursor_server::Error::Provider(
+                "OpenAI Chat 429 Too Many Requests (code sk-secret)".into()
+            ))
+            .as_deref(),
+            Some("HTTP 429")
+        );
+        assert_eq!(
+            provider_error_detail(&cursor_server::Error::Config("429".into())),
+            None
+        );
     }
 }

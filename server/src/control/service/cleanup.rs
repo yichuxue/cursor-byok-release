@@ -99,20 +99,15 @@ impl ControlService {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::{app::DesktopGateway, store::Credentials};
+    use crate::app::DesktopGateway;
 
     const ALL: StatisticsStorageScope = StatisticsStorageScope::All;
 
     async fn fixture() -> (tempfile::TempDir, DesktopGateway) {
         let directory = tempfile::tempdir().unwrap();
-        let gateway = DesktopGateway::open_with_credentials(
-            directory.path(),
-            "test".into(),
-            Default::default(),
-            Credentials::fixture(),
-        )
-        .await
-        .unwrap();
+        let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+            .await
+            .unwrap();
         sqlx::query(
             "INSERT INTO cursor_run_traces(
                 request_id, route, status, detail_status, received_at_ms, finished_at_ms

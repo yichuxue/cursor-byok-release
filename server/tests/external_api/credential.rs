@@ -22,6 +22,7 @@ async fn check_credential_availability(channel: bool) {
                 },
                 std::slice::from_ref(&input.model_id),
                 "",
+                &std::collections::BTreeMap::new(),
             )
             .await
             .unwrap();
@@ -38,8 +39,16 @@ async fn check_credential_availability(channel: bool) {
         .unwrap();
     let reference = &model.credential_ref;
     assert!(uuid::Uuid::parse_str(reference).is_ok());
-    let source = fixtures::credentials::path(fixture._directory.path()).join(reference);
-    let paused = source.with_extension("offline");
+    let (ciphertext, created_at_ms): (Vec<u8>, i64) = sqlx::query_as(
+        "SELECT ciphertext, created_at_ms FROM credentials WHERE credential_ref = ?1",
+    )
+    .bind(reference)
+    .fetch_one(fixture.store.pool())
+    .await
+    .unwrap();
+    assert!(!ciphertext
+        .windows(input.api_key.len())
+        .any(|window| window == input.api_key.as_bytes()));
     let unavailable = cursor_server::Error::CredentialsUnavailable.to_string();
     let check_public = |text: &str| {
         assert!(!text.contains(reference));
@@ -48,8 +57,25 @@ async fn check_credential_availability(channel: bool) {
 
     for stage in ["initial", "offline", "restored"] {
         match stage {
-            "offline" => std::fs::rename(&source, &paused).unwrap(),
-            "restored" => std::fs::rename(&paused, &source).unwrap(),
+            "offline" => {
+                sqlx::query("DELETE FROM credentials WHERE credential_ref = ?1")
+                    .bind(reference)
+                    .execute(fixture.store.pool())
+                    .await
+                    .unwrap();
+            }
+            "restored" => {
+                sqlx::query(
+                    "INSERT INTO credentials(credential_ref, ciphertext, created_at_ms)
+                     VALUES (?1, ?2, ?3)",
+                )
+                .bind(reference)
+                .bind(&ciphertext)
+                .bind(created_at_ms)
+                .execute(fixture.store.pool())
+                .await
+                .unwrap();
+            }
             _ => {}
         }
         let (status, catalog) = send(

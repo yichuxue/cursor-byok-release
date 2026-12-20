@@ -19,7 +19,6 @@ test("the date and model filter explains all history at minimum size and only ap
   for (const [locale, label, hint, history] of [
     ["zh-CN", "时间和模型", "不含结束时刻", "全部历史"],
     ["en-US", "Dates & models", "end time is excluded", "All history"],
-    ["pt-BR", "Datas e modelos", "horário de término não é incluído", "Todo o histórico"],
   ]) {
     const app = await desktop({}, locale);
     await app.press("nav-calls");

@@ -199,3 +199,240 @@ fn accumulated_bytes_and_output_indices_are_bounded() {
     let too_many = json!({"output_index":MAX_ITEMS,"delta":"private"});
     assert_rejected(output.observe("response.output_text.delta", &too_many));
 }
+
+#[test]
+fn reasoning_content_parts_do_not_conflict_with_message_output_parts() {
+    let mut output = ResponseOutput::default();
+    let reasoning_item = json!({
+        "type": "reasoning",
+        "id": "rs_1",
+        "status": "completed",
+        "summary": [],
+        "content": [{"type": "reasoning_text", "text": "Simple."}],
+        "encrypted_content": null
+    });
+    let message_item = json!({
+        "type": "message",
+        "id": "msg_1",
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": "OK", "annotations": []}]
+    });
+    let mut emitted = Vec::new();
+    for (kind, event) in [
+        (
+            "response.output_item.added",
+            json!({"output_index":0,"item":{"type":"reasoning","id":"rs_1","status":"in_progress","content":[],"summary":[]}}),
+        ),
+        (
+            "response.content_part.added",
+            json!({"output_index":0,"content_index":0,"item_id":"rs_1","part":{"type":"reasoning_text","text":""}}),
+        ),
+        (
+            "response.reasoning_text.delta",
+            json!({"output_index":0,"content_index":0,"item_id":"rs_1","delta":"Simple."}),
+        ),
+        (
+            "response.reasoning_text.done",
+            json!({"output_index":0,"content_index":0,"item_id":"rs_1","text":"Simple."}),
+        ),
+        (
+            "response.content_part.done",
+            json!({"output_index":0,"content_index":0,"item_id":"rs_1","part":{"type":"reasoning_text","text":"Simple."}}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":0,"item":reasoning_item}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"output_index":1,"item":{"type":"message","id":"msg_1","role":"assistant","status":"in_progress","content":[]}}),
+        ),
+        (
+            "response.content_part.added",
+            json!({"output_index":1,"content_index":0,"item_id":"msg_1","part":{"type":"output_text","text":"","annotations":[]}}),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"output_index":1,"content_index":0,"item_id":"msg_1","delta":"OK"}),
+        ),
+        (
+            "response.output_text.done",
+            json!({"output_index":1,"content_index":0,"item_id":"msg_1","text":"OK"}),
+        ),
+        (
+            "response.content_part.done",
+            json!({"output_index":1,"content_index":0,"item_id":"msg_1","part":{"type":"output_text","text":"OK","annotations":[]}}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":1,"item":message_item}),
+        ),
+    ] {
+        emitted.extend(output.observe(kind, &event).unwrap());
+    }
+    let (tail, reason) = output
+        .finish(&json!({"output":[reasoning_item, message_item]}), false)
+        .unwrap();
+    emitted.extend(tail);
+    assert_eq!(reason, FinishReason::Stop);
+    assert_eq!(
+        &emitted[..6],
+        &[
+            ModelEvent::ThinkingStart,
+            ModelEvent::ThinkingDelta("Simple.".into()),
+            ModelEvent::ThinkingEnd,
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta("OK".into()),
+            ModelEvent::TextEnd,
+        ]
+    );
+
+    // A reasoning_text content part on an already-identified message item is still rejected.
+    let mut mismatch = ResponseOutput::default();
+    mismatch
+        .observe(
+            "response.output_item.added",
+            &json!({"output_index":0,"item":{"type":"message","id":"msg_1","content":[]}}),
+        )
+        .unwrap();
+    assert_rejected(mismatch.observe(
+        "response.content_part.added",
+        &json!({"output_index":0,"content_index":0,"item_id":"msg_1","part":{"type":"reasoning_text","text":""}}),
+    ));
+}
+
+#[test]
+fn terminal_snapshot_tolerates_relay_regenerated_item_ids_and_canonical_reasoning_summary() {
+    let mut output = with_lookup();
+    let mut emitted = Vec::new();
+    for (kind, event) in [
+        (
+            "response.output_item.added",
+            json!({"output_index":0,"item":{"type":"reasoning","id":"item_stream_rs","status":"in_progress","summary":[]}}),
+        ),
+        (
+            "response.reasoning_summary_text.delta",
+            json!({"output_index":0,"summary_index":0,"item_id":"item_stream_rs","delta":"Need OK."}),
+        ),
+        (
+            "response.reasoning_summary_text.done",
+            json!({"output_index":0,"summary_index":0,"item_id":"item_stream_rs","text":"Need OK."}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":0,"item":{"type":"reasoning","id":"item_stream_rs","status":"completed","summary":[{"text":"Need OK."}]}}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"output_index":1,"item":{"type":"message","id":"item_stream_msg","role":"assistant","status":"in_progress","content":[{"type":"output_text","text":"","annotations":[],"logprobs":[]}]}}),
+        ),
+        (
+            "response.content_part.added",
+            json!({"output_index":1,"content_index":0,"item_id":"item_stream_msg","part":{"type":"output_text","text":"","annotations":[],"logprobs":[]}}),
+        ),
+        (
+            "response.output_text.delta",
+            json!({"output_index":1,"content_index":0,"item_id":"item_stream_msg","delta":"OK"}),
+        ),
+        (
+            "response.output_text.done",
+            json!({"output_index":1,"content_index":0,"item_id":"item_stream_msg","text":"OK"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":1,"item":{"type":"message","id":"item_stream_msg","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK","annotations":[],"logprobs":[]}]}}),
+        ),
+        (
+            "response.output_item.added",
+            json!({"output_index":2,"item":{"type":"function_call","id":"item_stream_fc","call_id":"call_1","name":"lookup","arguments":""}}),
+        ),
+        (
+            "response.function_call_arguments.delta",
+            json!({"output_index":2,"item_id":"item_stream_fc","delta":"{}"}),
+        ),
+        (
+            "response.output_item.done",
+            json!({"output_index":2,"item":{"type":"function_call","id":"item_stream_fc","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}}),
+        ),
+    ] {
+        emitted.extend(output.observe(kind, &event).unwrap());
+    }
+
+    // Relay finalizes response.completed with freshly generated synthetic item_* IDs
+    // and canonical {"type":"summary_text","text":...} summary packaging.
+    let completed = json!({
+        "id": "chatcmpl-relay-1",
+        "status": "completed",
+        "output": [
+            {"type":"reasoning","id":"item_final_rs","status":"completed","summary":[{"type":"summary_text","text":"Need OK."}]},
+            {"type":"message","id":"item_final_msg","role":"assistant","status":"completed","content":[{"type":"output_text","text":"OK"}]},
+            {"type":"function_call","id":"item_final_fc","call_id":"call_1","name":"lookup","arguments":"{}","status":"completed"}
+        ]
+    });
+    let (tail, reason) = output.finish(&completed, false).unwrap();
+    emitted.extend(tail);
+    assert_eq!(reason, FinishReason::ToolUse);
+    assert_eq!(
+        &emitted[..6],
+        &[
+            ModelEvent::ThinkingStart,
+            ModelEvent::ThinkingDelta("Need OK.".into()),
+            ModelEvent::ThinkingEnd,
+            ModelEvent::TextStart,
+            ModelEvent::TextDelta("OK".into()),
+            ModelEvent::TextEnd,
+        ]
+    );
+    assert!(matches!(
+        emitted.last(),
+        Some(ModelEvent::ProviderReplayState(state))
+            if state.value == json!({"items":[{"type":"reasoning","id":"item_stream_rs","summary":[{"type":"summary_text","text":"Need OK."}]}]})
+    ));
+
+    // Security invariants remain enforced even after output_item.done:
+    // 1) Duplicate item IDs across items in response.completed are rejected.
+    let mut dup = ResponseOutput::default();
+    dup.observe(
+        "response.output_item.done",
+        &json!({"output_index":0,"item":{"type":"reasoning","id":"rs_a","status":"completed","summary":[]}}),
+    )
+    .unwrap();
+    dup.observe(
+        "response.output_item.done",
+        &json!({"output_index":1,"item":{"type":"message","id":"msg_a","status":"completed","content":[{"type":"output_text","text":"OK"}]}}),
+    )
+    .unwrap();
+    assert_rejected(dup.finish(
+        &json!({"output":[
+            {"type":"reasoning","id":"same_id","status":"completed","summary":[]},
+            {"type":"message","id":"same_id","status":"completed","content":[{"type":"output_text","text":"OK"}]}
+        ]}),
+        false,
+    ));
+
+    // 2) Conflicting reasoning summary text or conflicting message text is still rejected.
+    let mut bad_summary = ResponseOutput::default();
+    bad_summary
+        .observe(
+            "response.output_item.done",
+            &json!({"output_index":0,"item":{"type":"reasoning","id":"rs_a","status":"completed","summary":[{"text":"Need OK."}]}}),
+        )
+        .unwrap();
+    assert_rejected(bad_summary.finish(
+        &json!({"output":[{"type":"reasoning","id":"rs_b","status":"completed","summary":[{"type":"summary_text","text":"private"}]}]}),
+        false,
+    ));
+
+    let mut bad_text = ResponseOutput::default();
+    bad_text
+        .observe(
+            "response.output_item.done",
+            &json!({"output_index":0,"item":{"type":"message","id":"msg_a","status":"completed","content":[{"type":"output_text","text":"OK"}]}}),
+        )
+        .unwrap();
+    assert_rejected(bad_text.finish(
+        &json!({"output":[{"type":"message","id":"msg_b","status":"completed","content":[{"type":"output_text","text":"private"}]}]}),
+        false,
+    ));
+}

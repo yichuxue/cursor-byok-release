@@ -322,7 +322,6 @@ test("all three search modes and the ID hint fit the minimum window in every lan
   for (const [locale, label, all, call, session, hint] of [
     ["zh-CN", "搜索方式", "综合搜索", "精确匹配调用 ID", "精确匹配会话 ID", "请输入完整的会话 ID。"],
     ["en-US", "Search mode", "All fields", "Exact call ID", "Exact session ID", "Enter the full session ID."],
-    ["pt-BR", "Modo de busca", "Todos os campos", "ID exato da chamada", "ID exato da sessão", "Digite o ID completo da sessão."],
   ]) {
     const app = await desktop({}, locale);
     await app.press("nav-calls");

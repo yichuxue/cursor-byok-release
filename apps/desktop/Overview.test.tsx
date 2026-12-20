@@ -23,14 +23,14 @@ function checkLabels(app: App, pattern: RegExp) {
 }
 
 test("month and week axes keep both UTC dates, including weekends, when resized in every language", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await overview(locale);
     const dates = () => {
       const labels = checkLabels(app, /^\d{2}\/\d{2}$/);
       const { startMs } = JSON.parse(app.storage()["fixture.overview"]);
-      const first = new Date(startMs).toISOString().slice(5, 10).split("-");
-      expect(labels).toContain((locale === "pt-BR" ? first.reverse() : first).join("/"));
-      expect(labels).toContain(locale === "pt-BR" ? "19/12" : "12/19");
+      const first = new Date(startMs).toISOString().slice(5, 10).replace("-", "/");
+      expect(labels).toContain(first);
+      expect(labels).toContain("12/19");
       return labels;
     };
     const compact = dates();
@@ -49,7 +49,6 @@ test("success rate and cache cost share the value row without clipping the legen
   for (const [locale, success, cache, input, results] of [
     ["zh-CN", "成功率 50.0%", "缓存读写 $0.01", "输入（非缓存）", "成功 1 / 失败 1"],
     ["en-US", "50.0% success", "Cache $0.01", "Uncached input", "1 succeeded / 1 failed"],
-    ["pt-BR", "50.0% de sucesso", "Cache $0.01", "Entrada sem cache", "Sucessos: 1 / Falhas: 1"],
   ]) {
     const app = await overview(locale);
     for (const [value, badge] of [["3", success], ["$0.18", cache]]) {

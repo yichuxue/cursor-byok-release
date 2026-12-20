@@ -112,7 +112,7 @@ if (mode === "--benchmark") {
   const { stdout, stderr } = nsh([...testArgs, "--verbose", "--filter", `AppKit ${mode.slice(2)} `, "Desktop.test.tsx"], "pipe");
   const output = `${stdout}\n${stderr}`;
   const events = [...output.matchAll(/APPKIT_CALL_DIALOG=(\w+:(?:true|false))/g)].map(match => match[1]);
-  const openings = mode === "--timeline" ? 10 : 6;
+  const openings = mode === "--timeline" ? 10 : 4;
   assert.deepEqual(events, Array.from({ length: openings }, () => ["open:true", "cancel:false"]).flat());
   console.log(output.split("\n").filter(line => line.includes("✓ Desktop.test.tsx") || line.includes("passed, 0 failed")).join("\n"));
   console.log(`Verified ${openings} call detail openings, each closed by Escape.`);
@@ -120,11 +120,11 @@ if (mode === "--benchmark") {
   if (mode === "--timeline") {
     assert.match(report, /<testsuites [^>]*tests="1" failures="0" errors="0" skipped="0"/);
   } else {
-    assert.match(report, /<testsuites [^>]*tests="6" failures="0" errors="0" skipped="0"/);
+    assert.match(report, /<testsuites [^>]*tests="4" failures="0" errors="0" skipped="0"/);
     const suffix = mode === "--dark" ? "-dark" : "";
     const views = ["overview", "calls", "models", "settings", "guide", "global-pricing", "model-limits", "model-test", "attempt-limit"];
-    const expected = ["zh-CN", "en-US", "pt-BR"].flatMap(locale => views.map(view => `${locale}-${view}${suffix}.png`));
+    const expected = ["zh-CN", "en-US"].flatMap(locale => views.map(view => `${locale}-${view}${suffix}.png`));
     assert.deepEqual(readdirSync(project).filter(file => file.endsWith(".png")).sort(), expected.sort());
-    console.log(`Verified six ${mode.slice(2)} cases and ${expected.length} screenshots.`);
+    console.log(`Verified four ${mode.slice(2)} cases and ${expected.length} screenshots.`);
   }
 }

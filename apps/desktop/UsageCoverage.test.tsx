@@ -75,8 +75,8 @@ test("trend and calendar readouts use each bucket's total and coverage", async (
   }
 });
 
-test("the calendar keeps singular, partial and unreported totals distinct in all three languages", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+test("the calendar keeps singular, partial and unreported totals distinct in both languages", async () => {
+  for (const locale of ["zh-CN", "en-US"]) {
     const unit = locale === "zh-CN" ? "Token" : "token";
     for (const [measuredCalls, unknownTotalCalls, expected] of [
       [1, 0, `1 ${unit}`], [1, 1, `1* ${unit}`], [0, 1, "—"],
@@ -103,7 +103,7 @@ test("unpaired cache reads and input never imply a zero or perfect hit rate", as
 });
 
 test("a partial hit rate uses the paired sample, not the independent subtotals", async () => {
-  for (const [locale, reads] of [["zh-CN", "缓存读取"], ["en-US", "Cache reads"], ["pt-BR", "Leitura de cache"]]) {
+  for (const [locale, reads] of [["zh-CN", "缓存读取"], ["en-US", "Cache reads"]]) {
     const app = await overview({
       inputTokens: 80, cachedTokens: 120, inputCalls: 1, cacheReadCalls: 2,
       cacheHitRate: 0.2, cacheHitCalls: 1, unknownUsageCalls: 2,

@@ -19,7 +19,6 @@ use crate::{
         ChannelInput, LlmCallSummary, ProviderType, SelectionReason, SendState,
         OPENAI_CHAT_ENDPOINT, OPENAI_RESPONSES_ENDPOINT,
     },
-    store::Credentials,
 };
 
 mod images;
@@ -100,14 +99,9 @@ async fn run_probe(
     let base_url = format!("http://{}", listener.local_addr().unwrap());
     let server = tokio::spawn(async move { axum::serve(listener, supplier).await.unwrap() });
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let control = gateway.control();
     if kind == ModelTestKind::Image {
         control.store.set_detailed_logging(true).await.unwrap();

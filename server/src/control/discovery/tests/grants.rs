@@ -135,6 +135,7 @@ async fn replace_key(control: &ControlService, channel: &ChannelSummary, key: &s
             input,
             std::slice::from_ref(&channel.models[0].model),
             &channel.revision,
+            &std::collections::BTreeMap::new(),
         )
         .await
         .unwrap();

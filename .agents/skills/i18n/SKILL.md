@@ -9,20 +9,19 @@ Localization lives in:
 
 ```text
 apps/desktop/
-├── nsh.json                    # Declares supported locales: zh-CN, en-US, pt-BR
+├── nsh.json                    # Declares supported locales: zh-CN, en-US
 ├── locales/
 │   ├── zh.yml                  # Simplified Chinese catalog
-│   ├── en.yml                  # English catalog
-│   └── pt.yml                  # Brazilian Portuguese catalog
+│   └── en.yml                  # English catalog
 └── src/screens/
     ├── Preferences.ts          # Bounded preference read/write wrapper over NSH Storage
-    └── Settings.tsx            # Language preference selector (system, zh-CN, en-US, pt-BR)
+    └── Settings.tsx            # Language preference selector (system, zh-CN, en-US)
 ```
 
 ## Rules
 
 - Call `t("key")` or `t("key", { name })` from `nsh/i18n` inside reactive expressions so switching languages immediately updates rendered labels.
-- Keep keys and named `%{placeholder}` variables strictly aligned across `locales/zh.yml`, `locales/en.yml`, and `locales/pt.yml`. Keep the language-only YAML filenames (`zh.yml`, `en.yml`, `pt.yml`) for regional variants.
+- Keep keys and named `%{placeholder}` variables strictly aligned across `locales/zh.yml` and `locales/en.yml`. Keep the language-only YAML filenames (`zh.yml`, `en.yml`) for regional variants.
 - Use `setLocale(null)` for the system language (`"system"`) and NSH `Storage` for persisted user overrides.
 - Exercise startup, language switching, and restoring the system choice in headless `.test.tsx` tests under `apps/desktop/`.
 

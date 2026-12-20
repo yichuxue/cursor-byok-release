@@ -86,6 +86,17 @@ pub(super) async fn upgrade(connection: &mut SqliteConnection, version: i64) -> 
     } else {
         converted_grants(connection, version).await?;
     }
+    if version >= 1027 {
+        unchanged(connection, "credentials", version).await?;
+    } else if version >= super::credentials::VERSION
+        && sqlx::query_scalar::<_, bool>("SELECT EXISTS(SELECT 1 FROM main.credentials)")
+            .fetch_one(&mut *connection)
+            .await?
+    {
+        return Err(Error::Store(
+            "upgrade created unexpected credentials".into(),
+        ));
+    }
     let summaries = Store::summaries_on(connection).await?;
     let default: Option<String> = sqlx::query_scalar(
         "SELECT json_extract(value_json, '$') FROM original.service_settings WHERE setting_key = ?",
@@ -162,6 +173,9 @@ async fn unchanged(connection: &mut SqliteConnection, table: &str, version: i64)
     }
     if table == "llm_calls" && version < 1025 {
         changes.push("current.context_window_tokens IS NOT NULL".into());
+    }
+    if table == "channel_models" && version < 1026 {
+        changes.push("current.declared_context_window_tokens IS NOT NULL".into());
     }
     if table == "llm_call_attempts" && version < 1018 {
         changes.push("current.deployment_grant_id IS NOT NULL".into());
@@ -305,6 +319,7 @@ async fn converted_models(connection: &mut SqliteConnection, version: i64) -> Re
             LEFT JOIN main.channel_grants AS source ON channel.channel_id = source.channel_id
             WHERE channel.channel_id IS NULL OR member.selected IS NOT {selected}
                 OR model.model_id != member.model_id OR model.sort_order != member.sort_order
+                OR member.declared_context_window_tokens IS NOT NULL
                 OR model.base_url != channel.base_url OR model.use_full_url != channel.use_full_url
                 OR model.credential_ref IS NOT COALESCE(source.credential_ref, '')
                 OR channel.protocol != CASE WHEN model.model_type = 'anthropic' THEN 'anthropic'

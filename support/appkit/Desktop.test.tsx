@@ -10,10 +10,10 @@ const pages = [
 const languages = [
   {
     locale: "zh-CN", titles: ["数据概览", "调用明细", "Cursor 模型", "系统设置"], guide: "使用教程",
-    recordingOff: "已关闭。", recordingScope: "状态和已知用量，不再新增 Cursor 官方追踪",
     priceButton: "设置全局单价", priceTitle: "全局单价", priceUnit: "USD / 百万 Token",
     callRates: "调用时单价", callPrice: "按调用时的本地单价估算，实际费用以服务商账单为准。",
-    startupWindow: "显示主窗口", startupBackground: "后台运行", limits: "模型上限",
+    startupWindow: "显示主窗口", startupBackground: "后台运行", modelSettings: "模型设置",
+    limitsTab: "上限", pricingTab: "定价",
     startupHint: ["手动启动", "登录时启动", "托盘", "再次打开应用"],
     attempts: "发送尝试", close: "关闭",
     testTitle: "模型测试详情", testPassed: "测试成功", completed: "已完成",
@@ -23,29 +23,16 @@ const languages = [
   },
   {
     locale: "en-US", titles: ["Overview", "Request log", "Models", "System settings"], guide: "User guide",
-    recordingOff: "Detailed logging is off.", recordingScope: "status and known usage for local model calls. It creates no new official Cursor traces",
     priceButton: "Set global prices", priceTitle: "Global prices", priceUnit: "USD per million tokens",
     callRates: "Rates at call time", callPrice: "Local estimate at call time. See your provider’s bill for actual charges.",
-    startupWindow: "Show window", startupBackground: "Run in background", limits: "Model limits",
+    startupWindow: "Show window", startupBackground: "Run in background", modelSettings: "Model settings",
+    limitsTab: "Limits", pricingTab: "Pricing",
     startupHint: ["manually", "at login", "tray", "open the app again"],
     attempts: "Send attempts", close: "Close",
     testTitle: "Model test details", testPassed: "Test passed", completed: "Completed",
     searchMode: "Search mode", searchAll: "All fields", searchCall: "Exact call ID", searchSession: "Exact session ID",
     usage: "Usage", recordedTotal: "Recorded total", timeline: "Timeline (local time)",
     outputLimit: "Requested output limit (tokens)",
-  },
-  {
-    locale: "pt-BR", titles: ["Visão geral", "Registro de solicitações", "Modelos", "Configurações do sistema"], guide: "Guia de uso",
-    recordingOff: "O registro detalhado está desativado.", recordingScope: "status e o uso conhecido das chamadas a modelos locais. Não cria novos rastreamentos de solicitações ao serviço oficial do Cursor",
-    priceButton: "Definir preços globais", priceTitle: "Preços globais", priceUnit: "USD por milhão de tokens",
-    callRates: "Preços na chamada", callPrice: "Estimativa local na hora da chamada. Confira a cobrança na fatura do provedor.",
-    startupWindow: "Mostrar janela", startupBackground: "Em segundo plano", limits: "Limites do modelo",
-    startupHint: ["inicialização manual", "fazer login", "bandeja", "abra o aplicativo novamente"],
-    attempts: "Tentativas de envio", close: "Fechar",
-    testTitle: "Detalhes do teste do modelo", testPassed: "Teste bem-sucedido", completed: "Concluída",
-    searchMode: "Modo de busca", searchAll: "Todos os campos", searchCall: "ID exato da chamada", searchSession: "ID exato da sessão",
-    usage: "Uso", recordedTotal: "Total registrado", timeline: "Linha do tempo (hora local)",
-    outputLimit: "Limite de saída solicitado (tokens)",
   },
 ];
 
@@ -63,7 +50,7 @@ async function capture(app: App, name: string) {
 }
 
 function checkScrollbar(app: App, locale: string, title: string, container: string) {
-  const label = locale === "zh-CN" ? `${title}滚动条` : locale === "pt-BR" ? `Barra de rolagem: ${title}` : `${title} scrollbar`;
+  const label = locale === "zh-CN" ? `${title}滚动条` : `${title} scrollbar`;
   const viewport = visible(app, container);
   const bar = visible(app, `label:${label}`);
   expect(bar.x + bar.width).toBe(viewport.x + viewport.width);
@@ -136,12 +123,36 @@ async function checkSettings(app: App, language: typeof languages[number], name:
     visible(app, panel);
   }
 
-  await reveal("recording-panel");
-  await app.waitUntil(() => app.enabled("recording-refresh"));
-  visible(app, "recording-status");
-  expect(app.accessibility("recording-status")?.name).toContain(language.recordingOff);
-  expect(app.accessibility("recording-status")?.name).toContain(language.recordingScope);
-  expect(app.shows("id:recording-disable")).toBe(false);
+  await reveal("settings-startup-hint");
+  for (const [id, label, checked] of [
+    ["settings-startup-window", language.startupWindow, "true"],
+    ["settings-startup-background", language.startupBackground, "false"],
+  ]) {
+    visible(app, id);
+    expect(app.accessibility(id)).toMatchObject({ role: "radio", name: label, checked, disabled: false });
+  }
+  const hint = app.accessibility("settings-startup-hint")?.name;
+  for (const phrase of language.startupHint) expect(hint).toContain(phrase);
+  expect(app.storage()["settings.startup"]).toBeUndefined();
+
+  await reveal("cursor-proxy-card");
+  visible(app, "cursor-ca-state");
+
+  await reveal("external-card");
+  visible(app, "external-state");
+
+  await reveal("default-context-panel");
+  for (const [id, checked] of [
+    ["settings-context-200k", "true"],
+    ["settings-context-356k", "false"],
+    ["settings-context-500k", "false"],
+    ["settings-context-800k", "false"],
+    ["settings-context-1m", "false"],
+  ]) {
+    visible(app, id);
+    expect(app.accessibility(id)).toMatchObject({ role: "radio", checked, disabled: false });
+  }
+  visible(app, "default-context-hint");
 
   await reveal("global-pricing-panel");
   visible(app, "global-pricing-open");
@@ -164,74 +175,65 @@ async function checkSettings(app: App, language: typeof languages[number], name:
   expect(app.accessibility("nav-settings")?.selected).toBe(true);
   const storage = app.storage();
   expect(storage["fixture.globalPriceReads"]).toBe("1");
-  for (const key of ["recordingWrites", "globalPriceWrites", "globalPriceSaved", "priceReads", "priceWrites"]) {
+  expect(JSON.parse(storage["fixture.priceReads"])).toEqual(["alpha"]);
+  for (const key of ["globalPriceWrites", "globalPriceSaved", "priceWrites"]) {
     expect(storage[`fixture.${key}`]).toBeUndefined();
   }
-
-  await reveal("settings-startup-hint");
-  for (const [id, label, checked] of [
-    ["settings-startup-window", language.startupWindow, "true"],
-    ["settings-startup-background", language.startupBackground, "false"],
-  ]) {
-    visible(app, id);
-    expect(app.accessibility(id)).toMatchObject({ role: "radio", name: label, checked, disabled: false });
-  }
-  const hint = app.accessibility("settings-startup-hint")?.name;
-  for (const phrase of language.startupHint) expect(hint).toContain(phrase);
-  expect(app.storage()["settings.startup"]).toBeUndefined();
-
-  await reveal("external-card");
-  visible(app, "external-state");
 
   const offset = Math.floor(app.layout("settings-language-system")!.y - initial);
   if (offset < 0) await app.scroll("settings-scroll", offset);
   visible(app, "settings-language-system");
 }
 
-async function checkModelLimits(app: App, language: typeof languages[number], name: string) {
-  const action = "models-limits-alpha";
-  const title = `${language.limits} · North · Alpha · alpha-1`;
-  const price = visible(app, "models-pricing-alpha");
-  const limits = visible(app, action);
+async function checkModelSettings(app: App, language: typeof languages[number], name: string) {
+  const action = "models-settings-alpha";
+  const title = `${language.modelSettings} · North · Alpha · alpha-1`;
+  visible(app, "models-context-alpha");
+  const settingsBtn = visible(app, action);
   const testModel = visible(app, "models-test-alpha");
-  expect(price.x + price.width).toBeLessThanOrEqual(limits.x);
-  expect(limits.x + limits.width).toBeLessThanOrEqual(testModel.x);
+  expect(settingsBtn.x + settingsBtn.width).toBeLessThanOrEqual(testModel.x);
   expect(app.accessibility(action)).toMatchObject({ name: title, disabled: false });
   expect(app.storage()["fixture.limitsReads"]).toBeUndefined();
+  expect(app.storage()["fixture.priceReads"]).toBeUndefined();
   await app.press(action);
   await app.waitFor("id:limits-context");
   expect(app.accessibility("role:dialog")?.name).toBe(title);
-  for (const field of ["title", "context", "output", "scope", "hint", "cancel", "save"]) visible(app, `limits-${field}`);
+  expect(app.accessibility("model-settings-tab-limits")).toMatchObject({ role: "radio", name: language.limitsTab, checked: "true" });
+  expect(app.accessibility("model-settings-tab-pricing")).toMatchObject({ role: "radio", name: language.pricingTab, checked: "false" });
+  for (const id of ["model-settings-title", "model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) visible(app, id);
+  for (const field of ["context", "output", "scope", "hint", "cancel", "save"]) visible(app, `limits-${field}`);
   for (const [id, value] of [["limits-context", "131072"], ["limits-output", "8192"]]) {
     expect(app.value(id)).toBe("");
     await app.type(id, value);
     expect(app.value(id)).toBe(value);
   }
   await capture(app, name);
+  await app.press("model-settings-tab-pricing");
+  await app.waitFor("id:pricing-inherit");
+  expect(app.accessibility("model-settings-tab-pricing")?.checked).toBe("true");
+  for (const id of ["pricing-inherit", "pricing-unknown", "pricing-custom", "pricing-unit", "pricing-cancel", "pricing-save"]) visible(app, id);
   await app.keyboard.press("escape");
   await app.waitFor("role:dialog", { state: "gone" });
   expect(app.accessibility("nav-models")?.selected).toBe(true);
   const reads = JSON.parse(app.storage()["fixture.limitsReads"]);
   expect(reads).toHaveLength(1);
   expect(reads[0].id).toBe("alpha");
-  for (const key of ["limitsWrites", "limitsSaved", "tests"]) expect(app.storage()[`fixture.${key}`]).toBeUndefined();
+  expect(JSON.parse(app.storage()["fixture.priceReads"])).toEqual(["alpha"]);
+  for (const key of ["limitsWrites", "limitsSaved", "priceWrites", "tests"]) expect(app.storage()[`fixture.${key}`]).toBeUndefined();
 }
 
 async function checkModelTest(app: App, language: typeof languages[number], name: string) {
   await app.press("nav-models");
   await app.waitFor("id:models-test-alpha");
-  await app.press("models-test-alpha");
-  await app.waitFor("id:models-send");
-  for (const id of ["test-stable-id", "test-recipient", "models-send"]) visible(app, id);
-  expect(app.accessibility("test-recipient")?.name).toBe("https://north.invalid · North");
-  expect(app.shows("id:models-test-details-alpha")).toBe(false);
+  expect(app.shows("id:models-test-status-alpha")).toBe(false);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("models-send");
-  await app.waitFor("id:models-test-details-alpha");
-  visible(app, "models-test-details-alpha");
-  expect(app.accessibility("models-test-details-alpha")).toMatchObject({ role: "button", name: language.testTitle, disabled: false });
+  await app.press("models-test-alpha");
+  await app.waitFor("id:models-test-status-alpha");
+  await app.waitUntil(() => app.accessibility("models-test-status-alpha")?.name === "1250ms");
+  visible(app, "models-test-status-alpha");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "1250ms", disabled: false });
   expect(app.storage()["fixture.attemptReads"]).toBeUndefined();
-  await app.press("models-test-details-alpha");
+  await app.press("models-test-status-alpha");
   await app.waitFor("id:attempt-1-status");
   expect(app.accessibility("model-test-dialog")).toMatchObject({ role: "dialog", name: language.testTitle });
   const unit = language.locale === "zh-CN" ? "Token" : "tokens";
@@ -250,8 +252,7 @@ async function checkModelTest(app: App, language: typeof languages[number], name
   await app.press("model-test-close");
   await app.waitFor("id:model-test-dialog", { state: "gone" });
   expect(app.accessibility("nav-models")?.selected).toBe(true);
-  expect(app.enabled("models-test-details-alpha")).toBe(true);
-  expect(app.enabled("models-test-history-alpha")).toBe(true);
+  expect(app.enabled("models-test-status-alpha")).toBe(true);
   expect(app.accessibility("cursor-toggle")?.checked).toBe("false");
   const storage = app.storage();
   expect(JSON.parse(storage["fixture.tests"])).toEqual(["alpha"]);
@@ -336,8 +337,8 @@ async function closeCallDetails(app: App, trigger: string) {
 async function checkCallUsage(app: App, language: typeof languages[number]) {
   await openCallDetails(app, language, "call-status-one");
   visible(app, `text:${language.recordedTotal}`);
-  const total = language.locale === "pt-BR" ? "1.360" : "1,360";
-  const input = language.locale === "pt-BR" ? "1.280" : "1,280";
+  const total = "1,360";
+  const input = "1,280";
   expect(app.accessibility("call-total-tokens")?.name).toBe(total);
   await app.press("call-tab-usage");
   await app.waitFor("id:call-usage");
@@ -371,7 +372,7 @@ async function checkAttemptLimit(app: App, language: typeof languages[number], n
   const value = visible(app, "attempt-2-output-limit");
   expect(label.x + label.width).toBeLessThanOrEqual(value.x);
   expect(app.accessibility("attempt-2-output-limit")).toMatchObject({
-    name: language.locale === "pt-BR" ? "8.192" : "8,192", description: language.outputLimit,
+    name: "8,192", description: language.outputLimit,
   });
   expect(app.shows("id:attempt-2-output")).toBe(false);
   expect(app.storage()["fixture.limitsReads"]).toBe(reads);
@@ -534,7 +535,7 @@ for (const theme of ["light", "dark"] as const) for (const language of languages
       await capture(app, `${locale}-${page}${suffix}`);
       if (page === "overview") await checkOverviewMetrics(app);
       if (page === "calls") await checkGuide(app, language, suffix);
-      if (page === "models") await checkModelLimits(app, language, `${locale}-model-limits${suffix}`);
+      if (page === "models") await checkModelSettings(app, language, `${locale}-model-limits${suffix}`);
       if (page === "settings") await checkSettings(app, language, `${locale}-global-pricing${suffix}`);
     }
     expect(app.requests()).toEqual([]);

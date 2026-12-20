@@ -1,5 +1,5 @@
 import type { CallPage, CallQuery, CallRow, CallScope, Gateway, Snapshot } from "cursor-byok/native";
-import { computed, effect, Image, List, resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { cleanup, computed, effect, Image, List, resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Button, Dialog, Input, Pagination, Select, Tab, Tabs, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import downIcon from "../../assets/mdi/chevron-down.svg";
@@ -7,8 +7,9 @@ import previousIcon from "../../assets/mdi/chevron-left.svg";
 import nextIcon from "../../assets/mdi/chevron-right.svg";
 import searchIcon from "../../assets/mdi/search.svg";
 import { scrollbar } from "../ui/Scrollbar";
+import { DEFAULT_TOAST_TIMEOUT, ToastViewport, useToast } from "../ui/Toast";
 import { CallAttempts } from "./CallAttempts";
-import { CallExportButton, CallExportStatus, type CallExportState } from "./CallExport";
+import { CallExportButton, type CallExportState } from "./CallExport";
 import { count, elapsed, retryAdvice, sendPhase, statusLabel, time, trimCallSearch } from "./CallFormat";
 import { CallIdentifiers } from "./CallIdentifiers";
 import { CallMetric, type MetricFilter } from "./CallMetric";
@@ -112,7 +113,7 @@ export function CallFilters(props: { view: ReturnType<typeof createCallView> }) 
         popupClass="rounded-lg border border-border bg-card p-1 shadow-md"
         itemClass="h-7 justify-center rounded-md px-2 text-xs text-foreground focus:bg-muted selected:bg-accent selected:focus:bg-accent selected:text-primary"
         trigger={
-          <View testID="calls-source" class="h-8 w-[168px] shrink-0 flex-row items-center gap-2 rounded-lg border border-border bg-card px-2.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+          <View testID="calls-source" class="h-8 w-[168px] shrink-0 cursor-pointer flex-row items-center gap-2 rounded-lg border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
             <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{label()}</Text>
             <Image src={downIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
           </View>
@@ -131,7 +132,7 @@ function ScopeEditor(props: { scope?: CallScope | null; models: Snapshot["models
       <Button testID="calls-edit-scope" hasPopup expanded={open()} selected={!!props.scope} accessibilityLabel={t("log.editScope")}
         onPress={() => open.set(true)}
         class={`h-8 shrink-0 justify-center rounded-lg border border-border px-2.5 focus-visible:ring-2 focus-visible:ring-primary ${
-          props.scope ? "bg-accent" : "bg-card hover:bg-muted"
+          props.scope ? "bg-accent" : "bg-card hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16]"
         }`}>
         <Text class={props.scope ? "text-xs font-medium text-primary" : "text-xs font-medium text-foreground"}>{t("log.editScope")}</Text>
       </Button>
@@ -146,6 +147,7 @@ function ScopeEditor(props: { scope?: CallScope | null; models: Snapshot["models
           <View class="px-[18px] py-3.5">
             <CustomRange page="calls" scope={props.scope} select={props.select} models={props.models} close={close} />
           </View>
+          <ToastViewport inDialog />
         </Dialog>
       </If>
     </>
@@ -162,14 +164,14 @@ function ScopeSummary(props: { scope: CallScope; models: Snapshot["models"]; cle
     return t("log.selection", { start: formatTime(startMs), end: formatTime(endMs), models });
   });
   return (
-    <View class="shrink-0 flex-row items-center gap-2 rounded-[9px] bg-muted px-3 py-1">
+    <View selectable class="shrink-0 flex-row items-center gap-2 rounded-[9px] bg-muted px-3 py-1">
       <Text testID="calls-scope" accessibilityLabel={summary()} class="min-w-0 flex-1 truncate text-xs tabular-nums text-foreground" tooltip={
         <Tooltip class="max-w-[380px] rounded-lg border border-border bg-card px-2.5 py-2 shadow-sm">
           <Text class="text-xs text-foreground">{summary()}</Text>
         </Tooltip>
       }>{summary()}</Text>
-      <Button testID="calls-clear-scope" onPress={props.clear} accessibilityLabel={t("log.clearScope")}
-        class="h-6 shrink-0 justify-center rounded-md px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
+      <Button testID="calls-clear-scope" style={{ userSelect: "none" }} onPress={props.clear} accessibilityLabel={t("log.clearScope")}
+        class="h-6 shrink-0 cursor-pointer justify-center rounded-md px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
         <Text class="text-xs font-medium text-primary">{t("log.clearScope")}</Text>
       </Button>
     </View>
@@ -233,10 +235,7 @@ function selectionReason(call: CallRow) {
       return t("log.invocationModel");
     case "client_alias": return t("log.clientAlias");
     case "public_name": return t("log.publicName");
-    case "test_target":
-      if (call.route === "model_test" && call.id.startsWith("model-test-image-")) return t("log.testImage");
-      if (call.route === "model_test" && call.id.startsWith("model-test-tool-")) return t("log.testTool");
-      return t("log.testTarget");
+    case "test_target": return t("log.testTarget");
     case "commit_setting": return t("log.commitSetting");
     case "prepared_run": return t("log.preparedRun");
     default: return "—";
@@ -347,20 +346,22 @@ function CallUsage(props: { call: CallRow }) {
   });
   return (
     <Scroll testID="call-usage" scrollbar={scrollbar(t("log.usage"))} class="min-h-0 flex-1" contentClass="gap-2 pr-3">
-      <View class="gap-1 rounded-md bg-muted/50 p-2">
-        <CallFields fields={usage().totals} />
+      <View selectable class="gap-2">
+        <View class="gap-1 rounded-md bg-muted/50 p-2">
+          <CallFields fields={usage().totals} />
+        </View>
+        <View class="gap-1 px-2">
+          <CallFields fields={usage().breakdown} />
+        </View>
+        <View class="gap-1.5 border-t border-border pt-2">
+          <If when={usage().hint}>{hint => <Text testID="call-usage-hint" class="text-xs text-muted-foreground">{hint()}</Text>}</If>
+          <If when={usage().invalidInput}>
+            <Text testID="call-usage-invalid-input" class="text-xs text-muted-foreground">{t("log.invalidInputHint")}</Text>
+          </If>
+          <Text testID="call-usage-cache-hint" class="text-xs text-muted-foreground">{t("log.cacheSampleHint")}</Text>
+        </View>
+        <CallPricing call={props.call} />
       </View>
-      <View class="gap-1 px-2">
-        <CallFields fields={usage().breakdown} />
-      </View>
-      <View class="gap-1.5 border-t border-border pt-2">
-        <If when={usage().hint}>{hint => <Text testID="call-usage-hint" class="text-xs text-muted-foreground">{hint()}</Text>}</If>
-        <If when={usage().invalidInput}>
-          <Text testID="call-usage-invalid-input" class="text-xs text-muted-foreground">{t("log.invalidInputHint")}</Text>
-        </If>
-        <Text testID="call-usage-cache-hint" class="text-xs text-muted-foreground">{t("log.cacheSampleHint")}</Text>
-      </View>
-      <CallPricing call={props.call} />
     </Scroll>
   );
 }
@@ -427,14 +428,16 @@ function CallDialog(props: { call: CallRow; queryAttempts: Gateway["callAttempts
           </Each>
         </Tabs>
         <Button testID="call-details-close" accessibilityLabel={t("log.close")} onPress={props.close}
-          class="h-8 shrink-0 justify-center rounded-lg border border-border bg-card px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+          class="h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border bg-card px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
           <Text class="text-[13px] font-medium text-foreground">{t("log.close")}</Text>
         </Button>
       </View>
       <View testID="call-details-body" class="min-h-0 flex-1 px-4 py-3">
         <If when={tab() === "details"}>
           <Scroll testID="call-details-content" scrollbar={scrollbar(t("log.details"))} class="min-h-0 flex-1" contentClass="gap-2 pr-3">
-            <CallDetails call={props.call} />
+            <View selectable class="gap-2">
+              <CallDetails call={props.call} />
+            </View>
           </Scroll>
         </If>
         <If when={tab() === "usage"}><CallUsage call={props.call} /></If>
@@ -443,6 +446,7 @@ function CallDialog(props: { call: CallRow; queryAttempts: Gateway["callAttempts
           <CallIdentifiers call={props.call} onSession={props.onSession} />
         </If>
       </View>
+      <ToastViewport inDialog />
     </Dialog>
   );
 }
@@ -475,7 +479,7 @@ function callKey(row: CallRow) {
 
 function CallLine(props: CallLineProps) {
   return (
-    <View testID={`call-row-${callKey(props.call)}`} class={`${rowClass} h-[42px] hover:bg-muted/50`}>
+    <View testID={`call-row-${callKey(props.call)}`} selectable class={`${rowClass} h-[42px] hover:bg-muted/50`}>
       <Text class={`${columns.time} tabular-nums`}>
         {time(props.call.createdMs)} · {sources[props.call.route]?.() ?? "BYOK"}
       </Text>
@@ -484,7 +488,7 @@ function CallLine(props: CallLineProps) {
           <Text class="text-xs text-foreground">{props.call.model || "—"}</Text>
         </Tooltip>
       }>{props.call.model || "—"}</Text>
-      <View class={`${columns.status} items-start`}>
+      <View style={{ userSelect: "none" }} class={`${columns.status} items-start`}>
         <SendStatus call={props.call} expanded={props.expanded} inspect={props.inspect} />
       </View>
       <Text class={`${columns.input} text-[13px] tabular-nums text-foreground`}>{count(props.call.inputTokens)}</Text>
@@ -512,7 +516,7 @@ function CallPager(props: { data: CallPage; size: number; disabled: boolean; sel
         popupClass="rounded-lg border border-border bg-card p-1 shadow-md"
         itemClass="h-7 justify-center rounded-md px-2 text-xs text-foreground focus:bg-muted selected:bg-accent selected:focus:bg-accent selected:text-primary"
         trigger={
-          <View testID="calls-page-size" class="h-7 flex-row items-center gap-2 rounded-[7px] border border-border px-2 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+          <View testID="calls-page-size" class="h-7 cursor-pointer flex-row items-center gap-2 rounded-[7px] border border-border px-2 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
             <Text class="text-xs tabular-nums text-foreground">{perPage(props.size)}</Text>
             <Image src={downIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
           </View>
@@ -577,6 +581,22 @@ export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPag
     return key ? current()?.calls.find(call => callKey(call) === key) : undefined;
   });
 
+  const toast = useToast();
+  effect(() => {
+    if (result.state() === "errored") {
+      toast.show({
+        id: "calls-load",
+        testID: "calls-error",
+        tone: "error",
+        message: () => t("log.failed"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    } else {
+      toast.clear("calls-load");
+    }
+  });
+  cleanup(() => toast.clear("calls-load"));
+
   effect(() => {
     if (selection() && !selected()) selection.set(undefined);
   });
@@ -591,7 +611,7 @@ export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPag
   return (
     <View class="min-h-0 flex-1 gap-2.5">
       <View class="shrink-0 flex-row flex-wrap items-center gap-2.5">
-        <View class="flex-row items-center gap-0.5 rounded-[9px] border border-border bg-capsule p-0.5">
+        <View style={{ userSelect: "none" }} class="flex-row items-center gap-0.5 rounded-[9px] border border-foreground/[0.08] bg-background p-0.5">
           <Each of={filters}>
             {item => {
               const active = () => options().status === item();
@@ -600,14 +620,16 @@ export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPag
                   testID={`calls-filter-${item()}`}
                   selected={active()}
                   onPress={() => { if (!active()) select({ status: item() }); }}
-                  class={`group h-6 justify-center rounded-[7px] px-[9px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary ${
-                    active() ? "bg-selected shadow-sm" : "hover:bg-foreground/[0.06] active:bg-foreground/[0.10]"
+                  class={`group h-6 justify-center rounded-[7px] border px-[7px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary ${
+                    active()
+                      ? "cursor-default border-foreground/[0.16] bg-selected shadow-sm"
+                      : "cursor-pointer border-transparent bg-transparent hover:bg-foreground/[0.06] active:bg-foreground/[0.10]"
                   }`}
                 >
                   <Text class={`text-xs font-medium transition-colors duration-150 ${
                     active() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
                   }`}>
-                    {statusLabel(item(), "group")}
+                    {statusLabel(item())}
                   </Text>
                 </Button>
               );
@@ -618,7 +640,6 @@ export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPag
         <ScopeEditor scope={options().scope} models={props.snapshot().models} select={scope => select({ scope })} />
         <CallExportButton state={props.exporting} query={request} disabled={!current()} />
       </View>
-      <CallExportStatus state={props.exporting} />
       <If when={options().metric}>
         {filter => <CallMetric filter={filter()} select={metric => select({ metric })} />}
       </If>
@@ -636,7 +657,6 @@ export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPag
         }>
           <If when={result.state() !== "errored"} else={
             <View class="flex-1 items-center justify-center gap-2">
-              <Text role="alert" class="text-sm text-destructive">{t("log.failed")}</Text>
               <Button testID="calls-retry" onPress={result.refetch} class="rounded-lg border border-border bg-card px-3 py-1.5 hover:bg-muted">
                 <Text class="text-xs text-foreground">{t("nav.retry")}</Text>
               </Button>

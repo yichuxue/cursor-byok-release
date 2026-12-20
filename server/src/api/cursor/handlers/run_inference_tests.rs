@@ -916,7 +916,7 @@ async fn run_inference_sse_status(
 fn known_official(inference: &InferenceService) {
     use crate::cursor::services::official_catalog::{OfficialCatalog, OfficialSlug};
 
-    inference.catalog().remember_run_ready(
+    inference.catalog().remember_available_models(
         OfficialCatalog::token_key(&Default::default()),
         vec![OfficialSlug {
             slug: "composer-2".into(),

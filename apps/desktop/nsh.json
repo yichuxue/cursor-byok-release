@@ -18,5 +18,5 @@
     "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 }
   },
   "theme": "theme.json",
-  "locales": ["zh-CN", "en-US", "pt-BR"]
+  "locales": ["zh-CN", "en-US"]
 }

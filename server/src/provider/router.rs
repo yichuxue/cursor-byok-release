@@ -93,7 +93,8 @@ impl Provider for ProviderRouter {
                 _ = cancellation.cancelled() => Err(Error::Cancelled),
                 error = recorder.revocation() => Err(error),
                 result = prepare_provider(
-                    model, api_key, request_url, &routed.conversation_id, &clients,
+                    model, api_key, request_url, &routed.conversation_id,
+                    routed.client_user_agent.as_deref(), &clients,
                     request_timeout, &recorder,
                 ) => result,
             };
@@ -211,30 +212,50 @@ fn apply_request_options(model: &ModelConfig, invocation: &mut ModelInvocation) 
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn prepare_provider(
     model: &ModelConfig,
     api_key: String,
     request_url: String,
     conversation_id: &str,
+    client_user_agent: Option<&str>,
     clients: &crate::network::NetworkClients,
     request_timeout: Duration,
     recorder: &CallRecorder,
 ) -> Result<Arc<dyn Provider>> {
+    let mut headers = if model.custom_headers_enabled {
+        custom_headers(&model.custom_headers, conversation_id)?
+    } else {
+        reqwest::header::HeaderMap::new()
+    };
+    if headers
+        .get(reqwest::header::USER_AGENT)
+        .is_some_and(|value| value.to_str().is_ok_and(|value| value.trim().is_empty()))
+    {
+        headers.remove(reqwest::header::USER_AGENT);
+    }
+    if !headers.contains_key(reqwest::header::USER_AGENT) {
+        if let Some(value) = client_user_agent
+            .map(str::trim)
+            .filter(|value| {
+                !value.is_empty() && value.len() <= 512 && !value.chars().any(char::is_control)
+            })
+            .and_then(|value| reqwest::header::HeaderValue::from_str(value).ok())
+        {
+            headers.insert(reqwest::header::USER_AGENT, value);
+        }
+    }
     let config = ProviderConfig {
         kind: provider_kind(model.provider_type()),
         request_url,
         api_key,
-        custom_headers: if model.custom_headers_enabled {
-            custom_headers(&model.custom_headers, conversation_id)?
-        } else {
-            reqwest::header::HeaderMap::new()
-        },
+        custom_headers: headers,
         max_output_tokens: model.max_output_tokens(),
         request_timeout,
         allowed_body_fields: None,
     };
     let client = clients.provider_client(request_timeout).await?;
-    build_observed(&config, recorder.clone(), client)
+    Ok(build_observed(config, recorder.clone(), client))
 }
 
 fn event_name(event: &super::ModelEvent) -> &'static str {
@@ -390,46 +411,26 @@ pub(crate) fn custom_headers(
     Ok(headers)
 }
 
-pub fn build(config: &ProviderConfig) -> Result<Arc<dyn Provider>> {
-    build_inner(config, None, None)
-}
-
 fn build_observed(
-    config: &ProviderConfig,
+    config: ProviderConfig,
     recorder: CallRecorder,
     client: reqwest::Client,
-) -> Result<Arc<dyn Provider>> {
-    build_inner(config, Some(recorder), Some(client))
-}
-
-fn build_inner(
-    config: &ProviderConfig,
-    recorder: Option<CallRecorder>,
-    client: Option<reqwest::Client>,
-) -> Result<Arc<dyn Provider>> {
-    let client = match client {
-        Some(client) => client,
-        None => reqwest::Client::builder()
-            .retry(reqwest::retry::never())
-            .redirect(reqwest::redirect::Policy::none())
-            .timeout(config.request_timeout)
-            .build()?,
-    };
-    let provider: Arc<dyn Provider> = match config.kind {
+) -> Arc<dyn Provider> {
+    let recorder = Some(recorder);
+    match config.kind {
         ProviderKind::OpenAiChat => {
-            Arc::new(OpenAiChatProvider::new(client, config.clone()).with_recorder(recorder))
+            Arc::new(OpenAiChatProvider::new(client, config).with_recorder(recorder))
         }
         ProviderKind::OpenAiResponses => {
-            Arc::new(OpenAiResponsesProvider::new(client, config.clone()).with_recorder(recorder))
+            Arc::new(OpenAiResponsesProvider::new(client, config).with_recorder(recorder))
         }
         ProviderKind::Anthropic => {
-            Arc::new(AnthropicProvider::new(client, config.clone()).with_recorder(recorder))
+            Arc::new(AnthropicProvider::new(client, config).with_recorder(recorder))
         }
         ProviderKind::Gemini => {
-            Arc::new(GeminiProvider::new(client, config.clone()).with_recorder(recorder))
+            Arc::new(GeminiProvider::new(client, config).with_recorder(recorder))
         }
-    };
-    Ok(provider)
+    }
 }
 
 #[cfg(test)]
@@ -552,6 +553,226 @@ mod tests {
         assert_eq!(
             request,
             "provider request timed out after 3600 seconds (60 minutes)"
+        );
+    }
+
+    #[tokio::test]
+    async fn provider_router_user_agent_precedence_custom_over_client_over_default() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        use tokio::sync::Mutex;
+
+        use crate::{
+            model::{ModelRequest, ModelSpec, PromptSpec},
+            network::NetworkClients,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.push(
+                        headers
+                            .get(reqwest::header::USER_AGENT)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("ua.db").display()
+        ))
+        .await
+        .unwrap();
+        let base_url = format!("http://{address}/v1");
+        let plain = store
+            .create_model(
+                &serde_json::from_value(serde_json::json!({
+                    "type": "openai", "model_id": "m1", "display_name": "M1", "tooltip_data": "M1",
+                    "base_url": base_url, "api_key": "fixture", "openai_endpoint": "/v1/chat/completions"
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let custom = store
+            .create_model(
+                &serde_json::from_value(serde_json::json!({
+                    "type": "openai", "model_id": "m2", "display_name": "M2", "tooltip_data": "M2",
+                    "base_url": base_url, "api_key": "fixture", "openai_endpoint": "/v1/chat/completions",
+                    "custom_headers_enabled": true, "custom_headers": {"User-Agent": "custom/9.9"}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let clients = NetworkClients::new(store.clone());
+        let router = ProviderRouter::new(
+            store,
+            clients,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+
+        let run = |model_hash: String, client_ua: Option<&str>| {
+            let router = router.clone();
+            let client_ua = client_ua.map(str::to_owned);
+            async move {
+                let mut invocation = crate::calls::model_test(ModelRequest {
+                    model: ModelSpec::new(model_hash),
+                    prompt: PromptSpec {
+                        instructions: "test".into(),
+                        tools: Vec::new(),
+                    },
+                    history: Vec::new(),
+                });
+                invocation.client_user_agent = client_ua;
+                let mut stream = router.stream(invocation, CancellationToken::new());
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            }
+        };
+
+        run(plain.model_hash.clone(), None).await;
+        run(plain.model_hash.clone(), Some("Cursor/1.2.3")).await;
+        run(custom.model_hash.clone(), Some("Cursor/1.2.3")).await;
+
+        server.abort();
+        let seen = seen.lock().await;
+        assert_eq!(
+            *seen,
+            vec![
+                concat!("cursor-byok/", env!("CARGO_PKG_VERSION")).to_owned(),
+                "Cursor/1.2.3".to_owned(),
+                "custom/9.9".to_owned(),
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn empty_or_whitespace_custom_user_agent_falls_back_to_client_or_default() {
+        use axum::{http::HeaderMap, routing::post, Router};
+        use tokio::sync::Mutex;
+
+        use crate::{
+            model::{ModelRequest, ModelSpec, PromptSpec},
+            network::NetworkClients,
+        };
+
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let captured = seen.clone();
+        let app = Router::new().route(
+            "/v1/chat/completions",
+            post(move |headers: HeaderMap| {
+                let captured = captured.clone();
+                async move {
+                    captured.lock().await.push(
+                        headers
+                            .get(reqwest::header::USER_AGENT)
+                            .and_then(|value| value.to_str().ok())
+                            .unwrap_or("")
+                            .to_owned(),
+                    );
+                    (
+                        [(axum::http::header::CONTENT_TYPE, "text/event-stream")],
+                        "data: {\"choices\":[{\"index\":0,\"delta\":{\"content\":\"ok\"},\"finish_reason\":\"stop\"}]}\n\ndata: [DONE]\n\n",
+                    )
+                }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("blank-ua.db").display()
+        ))
+        .await
+        .unwrap();
+        let base_url = format!("http://{address}/v1");
+        let empty = store
+            .create_model(
+                &serde_json::from_value(serde_json::json!({
+                    "type": "openai", "model_id": "m-empty", "display_name": "Empty", "tooltip_data": "Empty",
+                    "base_url": base_url, "api_key": "fixture", "openai_endpoint": "/v1/chat/completions",
+                    "custom_headers_enabled": true, "custom_headers": {"User-Agent": ""}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let whitespace = store
+            .create_model(
+                &serde_json::from_value(serde_json::json!({
+                    "type": "openai", "model_id": "m-ws", "display_name": "Whitespace", "tooltip_data": "Whitespace",
+                    "base_url": base_url, "api_key": "fixture", "openai_endpoint": "/v1/chat/completions",
+                    "custom_headers_enabled": true, "custom_headers": {"user-agent": "   "}
+                }))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        let clients = NetworkClients::new(store.clone());
+        let router = ProviderRouter::new(
+            store,
+            clients,
+            Duration::from_secs(10),
+            Duration::from_secs(10),
+        );
+
+        let run = |model_hash: String, client_ua: Option<&str>| {
+            let router = router.clone();
+            let client_ua = client_ua.map(str::to_owned);
+            async move {
+                let mut invocation = crate::calls::model_test(ModelRequest {
+                    model: ModelSpec::new(model_hash),
+                    prompt: PromptSpec {
+                        instructions: "test".into(),
+                        tools: Vec::new(),
+                    },
+                    history: Vec::new(),
+                });
+                invocation.client_user_agent = client_ua;
+                let mut stream = router.stream(invocation, CancellationToken::new());
+                while let Some(event) = stream.next().await {
+                    event.unwrap();
+                }
+            }
+        };
+
+        run(empty.model_hash.clone(), None).await;
+        run(empty.model_hash.clone(), Some("Cursor/1.2.3")).await;
+        run(whitespace.model_hash.clone(), None).await;
+        run(whitespace.model_hash.clone(), Some("Cursor/1.2.3")).await;
+
+        server.abort();
+        let seen = seen.lock().await;
+        let default_ua = concat!("cursor-byok/", env!("CARGO_PKG_VERSION")).to_owned();
+        assert_eq!(
+            *seen,
+            vec![
+                default_ua.clone(),
+                "Cursor/1.2.3".to_owned(),
+                default_ua,
+                "Cursor/1.2.3".to_owned(),
+            ]
         );
     }
 }

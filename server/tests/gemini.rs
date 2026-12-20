@@ -370,6 +370,7 @@ fn invocation(model: &str, call: &str) -> ModelInvocation {
         conversation_id: "gemini-contract".into(),
         provider_call_index: 0,
         selection_reason: None,
+        client_user_agent: None,
         request: ModelRequest {
             prompt: PromptSpec {
                 instructions: "Be concise".into(),

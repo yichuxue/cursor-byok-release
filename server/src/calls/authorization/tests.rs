@@ -25,6 +25,7 @@ async fn setup(
     let store = Store::connect(&format!("sqlite://{}", database.display())).await?;
     let listener = TcpListener::bind("127.0.0.1:0").await?;
     let base_url = format!("http://{}/v1", listener.local_addr()?);
+    let empty = std::collections::BTreeMap::new();
     for (name, key) in [("Fixture", "first-fixture"), ("Peer", "peer-fixture")] {
         store
             .save_channel_draft(
@@ -38,6 +39,7 @@ async fn setup(
                 },
                 &["model".into()],
                 "",
+                &empty,
             )
             .await?;
     }
@@ -113,7 +115,9 @@ async fn dropping_the_key_writer_after_handoff_cannot_suppress_revocation_before
         api_key: "rotated-fixture".into(),
     };
     let models = ["model".to_owned()];
-    let mut replace = Box::pin(store.save_channel_draft(replacement, &models, &channel.revision));
+    let empty = std::collections::BTreeMap::new();
+    let mut replace =
+        Box::pin(store.save_channel_draft(replacement, &models, &channel.revision, &empty));
     assert!(store.pending_cancellations.is_empty());
     timeout(
         TIMEOUT,
@@ -194,7 +198,12 @@ async fn unavailable_channel_key_is_one_unsent_attempt_until_replaced() -> Resul
         api_key: "recovered-fixture".into(),
     };
     store
-        .save_channel_draft(replacement, &["model".into()], &channel.revision)
+        .save_channel_draft(
+            replacement,
+            &["model".into()],
+            &channel.revision,
+            &std::collections::BTreeMap::new(),
+        )
         .await?;
     let refreshed = store.model_binding(&channel.models[0].id).await?.unwrap();
     let next = CallScope::default();

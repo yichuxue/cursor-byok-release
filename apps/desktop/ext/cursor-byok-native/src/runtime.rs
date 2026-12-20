@@ -1,4 +1,5 @@
 use std::{
+    collections::{BTreeMap, HashMap, HashSet},
     path::PathBuf,
     sync::{Arc, Mutex},
     time::Duration,
@@ -6,15 +7,15 @@ use std::{
 
 use cursor_server::{
     app::{CursorWindow, DesktopGateway},
-    control::{ModelTestKind, ObservabilitySettings},
+    control::ModelTestKind,
     model::ChannelInput,
 };
 use tokio::sync::{Mutex as AsyncMutex, OnceCell, RwLock, RwLockReadGuard, watch};
 use tokio_util::sync::{CancellationToken, DropGuard};
 
 use crate::{
-    ChannelDraft, ChannelRow, CursorProxyState, DiscoveredModel, ExternalApiState, ModelRow,
-    ModelTestReceipt, Snapshot, cursor_app, export, overview,
+    ChannelDraft, ChannelRow, DiscoveredModel, ModelRow, ModelTestReceipt, Snapshot, cursor_app,
+    export, overview,
 };
 
 #[derive(Debug, PartialEq, Eq)]
@@ -44,20 +45,28 @@ impl DataDirectory {
 pub struct Runtime {
     data_dir: DataDirectory,
     version: String,
+    #[cfg(test)]
+    test_credentials: Option<cursor_server::store::Credentials>,
     service: RwLock<OnceCell<DesktopGateway>>,
     cursor_app: AsyncMutex<Option<DropGuard>>,
     cursor_state: watch::Sender<&'static str>,
     changes: watch::Sender<()>,
-    testing: Mutex<Option<CancellationToken>>,
+    testing: Mutex<ActiveTests>,
     exporting: export::ExportState,
-    diagnostics: export::ExportState,
-    storage_preview: export::ExportState,
     pub(crate) overview_queries: Arc<overview::OverviewQueries>,
     pub(crate) shutdown: CancellationToken,
 }
 
+#[derive(Default)]
+struct ActiveTests {
+    next_id: u64,
+    tokens: HashMap<String, (u64, CancellationToken)>,
+}
+
 struct ActiveTest {
     runtime: Arc<Runtime>,
+    model_id: String,
+    id: u64,
     cancellation: CancellationToken,
 }
 
@@ -68,10 +77,24 @@ pub(crate) fn gateway_error(error: cursor_server::Error, fallback: &'static str)
     }
 }
 
+pub(crate) fn default_context_window_error(error: cursor_server::Error) -> &'static str {
+    match error {
+        cursor_server::Error::Config(_) => "invalid default context window",
+        other => gateway_error(other, "default context window save failed"),
+    }
+}
+
 impl Drop for ActiveTest {
     fn drop(&mut self) {
         self.cancellation.cancel();
-        self.runtime.testing.lock().unwrap().take();
+        let mut active = self.runtime.testing.lock().unwrap();
+        if active
+            .tokens
+            .get(&self.model_id)
+            .is_some_and(|(id, _)| *id == self.id)
+        {
+            active.tokens.remove(&self.model_id);
+        }
     }
 }
 
@@ -80,17 +103,26 @@ impl Runtime {
         Self {
             data_dir,
             version,
+            #[cfg(test)]
+            test_credentials: None,
             service: RwLock::default(),
             cursor_app: AsyncMutex::default(),
             cursor_state: watch::Sender::new("unknown"),
             changes: watch::Sender::default(),
             testing: Mutex::default(),
             exporting: export::ExportState::new("an export is already running"),
-            diagnostics: export::ExportState::new("diagnostics already running"),
-            storage_preview: export::ExportState::new("storage preview already running"),
             overview_queries: Arc::default(),
             shutdown: CancellationToken::new(),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn with_credentials(
+        mut self,
+        credentials: cursor_server::store::Credentials,
+    ) -> Self {
+        self.test_credentials = Some(credentials);
+        self
     }
 
     pub(crate) fn is_started(&self) -> bool {
@@ -118,189 +150,6 @@ impl Runtime {
         self.exporting.cancel();
     }
 
-    pub(crate) fn start_diagnostics(&self) -> Result<export::ActiveExport, String> {
-        if self.shutdown.is_cancelled() {
-            return Err("gateway closed".into());
-        }
-        self.diagnostics.start(self.shutdown.child_token())
-    }
-
-    pub fn cancel_diagnostics(&self) {
-        self.diagnostics.cancel();
-    }
-
-    pub(crate) async fn upgrade_backups(&self) -> Result<Vec<crate::UpgradeBackup>, String> {
-        let gateway = self.ready_gateway("upgrade backups unavailable").await?;
-        let backups = gateway
-            .control()
-            .upgrade_backups()
-            .await
-            .map_err(crate::storage::backup_error)?;
-        Ok(backups
-            .into_iter()
-            .map(crate::UpgradeBackup::from)
-            .collect())
-    }
-
-    pub(crate) fn start_storage_preview(&self) -> Result<crate::storage::StorageReading, String> {
-        if self.shutdown.is_cancelled() {
-            return Err("gateway closed".into());
-        }
-        let service = self
-            .service
-            .try_read()
-            .map_err(|_| "storage preview unavailable")?;
-        let gateway = service.get().ok_or("storage preview unavailable")?;
-        let active = self.storage_preview.start(self.shutdown.child_token())?;
-        let ticket = gateway.control().begin_statistics_cleanup_preview();
-        Ok(crate::storage::StorageReading { active, ticket })
-    }
-
-    pub fn cancel_storage_preview(&self) {
-        self.storage_preview.cancel();
-    }
-
-    pub(crate) async fn storage_preview_data(
-        &self,
-        query: crate::StoragePreviewQuery,
-        ticket: cursor_server::control::StatisticsCleanupPreview,
-    ) -> Result<crate::StoragePreview, String> {
-        let scope = match query.scope.as_str() {
-            "details" => cursor_server::store::StatisticsStorageScope::Details,
-            "all" => cursor_server::store::StatisticsStorageScope::All,
-            _ => return Err("invalid storage preview scope".into()),
-        };
-        if query
-            .before_ms
-            .is_some_and(|value| !(0..=8_640_000_000_000_000).contains(&value))
-        {
-            return Err("invalid storage preview time".into());
-        }
-        let _gateway = self.ready_gateway("storage preview unavailable").await?;
-        ticket
-            .confirmation(scope, query.before_ms)
-            .await
-            .map(crate::StoragePreview::from)
-            .map_err(|_| "storage preview failed".into())
-    }
-
-    pub(crate) async fn clear_statistics(&self, id: String) -> Result<bool, String> {
-        let gateway = self.ready_gateway("storage cleanup unavailable").await?;
-        gateway
-            .control()
-            .clear_statistics_before(&id)
-            .await
-            .map_err(|_| "storage cleanup failed".into())
-    }
-
-    pub(crate) async fn detailed_logging(&self) -> Result<bool, String> {
-        self.gateway()
-            .await?
-            .control()
-            .observability()
-            .await
-            .map(|settings| settings.detailed)
-            .map_err(|_| "recording status unavailable".into())
-    }
-
-    pub(crate) async fn disable_detailed_logging(&self) -> Result<(), String> {
-        let gateway = self.gateway().await?;
-        let control = gateway.control();
-        let read = || async {
-            control
-                .observability()
-                .await
-                .map_err(|_| "recording status unavailable")
-        };
-        if read().await?.detailed {
-            control
-                .set_observability(ObservabilitySettings { detailed: false })
-                .await
-                .map_err(|_| "recording update failed")?;
-            if read().await?.detailed {
-                return Err("recording update failed".into());
-            }
-        }
-        Ok(())
-    }
-
-    pub(crate) async fn local_diagnostic_report(&self) -> Result<serde_json::Value, String> {
-        let gateway = self.ready_gateway("diagnostic data unavailable").await?;
-        let cursor = gateway.cursor_status();
-        let (data, harness, external) = tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(
-                gateway.control().local_diagnostics(),
-                gateway.cursor_harness_status(),
-                gateway.external_api(),
-            )
-        })
-        .await
-        .map_err(|_| "diagnostic collection timed out")?;
-        let data = data.map_err(|_| "diagnostic collection failed")?;
-        let harness = harness.map_err(|_| "diagnostic collection failed")?;
-        let cursor_integration = match harness.integration {
-            cursor_server::local_app::IntegrationState::Disabled => "disabled",
-            cursor_server::local_app::IntegrationState::Enabled => "enabled",
-            cursor_server::local_app::IntegrationState::Degraded => "degraded",
-        };
-        let proxy: CursorProxyState = harness.into();
-        let external: ExternalApiState =
-            external.map_err(|_| "diagnostic collection failed")?.into();
-        Ok(serde_json::json!({
-            "schema_version": 1,
-            "application": {
-                "name": "Cursor BYOK",
-                "version": self.version,
-                "server_version": cursor_server::VERSION,
-                "native_extension_version": env!("CARGO_PKG_VERSION"),
-                "data_mode": match self.data_dir {
-                    DataDirectory::Local(_) => "development",
-                    DataDirectory::Installed => "installed",
-                    DataDirectory::Unavailable => "unavailable",
-                },
-                "os": std::env::consts::OS,
-                "architecture": std::env::consts::ARCH,
-            },
-            "runtime": {
-                "cursor_enabled": cursor.enabled,
-                "editor_connection": if cursor.enabled { "local_proxy" } else { "off" },
-                "editor_inference_observed": cursor.editor_inference_observed,
-                "editor_unsupported_mode": cursor.editor_unsupported_mode,
-                "ca_state": proxy.ca_state,
-                "cursor_integration": cursor_integration,
-                "cursor_settings_applied": proxy.settings_applied,
-                "external_api_enabled": external.enabled,
-                "external_api_running": external.running,
-            },
-            "capabilities": {
-                "provider_protocols": ["openai-chat", "openai-responses", "anthropic", "gemini"],
-                "model_tests": ["text", "tool", "image"],
-                "gemini": {
-                    "text_only": false,
-                    "tools": true,
-                    "tools_scope": "external_api_chat_functions",
-                    "tool_model_verified": false,
-                    "image_input": true,
-                    "image_input_scope": "external_api_inline_user",
-                    "image_output": false,
-                    "image_model_verified": false,
-                    "json_object_scope": ["external_api_chat", "external_api_responses"],
-                    "json_object_model_verified": false,
-                    "custom_json_schema": false,
-                    "signature_replay": true,
-                    "signature_replay_scope": "external_api_chat_functions",
-                    "cursor_agent": false,
-                },
-                "local_inference": ["RunInferenceSSE"],
-                "whole_turn_run_sse": false,
-                "client_discovery_verified": false,
-                "desktop_interaction_latency_measured": false,
-                "soak_72_hours_measured": false,
-            },
-            "data": data,
-        }))
-    }
-
     pub(crate) async fn start(&self) -> Result<bool, String> {
         let service = self.service.read().await;
         if self.shutdown.is_cancelled() {
@@ -321,13 +170,21 @@ impl Runtime {
                 let opened =
                     DesktopGateway::open(&path, self.version.clone(), self.changes.clone()).await;
                 #[cfg(test)]
-                let opened = DesktopGateway::open_with_credentials(
-                    &path,
-                    self.version.clone(),
-                    self.changes.clone(),
-                    crate::tests::credentials(&path).map_err(failure)?,
-                )
-                .await;
+                let opened = match self.test_credentials.clone() {
+                    Some(credentials) => {
+                        DesktopGateway::open_with_credentials(
+                            &path,
+                            self.version.clone(),
+                            self.changes.clone(),
+                            credentials,
+                        )
+                        .await
+                    }
+                    None => {
+                        DesktopGateway::open(&path, self.version.clone(), self.changes.clone())
+                            .await
+                    }
+                };
                 opened.map_err(failure)
             })
             .await?;
@@ -339,18 +196,11 @@ impl Runtime {
     }
 
     pub(crate) async fn gateway(&self) -> Result<RwLockReadGuard<'_, DesktopGateway>, String> {
-        self.ready_gateway("gateway not started").await
-    }
-
-    async fn ready_gateway(
-        &self,
-        unavailable: &'static str,
-    ) -> Result<RwLockReadGuard<'_, DesktopGateway>, String> {
         let service = self.service.read().await;
         if self.shutdown.is_cancelled() {
             return Err("gateway closed".into());
         }
-        RwLockReadGuard::try_map(service, OnceCell::get).map_err(|_| unavailable.into())
+        RwLockReadGuard::try_map(service, OnceCell::get).map_err(|_| "gateway not started".into())
     }
 
     pub async fn shutdown(&self) {
@@ -478,13 +328,15 @@ impl Runtime {
     pub async fn snapshot(&self) -> Result<Snapshot, String> {
         let gateway = self.gateway().await?;
         let control = gateway.control();
-        let ((channels, models), storage, harness, external) = tokio::try_join!(
-            control.channel_catalog(),
-            control.statistics_storage(),
-            gateway.cursor_harness_status(),
-            gateway.external_api(),
-        )
-        .map_err(|error| gateway_error(error, "snapshot failed"))?;
+        let ((channels, models), default_context_window, storage, harness, external) =
+            tokio::try_join!(
+                control.channel_catalog(),
+                control.default_context_window(),
+                control.statistics_storage(),
+                gateway.cursor_harness_status(),
+                gateway.external_api(),
+            )
+            .map_err(|error| gateway_error(error, "snapshot failed"))?;
         let default_id = models
             .iter()
             .find(|model| model.is_default)
@@ -523,8 +375,11 @@ impl Runtime {
                 protocol: model.provider_type.to_string(),
                 origin: model.origin.unwrap_or_default(),
                 test_version: model.test_version,
+                context_window_tokens: model
+                    .context_window_tokens
+                    .and_then(|tokens| i32::try_from(tokens).ok())
+                    .filter(|&tokens| tokens > 0),
                 is_default: model.is_default,
-                supports_agent: model.provider_type.supports_agent(),
                 id: model.model_hash,
                 name: model.display_name,
                 model: model.model_id,
@@ -535,6 +390,7 @@ impl Runtime {
             cursor_enabled: cursor.enabled,
             editor_inference_observed: cursor.editor_inference_observed,
             editor_unsupported_mode: cursor.editor_unsupported_mode,
+            default_context_window,
             cursor_proxy: harness.into(),
             external_api: external.into(),
             channels,
@@ -542,6 +398,15 @@ impl Runtime {
             call_count: storage.call_count,
             trace_count: storage.trace_count,
         })
+    }
+
+    pub async fn channel_api_key(&self, id: String) -> Result<Option<String>, String> {
+        let gateway = self.gateway().await?;
+        gateway
+            .control()
+            .channel_api_key(&id)
+            .await
+            .map_err(|error| gateway_error(error, "channel key read failed").into())
     }
 
     pub async fn discover_channel(
@@ -565,102 +430,98 @@ impl Runtime {
         }
     }
 
+    #[cfg(test)]
     pub async fn save_channel(
         &self,
         draft: ChannelDraft,
         models: Vec<String>,
     ) -> Result<(), String> {
+        self.save_channel_with_contexts(draft, models, Vec::new())
+            .await
+    }
+
+    pub async fn save_channel_with_contexts(
+        &self,
+        draft: ChannelDraft,
+        models: Vec<String>,
+        declared_contexts: Vec<crate::ModelContextHint>,
+    ) -> Result<(), String> {
         let gateway = self.gateway().await?;
         let (input, revision) = draft.into_input()?;
+        let selected: HashSet<&str> = models.iter().map(|model| model.trim()).collect();
+        let mut contexts = BTreeMap::new();
+        for hint in declared_contexts {
+            let model = hint.model.trim();
+            if model.is_empty() || !selected.contains(model) {
+                continue;
+            }
+            let Some(tokens) = i32::try_from(hint.context_window_tokens)
+                .ok()
+                .filter(|&tokens| tokens > 0)
+            else {
+                continue;
+            };
+            contexts.entry(model.to_owned()).or_insert(tokens as u64);
+        }
         gateway
             .control()
-            .save_channel_draft(input, &models, &revision)
+            .save_channel_draft(input, &models, &revision, &contexts)
             .await
             .map_err(|error| gateway_error(error, "channel save failed").into())
     }
 
-    pub async fn set_models_enabled(&self, ids: &[String], enabled: bool) -> Result<(), String> {
+    pub async fn set_default_context_window(&self, preset: String) -> Result<(), String> {
         self.gateway()
             .await?
             .control()
-            .set_channel_models_enabled(ids, enabled)
+            .set_default_context_window(&preset)
             .await
             .map(|_| ())
-            .map_err(|_| "model selection failed".into())
-    }
-
-    pub async fn reorder_models(
-        &self,
-        previous: Vec<String>,
-        ordered: Vec<String>,
-    ) -> Result<(), String> {
-        self.gateway()
-            .await?
-            .control()
-            .reorder_model_catalog(&previous, &ordered)
-            .await
-            .map_err(|_| "model reorder failed".into())
+            .map_err(|error| default_context_window_error(error).into())
     }
 
     pub async fn set_default(&self, id: String) -> Result<(), String> {
         if id.trim().is_empty() {
             return Err("missing model".into());
         }
-        self.update_default(Some(&id)).await
-    }
-
-    pub async fn clear_default(&self) -> Result<(), String> {
-        self.update_default(None).await
-    }
-
-    async fn update_default(&self, id: Option<&str>) -> Result<(), String> {
         self.gateway()
             .await?
             .control()
-            .set_default_model_id(id)
+            .set_default_model_id(Some(&id))
             .await
             .map_err(|_| "default model unavailable")?;
         Ok(())
     }
 
-    fn begin_test(self: &Arc<Self>) -> Result<ActiveTest, String> {
+    fn begin_test(self: &Arc<Self>, model_id: &str) -> Result<ActiveTest, String> {
         let mut active = self.testing.lock().unwrap();
-        if active.is_some() {
+        if active.tokens.contains_key(model_id) {
             return Err("test in progress".into());
         }
+        active.next_id = active.next_id.wrapping_add(1);
+        let id = active.next_id;
         let cancellation = self.shutdown.child_token();
-        *active = Some(cancellation.clone());
+        active
+            .tokens
+            .insert(model_id.to_owned(), (id, cancellation.clone()));
         Ok(ActiveTest {
             runtime: self.clone(),
+            model_id: model_id.to_owned(),
+            id,
             cancellation,
         })
     }
 
-    #[cfg(test)]
     pub fn test_model(
         self: &Arc<Self>,
         model: &ModelRow,
-        require_default: bool,
     ) -> impl Future<Output = Result<ModelTestReceipt, String>> + use<> {
-        self.test_model_kind(model, require_default, ModelTestKind::Text)
-    }
-
-    pub(crate) fn test_model_kind(
-        self: &Arc<Self>,
-        model: &ModelRow,
-        require_default: bool,
-        kind: ModelTestKind,
-    ) -> impl Future<Output = Result<ModelTestReceipt, String>> + use<> {
-        let test = self.begin_test();
+        let test = self.begin_test(&model.id);
         let id = model.id.clone();
         let version = model.test_version.clone();
         let origin = model.origin.clone();
-        let was_default = model.is_default;
         async move {
             let test = test?;
-            if require_default && !was_default {
-                return Err("model test failed".into());
-            }
             let gateway = test.runtime.gateway().await?;
             match gateway
                 .control()
@@ -668,8 +529,8 @@ impl Runtime {
                     &id,
                     &version,
                     &origin,
-                    require_default,
-                    kind,
+                    false,
+                    ModelTestKind::Text,
                     test.cancellation.clone(),
                 )
                 .await
@@ -687,8 +548,15 @@ impl Runtime {
     }
 
     pub fn cancel_test(&self) {
-        if let Some(active) = self.testing.lock().unwrap().as_ref() {
-            active.cancel();
+        let active = self.testing.lock().unwrap();
+        for (_, token) in active.tokens.values() {
+            token.cancel();
+        }
+    }
+
+    pub fn cancel_model_test(&self, model_id: &str) {
+        if let Some((_, token)) = self.testing.lock().unwrap().tokens.get(model_id) {
+            token.cancel();
         }
     }
 }

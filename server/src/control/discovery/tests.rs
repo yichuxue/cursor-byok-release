@@ -485,7 +485,7 @@ async fn control_discovery_rejects_conflicting_changed_and_disabled_sources_befo
 }
 
 #[tokio::test]
-async fn control_discovery_cannot_send_after_losing_the_in_memory_credential() {
+async fn control_discovery_cannot_send_when_credentials_are_unavailable() {
     let (base, received, task) = upstream(vec![]).await;
     let directory = tempfile::tempdir().unwrap();
     let desktop = gateway(&directory).await;
@@ -494,7 +494,14 @@ async fn control_discovery_cannot_send_after_losing_the_in_memory_credential() {
     let channel = saved_source(desktop.control(), &draft, "chosen", &key).await;
     desktop.close().await;
 
-    let reopened = gateway(&directory).await;
+    let reopened = DesktopGateway::open_with_credentials(
+        directory.path(),
+        "test".into(),
+        Default::default(),
+        crate::store::Credentials::unavailable(),
+    )
+    .await
+    .unwrap();
     let control = reopened.control();
     let models = control.models().await.unwrap();
     assert_eq!(models[0].model_hash, channel.models[0].id);

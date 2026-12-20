@@ -499,6 +499,14 @@ class BuildMacosTests(ReleaseTestCase):
 
     def test_an_intel_target_gets_its_own_platform_and_installer_names(self):
         release.build_macos(self.key, target="x86_64-apple-darwin", stage=self.stage)
+        bundle_out = self.root / "target/x86_64-apple-darwin/release/bundle/macos"
+        self.assertIn(
+            [
+                "nsh", "package", "--target", "macos", "--arch", "x86_64",
+                "--icon", "icons/linux-512x512.png", "--out", str(bundle_out),
+            ],
+            [command for _, command, _, _ in self.commands],
+        )
         self.assertEqual(
             sorted(path.name for path in self.version_dir.iterdir()),
             [
@@ -545,6 +553,71 @@ class BuildWindowsTests(ReleaseTestCase):
 
         written = release.write_manifests(self.stage, BASE_URL)
         self.assertEqual([path.name for path in written], ["portable-latest.json"])
+
+    def test_packages_nsh_windows_bundle_siblings_and_rebuilds_when_bundle_changes(self):
+        bundle_dir = self.root / "from-windows-nsh"
+        exe = write(bundle_dir / "cursor-byok-desktop.exe", "MZ nsh exe")
+        write(bundle_dir / "dxcompiler.dll", "dll-bytes")
+        bytecode = write(bundle_dir / "nsh/bundle.nshc", "bytecode-v1")
+        write(bundle_dir / "nsh/app.json", '{"name":"Cursor BYOK"}')
+        setup = write(self.root / "from-windows/setup.exe", "setup")
+
+        release.build_windows(exe, setup, self.key, self.stage)
+        archive_path = self.version_dir / WINDOWS_ARTIFACT
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(
+                sorted(archive.namelist()),
+                [
+                    "LICENSE",
+                    "THIRD-PARTY-LICENSES.md",
+                    "cursor-byok-desktop.exe",
+                    "dxcompiler.dll",
+                    "nsh/app.json",
+                    "nsh/bundle.nshc",
+                ],
+            )
+            self.assertEqual(archive.read("nsh/bundle.nshc"), b"bytecode-v1")
+
+        # Updating bundle bytecode must rebuild and re-sign the zip instead of reusing stale cache.
+        write(bytecode, "bytecode-v2")
+        release.build_windows(exe, setup, self.key, self.stage)
+        with zipfile.ZipFile(archive_path) as archive:
+            self.assertEqual(archive.read("nsh/bundle.nshc"), b"bytecode-v2")
+        release.verify_signature(archive_path, self.version_dir / f"{WINDOWS_ARTIFACT}.sig", self.public_key)
+
+    def test_windows_nsis_installer_script_includes_nsh_bundle_files_and_uninstall_dirs(self):
+        bundle_dir = self.root / "from-windows-nsis"
+        exe = write(bundle_dir / "cursor-byok-desktop.exe", "MZ nsh exe")
+        write(bundle_dir / "dxcompiler.dll", "dll-bytes")
+        write(bundle_dir / "nsh/bundle.nshc", "bytecode")
+        write(bundle_dir / "nsh/assets/icon.svg", "<svg/>")
+        write(self.root / "apps/desktop/icons/icon.ico", "ico")
+        captured = {}
+
+        def fake_run(_label, command):
+            nsi_text = Path(command[-1]).read_text(encoding="utf-8-sig")
+            captured["nsi"] = nsi_text
+
+        with mock.patch.object(release.shutil, "which", return_value="/usr/bin/makensis"), mock.patch.object(
+            release, "run", side_effect=fake_run
+        ):
+            release.build_windows_nsis_installer(
+                exe,
+                self.version_dir / "cursor-byok-1.2.3-windows-x64-setup.exe",
+                release.read_desktop_metadata(),
+            )
+
+        nsi = captured["nsi"]
+        self.assertIn('SetOutPath "$INSTDIR\\nsh\\assets"', nsi)
+        self.assertIn('File "/oname=bundle.nshc"', nsi)
+        self.assertIn('File "/oname=dxcompiler.dll"', nsi)
+        self.assertIn('Delete "$INSTDIR\\nsh\\assets\\icon.svg"', nsi)
+        self.assertIn('RMDir "$INSTDIR\\nsh\\assets"', nsi)
+        self.assertIn('RMDir "$INSTDIR\\nsh"', nsi)
+        self.assertLess(
+            nsi.index('RMDir "$INSTDIR\\nsh\\assets"'),
+            nsi.index('RMDir "$INSTDIR\\nsh"'),
+        )
 
     def test_a_missing_executable_is_reported_before_anything_is_built(self):
         with self.assertRaisesRegex(release.ReleaseError, "--exe: no such file"):

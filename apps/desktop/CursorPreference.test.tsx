@@ -29,11 +29,10 @@ test("an unsaved off preference stays retryable after a stopped gateway reports 
   expect(app.storage()["fixture.starts"]).toBe("1");
 });
 
-test("a failed disable keeps the reported state and warning visible in all three minimum windows", async () => {
+test("a failed disable keeps the reported state and warning visible in both languages at minimum size", async () => {
   for (const [locale, warning, retry] of [
     ["zh-CN", "未能保存关闭设置，重启后本地推理可能重新开启。", "重试关闭"],
     ["en-US", "Could not save the off setting. Local inference may be enabled again after a restart.", "Retry turning off"],
-    ["pt-BR", "Não foi possível salvar a desativação. A inferência local pode voltar a ser ativada após reiniciar.", "Tentar desativar novamente"],
   ]) {
     const app = await desktop({ "fixture.observed": "editor", "fixture.disableFailure": "on" }, locale);
     await app.press("cursor-toggle");

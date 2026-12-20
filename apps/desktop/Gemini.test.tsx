@@ -45,7 +45,7 @@ test("Gemini rejects model endpoints in the service address before querying with
   }
 });
 
-test("Gemini text, tool and image tests each require confirmation and leave editor verification pending", async () => {
+test("Gemini inline text test runs directly and leaves editor verification off", async () => {
   const app = await editor();
   await app.type("models-url", "https://gemini.invalid");
   await app.type("models-api-key", "fixture-only");
@@ -53,32 +53,19 @@ test("Gemini text, tool and image tests each require confirmation and leave edit
   await app.type("channels-manual-id", "gemini-text");
   await app.press("channels-manual-add");
   await app.press("models-save");
-  await app.press("models-test-channel-3-gemini-text");
-  expect(app.texts().join(" ")).toContain("Test text, tool calls and image input separately.");
-  expect(app.accessibility("test-kind-text")?.checked).toBe("true");
   expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("models-send");
-  expect(app.texts()).toContain("Test passed");
+  await app.press("models-test-channel-3-gemini-text");
+  expect(app.accessibility("models-test-status-channel-3-gemini-text")).toMatchObject({ role: "button", name: "1250ms" });
   expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["channel-3-gemini-text"]);
   expect(app.accessibility("cursor-editor-status")?.name).toBe("Off");
-  await app.press("models-test-channel-3-gemini-text");
-  await app.press("test-kind-tool");
-  expect(JSON.parse(app.storage()["fixture.testKinds"])).toEqual(["text"]);
-  await app.press("models-send");
-  expect(app.texts()).toContain("Tool test passed");
-  expect(JSON.parse(app.storage()["fixture.testKinds"])).toEqual(["text", "tool"]);
-  expect(app.accessibility("cursor-editor-status")?.name).toBe("Off");
-  await app.press("models-test-channel-3-gemini-text");
-  await app.press("test-kind-image");
-  expect(JSON.parse(app.storage()["fixture.testKinds"])).toEqual(["text", "tool"]);
-  await app.press("models-send");
-  expect(app.texts()).toContain("Image test passed");
-  expect(JSON.parse(app.storage()["fixture.testKinds"])).toEqual(["text", "tool", "image"]);
-  expect(app.accessibility("cursor-editor-status")?.name).toBe("Off");
+  await app.press("models-test-status-channel-3-gemini-text");
+  expect(app.accessibility("model-test-status")?.name).toBe("Test passed");
+  await app.press("model-test-close");
+  expect(app.shows("model-test-dialog")).toBe(false);
 });
 
 test("Gemini selection and capability labels fit the minimum window in every language", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await editor(locale, 820, 558);
     for (const selector of ["models-protocol-gemini", "models-protocol-anthropic", "channels-close", "channels-fetch"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });

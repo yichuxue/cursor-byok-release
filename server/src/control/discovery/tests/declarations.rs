@@ -176,3 +176,30 @@ async fn compatible_catalogs_use_only_explicit_typed_fields_without_probes_or_ra
         );
     }
 }
+
+#[tokio::test]
+async fn responses_discovery_supports_models_array_with_slug_and_capabilities() {
+    let models = discover(
+        ProviderType::OpenAiResponses,
+        vec![json!({"models":[
+            {"slug":"glm-5.4","display_name":"glm-5.4","context_window":1048576,"input_modalities":["text","image"]},
+            {"slug":"glm-5.3","context_window":200000,"input_modalities":["text"]}
+        ]})],
+    )
+    .await;
+    assert_eq!(
+        models,
+        [
+            DiscoveredModel {
+                context_window_tokens: Some(200_000),
+                image_input: Some(false),
+                ..unknown("glm-5.3")
+            },
+            DiscoveredModel {
+                context_window_tokens: Some(1_048_576),
+                image_input: Some(true),
+                ..unknown("glm-5.4")
+            },
+        ]
+    );
+}

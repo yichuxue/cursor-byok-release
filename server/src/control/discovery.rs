@@ -96,13 +96,8 @@ async fn fetch(
             }
         }
         let body = page(response).await?;
-        let entries = if protocol == ProviderType::Gemini {
-            body.get("models")
-        } else {
-            body.get("data").or(Some(&body))
-        }
-        .and_then(Value::as_array)
-        .ok_or_else(|| Error::Provider("model discovery is missing its models array".into()))?;
+        let entries = model_entries(protocol, &body)
+            .ok_or_else(|| Error::Provider("model discovery is missing its models array".into()))?;
         for model in entries {
             let Some(id) = model_id(protocol, model) else {
                 continue;
@@ -283,6 +278,22 @@ async fn page(response: reqwest::Response) -> Result<Value> {
         .map_err(|_| Error::Provider("invalid model discovery response".into()))
 }
 
+fn model_entries(protocol: ProviderType, body: &Value) -> Option<&[Value]> {
+    let entries = if protocol == ProviderType::Gemini {
+        body.get("models").and_then(Value::as_array)
+    } else {
+        body.get("data")
+            .and_then(Value::as_array)
+            .or_else(|| {
+                (protocol == ProviderType::OpenAiResponses)
+                    .then(|| body.get("models").and_then(Value::as_array))
+                    .flatten()
+            })
+            .or_else(|| body.as_array())
+    };
+    entries.map(Vec::as_slice)
+}
+
 fn model_id(protocol: ProviderType, model: &Value) -> Option<&str> {
     if protocol == ProviderType::Gemini {
         if !model
@@ -295,9 +306,22 @@ fn model_id(protocol: ProviderType, model: &Value) -> Option<&str> {
         }
         model.get("name")?.as_str()?.strip_prefix("models/")
     } else {
+        let field = |key| {
+            model
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+        };
         model
             .as_str()
-            .or_else(|| model.get("id").or_else(|| model.get("name"))?.as_str())
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| field("id"))
+            .or_else(|| {
+                (protocol == ProviderType::OpenAiResponses)
+                    .then(|| field("slug"))
+                    .flatten()
+            })
+            .or_else(|| field("name"))
     }
 }
 
@@ -330,6 +354,12 @@ impl Declarations {
                     .observe(token_limit(&model["top_provider"]["max_completion_tokens"]));
                 self.image_input
                     .observe(image_input(&model["architecture"]["input_modalities"]));
+                if protocol == ProviderType::OpenAiResponses {
+                    self.context_window
+                        .observe(token_limit(&model["context_window"]));
+                    self.image_input
+                        .observe(image_input(&model["input_modalities"]));
+                }
             }
         }
     }
@@ -388,4 +418,153 @@ fn image_input(modalities: &Value) -> Option<bool> {
         }
     }
     (!modalities.is_empty()).then_some(image)
+}
+
+#[cfg(test)]
+mod unit_tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn responses_discovery_falls_back_past_null_data_and_blank_ids() {
+        let payload = json!({
+            "data": null,
+            "models": [
+                {"id": null, "slug": "gpt-5.4", "context_window": 1_048_576},
+                {"id": "", "slug": "gpt-5.4-mini"},
+                {"id": "   ", "slug": "gpt-5.4-nano", "input_modalities": ["text", "image"]},
+                {"id": null, "name": "named-fallback"}
+            ]
+        });
+        let app = axum::Router::new().route(
+            "/v1/models",
+            axum::routing::get(move || {
+                let payload = payload.clone();
+                async move { axum::Json(payload) }
+            }),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}/v1", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let client = reqwest::Client::builder()
+            .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .build()
+            .unwrap();
+        let models = fetch(
+            &client,
+            ProviderType::OpenAiResponses,
+            &base_url,
+            "draft-key",
+            &json!({}),
+            None,
+        )
+        .await
+        .unwrap();
+        server.abort();
+
+        assert_eq!(
+            models,
+            vec![
+                DiscoveredModel {
+                    id: "gpt-5.4".into(),
+                    context_window_tokens: Some(1_048_576),
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                    image_input: None,
+                },
+                DiscoveredModel {
+                    id: "gpt-5.4-mini".into(),
+                    context_window_tokens: None,
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                    image_input: None,
+                },
+                DiscoveredModel {
+                    id: "gpt-5.4-nano".into(),
+                    context_window_tokens: None,
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                    image_input: Some(true),
+                },
+                DiscoveredModel {
+                    id: "named-fallback".into(),
+                    context_window_tokens: None,
+                    max_input_tokens: None,
+                    max_output_tokens: None,
+                    image_input: None,
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn responses_single_entry_conflicting_declarations_resolve_to_none() {
+        let mut conflicting = Declarations::default();
+        conflicting.observe(
+            ProviderType::OpenAiResponses,
+            &json!({
+                "slug": "gpt-5.4",
+                "context_length": 128_000,
+                "context_window": 1_048_576,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "input_modalities": ["text"]
+            }),
+        );
+        assert_eq!(
+            conflicting.into_model("gpt-5.4".into()),
+            DiscoveredModel {
+                id: "gpt-5.4".into(),
+                context_window_tokens: None,
+                max_input_tokens: None,
+                max_output_tokens: None,
+                image_input: None,
+            }
+        );
+
+        let mut agreeing = Declarations::default();
+        agreeing.observe(
+            ProviderType::OpenAiResponses,
+            &json!({
+                "slug": "gpt-5.4",
+                "context_length": 1_048_576,
+                "context_window": 1_048_576,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "input_modalities": ["image"]
+            }),
+        );
+        assert_eq!(
+            agreeing.into_model("gpt-5.4".into()),
+            DiscoveredModel {
+                id: "gpt-5.4".into(),
+                context_window_tokens: Some(1_048_576),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                image_input: Some(true),
+            }
+        );
+
+        let mut chat = Declarations::default();
+        chat.observe(
+            ProviderType::OpenAiChat,
+            &json!({
+                "id": "gpt-4o",
+                "context_length": 128_000,
+                "context_window": 1_048_576,
+                "architecture": {"input_modalities": ["text", "image"]},
+                "input_modalities": ["text"]
+            }),
+        );
+        assert_eq!(
+            chat.into_model("gpt-4o".into()),
+            DiscoveredModel {
+                id: "gpt-4o".into(),
+                context_window_tokens: Some(128_000),
+                max_input_tokens: None,
+                max_output_tokens: None,
+                image_input: Some(true),
+            }
+        );
+    }
 }

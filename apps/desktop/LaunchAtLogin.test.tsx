@@ -199,8 +199,8 @@ test("a stale first read cannot override a new window's system state", async () 
   check(app, true, 2, []);
 });
 
-test("login controls and feedback use all three languages at minimum size", async () => {
-  for (const [locale, title] of [["en-US", "Launch at login"], ["zh-CN", "登录时启动"], ["pt-BR", "Iniciar ao fazer login"]]) {
+test("login controls and feedback use both languages at minimum size", async () => {
+  for (const [locale, title] of [["en-US", "Launch at login"], ["zh-CN", "登录时启动"]]) {
     const app = await installed({ ignoreWrite: 1 }, locale);
     expect(app.accessibility("login-toggle")?.name).toBe(title);
     await app.press("login-toggle");

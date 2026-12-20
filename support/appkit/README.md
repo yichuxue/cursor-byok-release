@@ -46,7 +46,7 @@ node support/appkit/native.mjs /path/to/nsh /path/to/rust-toolchain
 
 四页主流程通过设置页选择语言和主题，逐页核对主窗尺寸、页签名称和选中状态、页眉与状态栏布局及背景色、关键控件的可见性。四页都检查底栏书本按钮的本地化名称、可用状态及位置，确保按钮在底栏内且不与外观按钮重叠。
 
-**截图清单**按语言和主题核对。文件名为 `<语言>-<视图>.png`，深色在扩展名前加 `-dark`。语言为 `zh-CN`、`en-US`、`pt-BR`。每个主题下，每种语言保存 9 张（`overview`、`calls`、`guide`、`models`、`model-limits`、`settings`、`global-pricing`、`model-test`、`attempt-limit`），每个主题 **27 张 PNG**，两种主题共 **54 张**。
+**截图清单**按语言和主题核对。文件名为 `<语言>-<视图>.png`，深色在扩展名前加 `-dark`。语言为 `zh-CN`、`en-US`。每个主题下，每种语言保存 9 张（`overview`、`calls`、`guide`、`models`、`model-limits`、`settings`、`global-pricing`、`model-test`、`attempt-limit`），每个主题 **18 张 PNG**，两种主题共 **36 张**。
 
 用例检查 PNG 文件头，[运行脚本](run.mjs)核对目录中的完整 PNG 文件名清单及 `Calls.tsx` 的 `APPKIT_CALL_DIALOG` 打开与 `Esc` 关闭事件配对（浅色、深色各 6 对，`--timeline` 10 对）。
 

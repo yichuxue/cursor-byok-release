@@ -16,14 +16,9 @@ mod streams;
 const LIMIT: Duration = Duration::from_secs(5);
 
 async fn open(directory: &tempfile::TempDir) -> DesktopGateway {
-    DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap()
+    DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap()
 }
 
 fn code() -> String {
@@ -96,15 +91,7 @@ async fn invalid_settings_and_occupied_ports_never_publish_a_listener() {
 #[tokio::test]
 async fn persistent_auto_start_preserves_key_and_rebinds_same_port_cleanly() {
     let directory = tempfile::tempdir().unwrap();
-    let credentials = Credentials::fixture();
-    let reopen = || {
-        DesktopGateway::open_with_credentials(
-            directory.path(),
-            "test".into(),
-            Default::default(),
-            credentials.clone(),
-        )
-    };
+    let reopen = || DesktopGateway::open(directory.path(), "test".into(), Default::default());
 
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let fixed_port = probe.local_addr().unwrap().port();
@@ -205,20 +192,14 @@ async fn persistent_auto_start_preserves_key_and_rebinds_same_port_cleanly() {
 #[tokio::test]
 async fn auto_start_port_conflict_and_credential_failure_record_error_without_failing_open() {
     let directory = tempfile::tempdir().unwrap();
-    let credentials = Credentials::fixture();
     let probe = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
     let conflict_port = probe.local_addr().unwrap().port();
     drop(probe);
 
     let key = code();
-    let initial = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        credentials.clone(),
-    )
-    .await
-    .unwrap();
+    let initial = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     initial
         .configure_external_api(true, conflict_port, key)
         .await
@@ -229,14 +210,9 @@ async fn auto_start_port_conflict_and_credential_failure_record_error_without_fa
     let blocker = TcpListener::bind((Ipv4Addr::LOCALHOST, conflict_port))
         .await
         .unwrap();
-    let blocked_gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        credentials,
-    )
-    .await
-    .unwrap();
+    let blocked_gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let state = blocked_gateway.external_api().await.unwrap();
     assert!(state.enabled && !state.running && state.listening_port.is_none());
     assert_eq!(state.error.as_deref(), Some("external port unavailable"));
@@ -244,12 +220,11 @@ async fn auto_start_port_conflict_and_credential_failure_record_error_without_fa
     drop(blocker);
 
     // 2. Credential missing/unreadable during DesktopGateway::open -> open succeeds with error = Some(...).
-    let empty_credentials = Credentials::fixture();
     let missing_cred_gateway = DesktopGateway::open_with_credentials(
         directory.path(),
         "test".into(),
         Default::default(),
-        empty_credentials,
+        Credentials::unavailable(),
     )
     .await
     .unwrap();

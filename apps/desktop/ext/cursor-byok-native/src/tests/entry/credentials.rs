@@ -1,19 +1,24 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{Arc, OnceLock},
+};
 
-use nsh_core::{PasteEvent, Points};
+use cursor_server::store::Credentials;
+use nsh_core::{PasteEvent, Points, element::EngineContext};
 use nsh_testing::Headless;
 use tempfile::TempDir;
 
-use super::{launch, quit, save_model};
-use crate::tests::{CREDENTIALS_DIR, provider};
+use super::{launch, launch_desktop, launch_in, quit, save_model, wait_for_test_failed};
+use crate::{Runtime, tests::provider};
 
-fn root(directory: &TempDir) -> PathBuf {
-    directory.path().join("gateway").join(CREDENTIALS_DIR)
+fn keyfile(directory: &TempDir) -> PathBuf {
+    directory.path().join("gateway").join("credential.key")
 }
 
 fn expect_unavailable(app: &mut Headless, selector: &str) -> Result<(), String> {
     app.wait_for(selector)?;
-    assert!(app.shows("The system credential store is unavailable. Unlock it, check access permissions, and try again. Credentials will not be saved in plain text."));
+    assert!(app.shows("Credentials unavailable. Re-enter your key."));
     assert!(!app.shows("credentials unavailable"));
     Ok(())
 }
@@ -23,22 +28,23 @@ fn a_blocked_credential_store_requires_an_explicit_startup_retry() -> Result<(),
     let directory = tempfile::tempdir().unwrap();
     let gateway = directory.path().join("gateway");
     fs::create_dir(&gateway).unwrap();
-    let root = root(&directory);
-    fs::write(&root, b"not a directory").unwrap();
+    let key = keyfile(&directory);
+    fs::write(&key, b"corrupt").unwrap();
     let mut app = launch(&directory)?;
     expect_unavailable(&mut app, "desktop-error")?;
     assert!(!app.screen().matches("overview-add-model")?);
     assert!(!gateway.join("cursor-byok.db").exists());
-    fs::rename(&root, directory.path().join("obstruction")).unwrap();
+    fs::remove_file(&key).unwrap();
     app.press("refresh")?;
     app.wait_for("overview-add-model")?;
     assert!(!app.screen().matches("desktop-error")?);
+    assert_eq!(fs::read(&key).unwrap().len(), 32);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
-        let mode = fs::metadata(root).unwrap().permissions().mode();
-        assert_eq!(mode & 0o7777, 0o700);
+        let mode = fs::metadata(&key).unwrap().permissions().mode();
+        assert_eq!(mode & 0o7777, 0o600);
     }
     quit(app)
 }
@@ -48,9 +54,29 @@ fn channel_fetch_save_and_model_test_explain_unavailable_credentials() -> Result
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, requests) = server.block_on(provider(false));
-    let mut app = launch(&directory)?;
-    save_model(&mut app, &url)?;
-    fs::rename(root(&directory), directory.path().join("offline")).unwrap();
+    let model_id = {
+        let (mut app, runtime) = launch_desktop(&directory)?;
+        save_model(&mut app, &url)?;
+        let id = server.block_on(runtime.snapshot())?.models.remove(0).id;
+        quit(app)?;
+        id
+    };
+    let db = directory.path().join("gateway").join("cursor-byok.db");
+    let db_bytes = fs::read(&db).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"fixture-only".len())
+            .any(|w| w == b"fixture-only"),
+        "saved API key must be encrypted in SQLite"
+    );
+
+    let context = EngineContext::default()
+        .with(OnceLock::<Arc<Runtime>>::new())
+        .with(Credentials::unavailable());
+    let mut app = launch_in(&directory, context)?;
+    app.wait_for("nav-models")?;
+    app.press("nav-models")?;
+    app.wait_for("Edit Local")?;
     app.press("Edit Local")?;
     app.press("channels-fetch")?;
     expect_unavailable(&mut app, "channels-fetch-error")?;
@@ -59,19 +85,18 @@ fn channel_fetch_save_and_model_test_explain_unavailable_credentials() -> Result
     expect_unavailable(&mut app, "channels-save-error")?;
     app.press("models-cancel")?;
     app.press("Test local-chat")?;
-    app.press("models-send")?;
-    expect_unavailable(&mut app, "test-credential-error")?;
+    wait_for_test_failed(&mut app, &model_id)?;
+    expect_unavailable(&mut app, "desktop-error")?;
     assert!(requests.is_empty());
-    assert!(!root(&directory).exists());
     quit(app)
 }
 
 #[test]
 fn losing_credentials_blocks_external_api_key_save() -> Result<(), String> {
     let directory = tempfile::tempdir().unwrap();
-    let mut app = launch(&directory)?;
+    let context = EngineContext::default().with(Credentials::unavailable());
+    let mut app = launch_in(&directory, context)?;
     app.wait_for("overview-add-model")?;
-    fs::rename(root(&directory), directory.path().join("offline")).unwrap();
     app.press("nav-settings")?;
     app.wait_for("settings-scroll")?;
     app.scroll("settings-scroll", Points(4000.0))?;
@@ -82,6 +107,5 @@ fn losing_credentials_blocks_external_api_key_save() -> Result<(), String> {
     app.press("external-start")?;
     expect_unavailable(&mut app, "external-error")?;
     assert!(!app.screen().matches("id:external-address")?);
-    assert!(!root(&directory).exists());
     quit(app)
 }

@@ -70,8 +70,7 @@ async fn gemini_desktop_catalog_and_text_tests_share_native_calls_without_editor
         .unwrap();
     let model = runtime.snapshot().await.unwrap().models.remove(0);
     assert_eq!(model.protocol, "gemini");
-    assert!(!model.supports_agent);
-    assert!(!model.is_default);
+    assert!(model.is_default);
     assert_eq!(
         runtime
             .model_limits(&model.id, &model.test_version)
@@ -81,7 +80,7 @@ async fn gemini_desktop_catalog_and_text_tests_share_native_calls_without_editor
     );
     assert!(recorded_calls(&runtime).await.is_empty());
     assert!(requests.is_empty());
-    let receipt = runtime.test_model(&model, false).await.unwrap();
+    let receipt = runtime.test_model(&model).await.unwrap();
     let metrics = receipt.metrics.as_ref().unwrap();
     assert!(!metrics.tokens_estimated);
     assert_eq!(metrics.output_tokens, "3");
@@ -96,17 +95,6 @@ async fn gemini_desktop_catalog_and_text_tests_share_native_calls_without_editor
     assert_eq!((call.input_tokens, call.output_tokens), (7, 3));
     assert_eq!(runtime.call_attempts(call.id).await.unwrap().len(), 1);
     assert!(!runtime.snapshot().await.unwrap().editor_inference_observed);
-    let report = runtime.local_diagnostic_report().await.unwrap();
-    assert_eq!(report["capabilities"]["gemini"]["text_only"], false);
-    assert_eq!(
-        report["capabilities"]["gemini"]["image_input_scope"],
-        "external_api_inline_user"
-    );
-    assert_eq!(
-        report["capabilities"]["gemini"]["image_model_verified"],
-        false
-    );
-    assert_eq!(report["capabilities"]["gemini"]["cursor_agent"], false);
     assert!(requests.is_empty());
     runtime.shutdown().await;
     let reopened = desktop(&directory).await;

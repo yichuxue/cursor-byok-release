@@ -14,16 +14,15 @@ function checkParameters(app: App, effort: string, fast: string) {
   expect(app.accessibility("call-fast")?.name).toBe(fast);
 }
 
-test("recorded request parameters distinguish none, an absent flag and unknowns in all three minimum windows", async () => {
+test("recorded request parameters distinguish none, an absent flag and unknowns in both languages at minimum size", async () => {
   for (const [locale, title, effort, mode, marked, unmarked, hint] of [
     ["zh-CN", "本次请求参数", "推理强度", "快速模式", "有标记", "无标记", "仅反映请求记录，不代表服务商实际执行的档位。"],
     ["en-US", "Request parameters", "Reasoning effort", "Fast mode", "Flag present", "No flag", "As recorded in the request, not necessarily what the provider used."],
-    ["pt-BR", "Parâmetros da solicitação", "Esforço de raciocínio", "Modo rápido", "Com indicação", "Sem indicação", "Os parâmetros registrados podem diferir dos usados pelo provedor."],
   ]) {
     const app = await calls(locale);
     const reads = app.storage()["fixture.callReads"];
     await app.press("call-status-one");
-    expect(app.accessibility("call-total-tokens")?.name).toBe(locale === "pt-BR" ? "1.360" : "1,360");
+    expect(app.accessibility("call-total-tokens")?.name).toBe("1,360");
     expect(app.accessibility("call-request-parameters")?.name).toBe(title);
     for (const text of [effort, mode, hint]) expect(app.texts()).toContain(text);
     checkParameters(app, "high", marked);

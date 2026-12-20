@@ -1,9 +1,9 @@
 use tokio::sync::watch;
 
-use super::{call_query, desktop, unopened_fixture};
+use super::{call_query, desktop, draft, unopened_fixture};
 use crate::{
     cursor_app::{Observer, Status},
-    runtime::gateway_error,
+    runtime::{default_context_window_error, gateway_error},
 };
 
 #[test]
@@ -121,4 +121,139 @@ async fn invalid_ca_reinitializes_to_untrusted_and_reveals_install_command() {
         "ca trust required"
     );
     runtime.shutdown().await;
+}
+
+#[test]
+fn default_context_window_errors_preserve_config_and_redact_storage_details() {
+    use cursor_server::Error;
+
+    assert_eq!(
+        default_context_window_error(Error::Config(
+            "invalid default context window preset".into()
+        )),
+        "invalid default context window"
+    );
+    assert_eq!(
+        default_context_window_error(Error::CredentialsUnavailable),
+        "credentials unavailable"
+    );
+    for error in [
+        Error::Store("sqlite locked /private/cursor-byok.db".into()),
+        Error::Provider("private provider text".into()),
+        Error::Io(std::io::Error::other("private disk failure")),
+    ] {
+        assert_eq!(
+            default_context_window_error(error),
+            "default context window save failed"
+        );
+    }
+}
+
+#[tokio::test]
+async fn default_context_window_validates_presets_persists_and_enforces_lifecycle() {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = unopened_fixture(&directory);
+    assert_eq!(
+        runtime
+            .set_default_context_window("500k".into())
+            .await
+            .unwrap_err(),
+        "gateway not started"
+    );
+    runtime.start().await.unwrap();
+    assert_eq!(
+        runtime.snapshot().await.unwrap().default_context_window,
+        "200k"
+    );
+    for preset in ["200k", "356k", "500k", "800k", "1m"] {
+        runtime
+            .set_default_context_window(preset.into())
+            .await
+            .unwrap();
+        assert_eq!(
+            runtime.snapshot().await.unwrap().default_context_window,
+            preset
+        );
+    }
+    runtime
+        .set_default_context_window(" 800K ".into())
+        .await
+        .unwrap();
+    assert_eq!(
+        runtime.snapshot().await.unwrap().default_context_window,
+        "800k"
+    );
+    for invalid in ["", "   ", "100k", "2m", "200000", "invalid"] {
+        assert_eq!(
+            runtime
+                .set_default_context_window(invalid.into())
+                .await
+                .unwrap_err(),
+            "invalid default context window",
+            "{invalid:?}"
+        );
+    }
+    assert_eq!(
+        runtime.snapshot().await.unwrap().default_context_window,
+        "800k"
+    );
+    runtime.shutdown().await;
+    assert_eq!(
+        runtime
+            .set_default_context_window("500k".into())
+            .await
+            .unwrap_err(),
+        "gateway closed"
+    );
+
+    let reopened = desktop(&directory).await;
+    assert_eq!(
+        reopened.snapshot().await.unwrap().default_context_window,
+        "800k"
+    );
+    reopened.shutdown().await;
+}
+
+#[tokio::test]
+async fn startup_reconciles_missing_default_when_enabled_models_exist() -> Result<(), String> {
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = desktop(&directory).await;
+    runtime
+        .save_channel(
+            draft("http://127.0.0.1:9", "Local"),
+            vec!["alpha".into(), "beta".into()],
+        )
+        .await?;
+    // Simulate a pre-existing database where enabled models exist but no default is set.
+    runtime
+        .gateway()
+        .await?
+        .control()
+        .set_default_model_id(None)
+        .await
+        .unwrap();
+    assert!(
+        runtime
+            .snapshot()
+            .await?
+            .models
+            .iter()
+            .all(|row| !row.is_default)
+    );
+    runtime.shutdown().await;
+
+    // Starting the gateway again reconciles a default automatically on startup.
+    let reopened = desktop(&directory).await;
+    let snapshot = reopened.snapshot().await?;
+    assert_eq!(snapshot.models.len(), 2);
+    let defaults: Vec<_> = snapshot
+        .models
+        .iter()
+        .filter(|row| row.is_default)
+        .collect();
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults[0].model, "alpha");
+    assert_eq!(snapshot.channels[0].default_model, "alpha");
+    reopened.shutdown().await;
+    Ok(())
 }

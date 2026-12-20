@@ -43,7 +43,7 @@ function EditorStatus(props: { enabled: boolean; caState: string; observed: bool
       }>
         <Button testID="cursor-editor-status" accessibilityLabel={state().label} accessibilityDescription={state().description}
           tooltip={<Hint text={state().description} />} onPress={props.onSettings}
-          class="h-6 shrink-0 justify-center rounded-md px-1 hover:bg-destructive/10 focus-visible:ring-2 focus-visible:ring-primary">
+          class="h-6 shrink-0 cursor-pointer justify-center rounded-md px-1 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
           <Text class={state().tone}>{state().label}</Text>
         </Button>
       </If>
@@ -98,7 +98,7 @@ export function StatusBar(props: {
               )}
             </If>
             <View class="h-3 w-px bg-border" />
-            <Button testID="status-model" onPress={props.onModels} class="h-6 min-w-0 max-w-[220px] shrink flex-row items-center gap-1 rounded-md px-1 hover:bg-capsule">
+            <Button testID="status-model" onPress={props.onModels} class="h-6 min-w-0 max-w-[220px] shrink cursor-pointer flex-row items-center gap-1 rounded-md px-1 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
               <Text class="text-xs text-muted-foreground">{t("nav.default")}</Text>
               <Text class="min-w-0 shrink truncate text-xs font-medium text-foreground">{model() ?? t("nav.unset")}</Text>
             </Button>
@@ -107,17 +107,19 @@ export function StatusBar(props: {
       </If>
       <View class="flex-1" />
       <If when={!isInstalledBuild(appInfo())}>
-        <Button testID="status-database" onPress={props.onSettings} tooltip={<Hint text={t("settings.independent")} />}
-          class="h-[22px] shrink-0 justify-center rounded-full border border-border bg-muted px-2 hover:border-input">
+        <View testID="status-database" tooltip={<Hint text={t("settings.independent")} />}
+          class="h-[22px] shrink-0 justify-center rounded-full border border-border bg-muted px-2">
           <Text class="text-xs font-medium text-muted-foreground">{t("nav.development")}</Text>
-        </Button>
+        </View>
       </If>
       <UserGuide />
       <Button testID="status-theme" accessibilityLabel={appearance()} tooltip={<Hint text={appearance()} />}
-        onPress={() => void theme.update(dark() ? "light" : "dark")} class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-capsule focus-visible:ring-2 focus-visible:ring-primary">
+        onPress={() => void theme.update(dark() ? "light" : "dark")} class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
         <Image src={dark() ? sunIcon : moonIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
       </Button>
-      <Text class="shrink-0 font-mono text-xs text-muted-foreground">v{appInfo().version}</Text>
+      <View selectable class="shrink-0">
+        <Text class="font-mono text-xs text-muted-foreground">v{appInfo().version}</Text>
+      </View>
     </View>
   );
 }

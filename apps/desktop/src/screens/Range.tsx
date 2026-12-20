@@ -1,7 +1,8 @@
 import type { CallScope, Snapshot } from "cursor-byok/native";
-import { computed, List, signal, Text, View } from "nsh";
+import { cleanup, computed, effect, List, signal, Text, View } from "nsh";
 import { Button, Checkbox, Input, Popover, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
+import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 
 const presets = ["hour", "today", "tenMinutes", "week", "month"] as const;
 const hour = 3_600_000;
@@ -67,6 +68,7 @@ type RangeTarget =
   | { page: "calls"; scope?: CallScope | null; select: (scope: CallScope) => void };
 
 export function CustomRange(props: RangeTarget & { models: Snapshot["models"]; close: () => void }) {
+  const toast = useToast();
   const start = signal(timeField(props.scope?.startMs));
   const end = signal(timeField(props.scope?.endMs));
   const models = signal(props.scope?.modelIds ?? []);
@@ -80,6 +82,38 @@ export function CustomRange(props: RangeTarget & { models: Snapshot["models"]; c
     const endMs = end().ms;
     if (startMs == null || endMs == null) return;
     if (startMs >= 0 && endMs > startMs && endMs - startMs <= 365 * day) return { startMs, endMs };
+  });
+  const rangeInvalid = () => !bounds() && (props.page === "overview" || !datesEmpty());
+
+  effect(() => {
+    if (rangeInvalid()) {
+      toast.show({
+        id: "range-invalid",
+        testID: "range-invalid",
+        tone: "error",
+        message: () => t("range.invalid"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    } else {
+      toast.clear("range-invalid");
+    }
+  });
+  effect(() => {
+    if (unavailable().length > 0) {
+      toast.show({
+        id: "range-scope-changed",
+        testID: "range-scope-changed",
+        tone: "error",
+        message: () => t("log.scopeChanged"),
+        timeout: null,
+      });
+    } else {
+      toast.clear("range-scope-changed");
+    }
+  });
+  cleanup(() => {
+    toast.clear("range-invalid");
+    toast.clear("range-scope-changed");
   });
 
   function apply(range = bounds()) {
@@ -126,14 +160,11 @@ export function CustomRange(props: RangeTarget & { models: Snapshot["models"]; c
               placeholder="YYYY-MM-DD HH:mm"
               autoCorrect={false}
               autoCapitalize="none"
-              class="h-8 rounded-lg border border-border bg-background px-2.5 text-[13px] tabular-nums text-foreground focus:border-primary"
+              class={`h-8 rounded-lg border bg-background px-2.5 text-[13px] tabular-nums text-foreground ${rangeInvalid() ? "border-destructive" : "border-border focus:border-primary"}`}
             />
           </View>
         )}
       </Each>
-      <If when={!bounds() && (props.page === "overview" || !datesEmpty())}>
-        <Text role="alert" class="text-xs text-destructive">{t("range.invalid")}</Text>
-      </If>
       <If when={choices().length > 0}>
         <View class="gap-1">
           <Text class="text-xs text-muted-foreground">{t("range.models")}</Text>
@@ -160,13 +191,10 @@ export function CustomRange(props: RangeTarget & { models: Snapshot["models"]; c
               );
             }}
           </List>
-          <If when={unavailable().length > 0}>
-            <Text role="alert" class="text-xs text-destructive">{t("log.scopeChanged")}</Text>
-          </If>
         </View>
       </If>
       <View class="flex-row justify-end gap-2 pt-1">
-        <Button testID="range-cancel" onPress={props.close} class="h-7 justify-center rounded-lg border border-border px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+        <Button testID="range-cancel" onPress={props.close} class="h-7 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
           <Text class="text-xs font-medium text-foreground">{t("models.cancel")}</Text>
         </Button>
         <Button testID="range-apply" onPress={() => apply()} disabled={(!bounds() && !modelsOnly()) || unavailable().length > 0}

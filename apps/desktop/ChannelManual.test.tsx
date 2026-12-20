@@ -3,7 +3,6 @@ import { expect, open, test } from "nsh/test";
 const languages = [
   ["zh-CN", "按 Enter 或点「加入」添加此模型 ID，也可以清空输入后再保存。"],
   ["en-US", "Press Enter or click Add to add this model ID, or clear the field before saving."],
-  ["pt-BR", "Pressione Enter ou clique em Adicionar para incluir este ID de modelo, ou limpe o campo antes de salvar."],
 ];
 
 async function channel(action: "create" | "edit", locale = "en-US") {

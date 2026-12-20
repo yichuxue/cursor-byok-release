@@ -411,6 +411,416 @@ async fn a_subscription_without_a_handshake_has_a_deadline() {
 }
 
 #[tokio::test]
+async fn run_inference_sse_fails_fast_when_seqno_zero_handshake_is_rejected() {
+    let (_data, store) = temp_store().await;
+    let (upstream, _hits, server) = start_mock_upstream().await;
+    let (router, service) =
+        router_with_upstream(store.clone(), Arc::new(FakeProvider::default()), upstream);
+    known_official(&service);
+
+    // Start RunInferenceSSE first, then reject BidiAppend seqno=0 on the same request_id & scope.
+    let sse_router = router.clone();
+    let sse = tokio::spawn(async move {
+        sse_router
+            .oneshot(
+                Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(
+                        connect::encode_message(&agent::BidiRequestId {
+                            request_id: "fast-fail-sse".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+
+    let bad_run = pb::RunInferenceClientMessage {
+        message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+            conversation_id: "conv-bad".into(),
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: "nonexistent-model".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let bidi_body = bidi_append_bytes("fast-fail-sse", 0, bad_run.encode_to_vec());
+    // A rejection from a different auth scope must NOT wake our waiting SSE stream.
+    let foreign = router
+        .clone()
+        .oneshot(
+            Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::AUTHORIZATION, "Bearer different-scope")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(bidi_body.clone()))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign.status(), StatusCode::BAD_REQUEST);
+    tokio::time::sleep(Duration::from_millis(20)).await;
+    assert!(
+        !sse.is_finished(),
+        "a foreign auth scope must not fail another scope's waiting RunInferenceSSE"
+    );
+
+    // Rejection from the matching auth scope wakes RunInferenceSSE immediately with HTTP 400.
+    assert_eq!(
+        append_raw_expect_status(&router, bidi_body).await,
+        StatusCode::BAD_REQUEST
+    );
+    let response = timeout(Duration::from_secs(1), sse)
+        .await
+        .expect("RunInferenceSSE must fail fast instead of hanging 60s for 408")
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "invalid_argument");
+    let message = json["message"].as_str().unwrap();
+    assert!(message.contains("neither configured locally nor in the official catalog"));
+    assert!(
+        !message.contains("protocol error: protocol error:"),
+        "error message must not double-prefix protocol error: {message}"
+    );
+
+    service.shutdown().await;
+    server.abort();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn run_inference_sse_and_seqno_one_fail_fast_when_seqno_zero_rejected_before_subscribe() {
+    let (_data, store) = temp_store().await;
+    let (upstream, _hits, server) = start_mock_upstream().await;
+    let (router, service) =
+        router_with_upstream(store.clone(), Arc::new(FakeProvider::default()), upstream);
+    known_official(&service);
+
+    let request_id = "before-subscribe";
+    let bad_run = pb::RunInferenceClientMessage {
+        message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+            conversation_id: "conv-before-subscribe".into(),
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: "nonexistent-model".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    assert_eq!(
+        append_raw_expect_status(
+            &router,
+            bidi_append_bytes(request_id, 0, bad_run.encode_to_vec())
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+
+    // Follow-up seqno=1 must fail fast via wait_route_for_append without waiting 2s and without
+    // consuming the handshake failure needed by RunInferenceSSE.
+    let seq1_payload = pb::RunInferenceClientMessage {
+        message: Some(Client::ResolveSubagentModels(
+            pb::RunInferenceResolveSubagentModels {
+                resolution_id: "after-failed-seq0".into(),
+                ..Default::default()
+            },
+        )),
+    };
+    let seq1_response = timeout(
+        Duration::from_secs(1),
+        router.clone().oneshot(
+            Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(bidi_append_bytes(
+                    request_id,
+                    1,
+                    seq1_payload.encode_to_vec(),
+                )))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("seqno=1 must fail fast instead of waiting APPEND_ROUTE_WAIT")
+    .unwrap();
+    assert_eq!(seq1_response.status(), StatusCode::BAD_REQUEST);
+
+    // RunInferenceSSE subscribing afterwards must still see and consume the recorded failure.
+    let sse_response = timeout(
+        Duration::from_secs(1),
+        router.clone().oneshot(
+            Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(
+                    connect::encode_message(&agent::BidiRequestId {
+                        request_id: request_id.into(),
+                    })
+                    .unwrap(),
+                ))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("RunInferenceSSE must fail fast when seqno=0 already failed")
+    .unwrap();
+    assert_eq!(sse_response.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(sse_response.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "invalid_argument");
+    let message = json["message"].as_str().unwrap();
+    assert!(message.contains("neither configured locally nor in the official catalog"));
+    assert!(
+        !message.contains("protocol error: protocol error:"),
+        "error message must not double-prefix protocol error: {message}"
+    );
+
+    service.shutdown().await;
+    server.abort();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn foreign_scope_handshake_failure_cannot_overwrite_matching_scope_failure() {
+    let (_data, store) = temp_store().await;
+    let gemini = store
+        .create_model(&ModelConfigInput {
+            model_type: ModelType::Gemini,
+            model_id: "gemini-text".into(),
+            display_name: "Gemini Text".into(),
+            ..model_input()
+        })
+        .await
+        .unwrap();
+    let (upstream, _hits, server) = start_mock_upstream().await;
+    let (router, service) =
+        router_with_upstream(store.clone(), Arc::new(FakeProvider::default()), upstream);
+    known_official(&service);
+
+    let request_id = "scope-isolated-failure";
+    let matching_run = pb::RunInferenceClientMessage {
+        message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+            conversation_id: "conv-matching".into(),
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: gemini.model_hash,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    let foreign_run = pb::RunInferenceClientMessage {
+        message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+            conversation_id: "conv-foreign".into(),
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: "nonexistent-model".into(),
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+
+    // Matching scope fails first, then foreign scope fails on the same request_id.
+    assert_eq!(
+        append_raw_expect_status(
+            &router,
+            bidi_append_bytes(request_id, 0, matching_run.encode_to_vec())
+        )
+        .await,
+        StatusCode::BAD_REQUEST
+    );
+    let foreign_resp = router
+        .clone()
+        .oneshot(
+            Request::post("/aiserver.v1.BidiService/BidiAppend")
+                .header(header::AUTHORIZATION, "Bearer foreign-scope")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(bidi_append_bytes(
+                    request_id,
+                    0,
+                    foreign_run.encode_to_vec(),
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(foreign_resp.status(), StatusCode::BAD_REQUEST);
+
+    // Matching scope's SSE must still receive its own failure (not overwritten by foreign scope).
+    let sse_body = connect::encode_message(&agent::BidiRequestId {
+        request_id: request_id.into(),
+    })
+    .unwrap();
+    let matching_sse = timeout(
+        Duration::from_secs(1),
+        router.clone().oneshot(
+            Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(sse_body.clone()))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("matching scope RunInferenceSSE must still fail fast after foreign-scope failure")
+    .unwrap();
+    assert_eq!(matching_sse.status(), StatusCode::BAD_REQUEST);
+    let body = axum::body::to_bytes(matching_sse.into_body(), 4096)
+        .await
+        .unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&body).unwrap();
+    assert_eq!(json["code"], "invalid_argument");
+    assert!(json["message"]
+        .as_str()
+        .unwrap()
+        .contains("does not support Agent"));
+
+    // Foreign scope's SSE receives its own distinct failure.
+    let foreign_sse = timeout(
+        Duration::from_secs(1),
+        router.clone().oneshot(
+            Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                .header(header::AUTHORIZATION, "Bearer foreign-scope")
+                .header(header::CONTENT_TYPE, "application/proto")
+                .body(Body::from(sse_body))
+                .unwrap(),
+        ),
+    )
+    .await
+    .expect("foreign scope RunInferenceSSE must fail fast with its own failure")
+    .unwrap();
+    assert_eq!(foreign_sse.status(), StatusCode::BAD_REQUEST);
+    let foreign_body = axum::body::to_bytes(foreign_sse.into_body(), 4096)
+        .await
+        .unwrap();
+    let foreign_json: serde_json::Value = serde_json::from_slice(&foreign_body).unwrap();
+    assert_eq!(foreign_json["code"], "invalid_argument");
+    assert!(foreign_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("neither configured locally nor in the official catalog"));
+
+    service.shutdown().await;
+    server.abort();
+    store.close().await;
+}
+
+#[tokio::test]
+async fn run_inference_sse_preserves_model_revoked_and_capacity_handshake_errors() {
+    let (_data, store) = temp_store().await;
+    let model = store.create_model(&model_input()).await.unwrap();
+    let mut budget = InferenceBudget::default();
+    budget.requests = Arc::new(Semaphore::new(0));
+    let subscribers = budget.subscribers.clone();
+    let capacity = subscribers.available_permits();
+    let proxy =
+        CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+    let api = super::super::router_with_catalog(
+        store.clone(),
+        Arc::new(FakeProvider::default()),
+        proxy,
+        OfficialCatalog::new(),
+        budget,
+    );
+    let router = api.router();
+    let service = api.inference().clone();
+
+    // 1. ModelRevoked handshake failure returns HTTP 403 / "permission_denied" and frees permit.
+    let revoked_router = router.clone();
+    let revoked_sse = tokio::spawn(async move {
+        revoked_router
+            .oneshot(
+                Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(
+                        connect::encode_message(&agent::BidiRequestId {
+                            request_id: "revoked-sse".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    service.fail_handshake("revoked-sse", [0; 32], &crate::Error::ModelRevoked);
+    let revoked_response = timeout(Duration::from_secs(1), revoked_sse)
+        .await
+        .expect("ModelRevoked must wake RunInferenceSSE immediately")
+        .unwrap();
+    assert_eq!(revoked_response.status(), StatusCode::FORBIDDEN);
+    let revoked_body = axum::body::to_bytes(revoked_response.into_body(), 4096)
+        .await
+        .unwrap();
+    let revoked_json: serde_json::Value = serde_json::from_slice(&revoked_body).unwrap();
+    assert_eq!(revoked_json["code"], "permission_denied");
+    assert_eq!(subscribers.available_permits(), capacity);
+
+    // 2. Capacity handshake failure from BidiAppend(seqno=0) returns HTTP 429 / "resource_exhausted"
+    // on both BidiAppend and RunInferenceSSE, releasing the subscriber permit immediately.
+    let capacity_router = router.clone();
+    let capacity_sse = tokio::spawn(async move {
+        capacity_router
+            .oneshot(
+                Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .body(Body::from(
+                        connect::encode_message(&agent::BidiRequestId {
+                            request_id: "capacity-sse".into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    });
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    let valid_run = pb::RunInferenceClientMessage {
+        message: Some(Client::RunRequest(pb::RunInferenceRunRequest {
+            conversation_id: "conv-capacity".into(),
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: model.model_hash,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })),
+    };
+    assert_eq!(
+        append_raw_expect_status(
+            &router,
+            bidi_append_bytes("capacity-sse", 0, valid_run.encode_to_vec())
+        )
+        .await,
+        StatusCode::TOO_MANY_REQUESTS
+    );
+    let capacity_response = timeout(Duration::from_secs(1), capacity_sse)
+        .await
+        .expect("Capacity error must wake RunInferenceSSE immediately")
+        .unwrap();
+    assert_eq!(capacity_response.status(), StatusCode::TOO_MANY_REQUESTS);
+    let capacity_body = axum::body::to_bytes(capacity_response.into_body(), 4096)
+        .await
+        .unwrap();
+    let capacity_json: serde_json::Value = serde_json::from_slice(&capacity_body).unwrap();
+    assert_eq!(capacity_json["code"], "resource_exhausted");
+    assert!(capacity_json["message"]
+        .as_str()
+        .unwrap()
+        .contains("RunInference request limit reached"));
+    assert_eq!(subscribers.available_permits(), capacity);
+
+    service.shutdown().await;
+    store.close().await;
+}
+
+#[tokio::test]
 async fn is_connected_drains_body_and_returns_bare_empty_protobuf() {
     let (_data, store) = temp_store().await;
     let router = router(store.clone(), FakeProvider::default()).await;

@@ -32,14 +32,14 @@ export function retryAdvice(call: Pick<CallRow, "route" | "status" | "sendState"
   }
 }
 
-export function statusLabel(status: string, context: "single" | "group" = "single") {
+export function statusLabel(status: string) {
   switch (status) {
     case "all": return t("log.all");
     case "running": return t("log.running");
-    case "completed": return t(context === "group" ? "log.completed" : "log.singleCompleted");
+    case "completed": return t("log.completed");
     case "error": return t("log.error");
-    case "cancelled": return t(context === "group" ? "log.cancelled" : "log.singleCancelled");
-    case "interrupted": return t(context === "group" ? "log.interrupted" : "log.singleInterrupted");
+    case "cancelled": return t("log.cancelled");
+    case "interrupted": return t("log.interrupted");
     default: return status || "—";
   }
 }

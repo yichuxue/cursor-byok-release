@@ -8,6 +8,11 @@ async function models(storage: Record<string, string> = {}, locale = "en-US") {
   return app;
 }
 
+async function openPricing(app: App, id: string) {
+  await app.press(`models-settings-${id}`);
+  await app.press("model-settings-tab-pricing");
+}
+
 function prices(app: App) {
   return fields.map(field => app.value(`pricing-${field}`));
 }
@@ -20,11 +25,13 @@ function expectNoRequests(app: App) {
 test("pricing loads only for the chosen channel model and cancellation discards its draft", async () => {
   const app = await models({ "fixture.unassigned": "yes" });
   expect(app.shows("models-row-legacy")).toBe(true);
-  expect(app.shows("models-pricing-legacy")).toBe(false);
+  expect(app.shows("models-settings-legacy")).toBe(false);
   expect(app.storage()["fixture.priceReads"]).toBeUndefined();
   await app.type("models-search", "beta");
-  await app.press("models-pricing-beta");
-  expect(app.accessibility("role:dialog")?.name).toBe("Model pricing · South · Beta · beta-2");
+  await app.press("models-settings-beta");
+  expect(app.storage()["fixture.priceReads"]).toBeUndefined();
+  await app.press("model-settings-tab-pricing");
+  expect(app.accessibility("role:dialog")?.name).toBe("Model settings · South · Beta · beta-2");
   expect(app.accessibility("pricing-inherit")?.checked).toBe("true");
   expect(prices(app)).toEqual(["3", "15", "0.3", "3.75"]);
   expect(app.texts().join(" ")).toContain("If you haven’t set global prices, the built-in rates apply.");
@@ -37,7 +44,7 @@ test("pricing loads only for the chosen channel model and cancellation discards 
   expect(app.value("pricing-input")).toBe("3.5");
   await app.press("pricing-cancel");
   expect(app.value("models-search")).toBe("beta");
-  await app.press("models-pricing-beta");
+  await openPricing(app, "beta");
   expect(app.value("pricing-input")).toBe("3");
   expect(JSON.parse(app.storage()["fixture.priceReads"])).toEqual(["beta", "beta"]);
   expect(app.storage()["fixture.priceWrites"]).toBeUndefined();
@@ -46,7 +53,7 @@ test("pricing loads only for the chosen channel model and cancellation discards 
 
 test("custom prices require four finite unsigned decimals and allow zero even without global prices", async () => {
   const app = await models({ "fixture.noGlobalPrices": "yes" });
-  await app.press("models-pricing-alpha");
+  await openPricing(app, "alpha");
   expect(app.texts().join(" ")).toContain("Global prices are unavailable.");
   expect(prices(app)).toEqual(["", "", "", ""]);
   await app.press("pricing-custom");
@@ -68,7 +75,7 @@ test("custom prices require four finite unsigned decimals and allow zero even wi
   expect(JSON.parse(app.storage()["fixture.priceSaved"])).toEqual({
     id: "alpha", mode: "custom", inputPerMillion: "0", outputPerMillion: "0", cacheReadPerMillion: "0", cacheWritePerMillion: "0",
   });
-  await app.press("models-pricing-alpha");
+  await openPricing(app, "alpha");
   expect(app.accessibility("pricing-custom")?.checked).toBe("true");
   expect(prices(app)).toEqual(["0", "0", "0", "0"]);
   await app.press("pricing-inherit");
@@ -85,7 +92,7 @@ test("the maximum safe price is accepted but the next finite value never reaches
   const limit = Number.MAX_VALUE / 2 ** 63 / 4;
   const maximum = BigInt(limit).toString();
   const excessive = BigInt(limit * (1 + Number.EPSILON)).toString();
-  await app.press("models-pricing-alpha");
+  await openPricing(app, "alpha");
   await app.press("pricing-custom");
   await app.clear("pricing-cacheRead");
   await app.paste("pricing-cacheRead", { text: excessive });
@@ -109,12 +116,12 @@ test("pricing separates identical upstream IDs by channel and switches back to g
     await app.press("models-save");
   }
   await app.type("models-search", "shared");
-  await app.press("models-pricing-south-shared");
+  await openPricing(app, "south-shared");
   await app.press("pricing-custom");
   await app.type("pricing-output", ".125");
   await app.press("pricing-save");
   expect(JSON.parse(app.storage()["fixture.priceSaved"])).toMatchObject({ id: "south-shared", mode: "custom", outputPerMillion: "15.125" });
-  await app.press("models-pricing-north-shared");
+  await openPricing(app, "north-shared");
   expect(app.accessibility("pricing-inherit")?.checked).toBe("true");
   expect(app.value("pricing-output")).toBe("15");
   await app.press("pricing-unknown");
@@ -122,14 +129,14 @@ test("pricing separates identical upstream IDs by channel and switches back to g
   expect(JSON.parse(app.storage()["fixture.priceSaved"])).toEqual({
     id: "north-shared", mode: "unknown", inputPerMillion: "", outputPerMillion: "", cacheReadPerMillion: "", cacheWritePerMillion: "",
   });
-  await app.press("models-pricing-north-shared");
+  await openPricing(app, "north-shared");
   expect(app.accessibility("pricing-unknown")?.checked).toBe("true");
   expect(prices(app)).toEqual(["", "", "", ""]);
   await app.press("pricing-inherit");
   expect(prices(app)).toEqual(["3", "15", "0.3", "3.75"]);
   expect(app.enabled("pricing-input")).toBe(false);
   await app.press("pricing-cancel");
-  await app.press("models-pricing-south-shared");
+  await openPricing(app, "south-shared");
   expect(app.value("pricing-output")).toBe("15.125");
   await app.type("pricing-output", "7");
   await app.press("pricing-inherit");
@@ -140,7 +147,7 @@ test("pricing separates identical upstream IDs by channel and switches back to g
   await app.press("pricing-inherit");
   await app.press("pricing-save");
   expect(JSON.parse(app.storage()["fixture.priceSaved"])).toMatchObject({ id: "south-shared", mode: "inherit", outputPerMillion: "" });
-  await app.press("models-pricing-south-shared");
+  await openPricing(app, "south-shared");
   expect(app.accessibility("pricing-inherit")?.checked).toBe("true");
   expect(app.value("pricing-output")).toBe("15");
   expectNoRequests(app);
@@ -148,11 +155,11 @@ test("pricing separates identical upstream IDs by channel and switches back to g
 
 test("a late pricing read cannot replace another model's draft after cancellation", async () => {
   const app = await models({ "fixture.slowPriceRead": "alpha" });
-  await app.press("models-pricing-alpha");
+  await openPricing(app, "alpha");
   expect(app.shows("pricing-loading")).toBe(true);
   expect(app.enabled("pricing-save")).toBe(false);
   await app.press("pricing-cancel");
-  await app.press("models-pricing-beta");
+  await openPricing(app, "beta");
   await app.press("pricing-custom");
   await app.type("pricing-cacheWrite", "9");
   await app.wait(800);
@@ -164,7 +171,7 @@ test("a late pricing read cannot replace another model's draft after cancellatio
 
 test("pricing retries hide native errors and a background refresh cannot reset the draft", async () => {
   const app = await models({ "fixture.priceReadFailure": "yes", "fixture.priceWriteFailure": "yes", "fixture.live": "yes" });
-  await app.press("models-pricing-alpha");
+  await openPricing(app, "alpha");
   expect(app.shows("pricing-load-error")).toBe(true);
   expect(app.enabled("pricing-save")).toBe(false);
   expect(app.texts().join(" ")).not.toContain("PRIVATE_PRICE_ERROR");
@@ -188,7 +195,7 @@ test("pricing retries hide native errors and a background refresh cannot reset t
 test("a failed pricing save survives closing the window without replaying the write", async () => {
   for (const reopenEarly of [false, true]) {
     const app = await models({ "fixture.slowPriceWrite": "yes", "fixture.priceWriteFailure": "yes" });
-    await app.press("models-pricing-beta");
+    await openPricing(app, "beta");
     await app.press("pricing-unknown");
     await app.press("pricing-save");
     await app.window("main").pressClose();
@@ -206,13 +213,15 @@ test("a failed pricing save survives closing the window without replaying the wr
   }
 });
 
-test("a pending pricing save blocks repeated edits and dismissal", async () => {
+test("a pending pricing save blocks repeated edits, tab switches, and dismissal", async () => {
   const app = await models({ "fixture.slowPriceWrite": "yes" });
-  await app.press("models-pricing-beta");
+  await openPricing(app, "beta");
   await app.press("pricing-custom");
   await app.press("pricing-save");
-  for (const selector of ["pricing-input", "pricing-inherit", "pricing-cancel", "pricing-save"]) expect(app.enabled(selector)).toBe(false);
-  await app.press("pricing-backdrop", { position: { x: 8, y: 8 } });
+  for (const selector of ["pricing-input", "pricing-inherit", "pricing-cancel", "pricing-save", "model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
+    expect(app.enabled(selector)).toBe(false);
+  }
+  await app.press("model-settings-backdrop", { position: { x: 8, y: 8 } });
   expect(app.shows("pricing-save")).toBe(true);
   await app.wait(800);
   expect(app.shows("pricing-save")).toBe(false);
@@ -221,13 +230,13 @@ test("a pending pricing save blocks repeated edits and dismissal", async () => {
 });
 
 test("model pricing fits the minimum window with localized labels and accessible units", async () => {
-  for (const [locale, unit, read] of [["zh-CN", "USD / 百万 Token", "缓存读取"], ["en-US", "USD per million tokens", "Cache read"], ["pt-BR", "USD por milhão de tokens", "Leitura de cache"]]) {
+  for (const [locale, unit, read] of [["zh-CN", "USD / 百万 Token", "缓存读取"], ["en-US", "USD per million tokens", "Cache read"]]) {
     const app = await models({}, locale);
-    for (const selector of ["models-pricing-beta", "models-test-beta", "models-set-default-beta"]) {
+    for (const selector of ["models-context-beta", "models-settings-beta", "models-test-beta", "models-set-default-beta"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
     }
-    expect(app.accessibility("models-pricing-beta")?.name).toContain("South · Beta · beta-2");
-    await app.press("models-pricing-beta");
+    expect(app.accessibility("models-settings-beta")?.name).toContain("South · Beta · beta-2");
+    await openPricing(app, "beta");
     await app.press("pricing-custom");
     for (const selector of ["inherit", "unknown", "custom", "unit", ...fields, "hint", "cancel", "save"]) {
       expect(app.layout(`pricing-${selector}`)).toMatchObject({ hidden: false, clipped: false });

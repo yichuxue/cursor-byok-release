@@ -44,7 +44,12 @@ fn channel(id: Option<String>) -> ChannelInput {
 async fn with_channel(directory: &tempfile::TempDir) -> (Store, ModelConfig) {
     let store = Store::connect(&database(directory)).await.unwrap();
     store
-        .save_channel_draft(channel(None), &["source".into()], "")
+        .save_channel_draft(
+            channel(None),
+            &["source".into()],
+            "",
+            &std::collections::BTreeMap::new(),
+        )
         .await
         .unwrap();
     let source = store.models().await.unwrap().pop().unwrap();
@@ -173,7 +178,7 @@ async fn channel_inheritance_preserves_membership_and_per_model_revocation() {
     store.set_channel_models_enabled(ids, true).await.unwrap();
     let enabled = snapshot(&store, &source).await;
     let mut locked = store.clone();
-    locked.credentials = Credentials::default();
+    locked.credentials = store.credentials.as_unavailable();
     assert!(matches!(
         locked.model_api_key(&bound).await,
         Err(Error::ModelRevoked)
@@ -216,6 +221,7 @@ async fn channel_inheritance_preserves_membership_and_per_model_revocation() {
             rotated,
             &["source".into(), "member".into()],
             &current_snapshot.revision,
+            &std::collections::BTreeMap::new(),
         )
         .await
         .unwrap();
@@ -295,16 +301,13 @@ async fn inheritance_and_blank_edits_require_the_same_address_protocol_and_url_m
 async fn an_unavailable_credential_keeps_catalogs_readable_and_never_overwrites_the_binding() {
     let directory = tempfile::tempdir().unwrap();
     let url = database(&directory);
-    let credentials = Credentials::fixture();
-    let store = Store::connect_with_credentials(&url, credentials.clone())
-        .await
-        .unwrap();
+    let store = Store::connect(&url).await.unwrap();
     let original = draft("source");
     let source = store.create_model(&original).await.unwrap();
     let id = &source.model_hash;
     store.close().await;
 
-    let store = Store::connect_with_credentials(&url, Credentials::default())
+    let store = Store::connect_with_credentials(&url, Credentials::unavailable())
         .await
         .unwrap();
     let bound = binding(&store, id).await;
@@ -334,9 +337,7 @@ async fn an_unavailable_credential_keeps_catalogs_readable_and_never_overwrites_
         assert!(!output.contains(&original.api_key));
     }
     store.close().await;
-    let store = Store::connect_with_credentials(&url, credentials)
-        .await
-        .unwrap();
+    let store = Store::connect(&url).await.unwrap();
     let unchanged = binding(&store, id).await;
     assert_eq!(unchanged.config.updated_at_ms, source.updated_at_ms);
     assert_eq!(unchanged.config.model_id, original.model_id);
@@ -354,7 +355,7 @@ async fn failed_model_writes_delete_newly_created_credentials() {
     );
     let store = Store::connect(&url).await.unwrap();
     let saved = store.create_model(&draft("first")).await.unwrap();
-    let baseline = store.credentials.fixture_count();
+    let baseline = store.credentials.count().await;
 
     sqlx::raw_sql(
         "CREATE TRIGGER reject_model_insert BEFORE INSERT ON model_configs BEGIN
@@ -369,7 +370,7 @@ async fn failed_model_writes_delete_newly_created_credentials() {
     .unwrap();
 
     assert!(store.create_model(&draft("second")).await.is_err());
-    assert_eq!(store.credentials.fixture_count(), baseline);
+    assert_eq!(store.credentials.count().await, baseline);
 
     let mut updated = draft("first");
     updated.api_key = "replacement-secret".into();
@@ -377,7 +378,7 @@ async fn failed_model_writes_delete_newly_created_credentials() {
         .update_model(&saved.model_hash, &updated, None)
         .await
         .is_err());
-    assert_eq!(store.credentials.fixture_count(), baseline);
+    assert_eq!(store.credentials.count().await, baseline);
 
     store.close().await;
 }

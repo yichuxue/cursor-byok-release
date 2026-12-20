@@ -7,8 +7,10 @@ async function settings(storage: Record<string, string> = {}, locale = "en-US", 
     platform: "macos", width: 820, height: 558, clock: {}, storage, locale, colorScheme,
   });
   await app.press("nav-settings");
-  const offset = app.layout("global-pricing-panel")!.y - app.layout("settings-scroll")!.y;
-  if (offset > 1) await app.scroll("settings-scroll", offset);
+  const panel = app.layout("global-pricing-panel")!;
+  const viewport = app.layout("settings-scroll")!;
+  const overflow = panel.y + panel.height - (viewport.y + viewport.height);
+  if (overflow > 0) await app.scroll("settings-scroll", Math.ceil(overflow));
   return app;
 }
 
@@ -90,27 +92,33 @@ test("unknown global prices stay empty until all four valid prices are saved, in
 test("new global prices reach inherited fields without replacing custom or unpriced models", async () => {
   const app = await settings();
   await app.press("nav-models");
-  await app.press("models-pricing-alpha");
+  await app.press("models-settings-alpha");
+  await app.press("model-settings-tab-pricing");
   await app.press("pricing-custom");
   await app.type("pricing-output", ".125");
   await app.press("pricing-save");
-  await app.press("models-pricing-beta");
+  await app.press("models-settings-beta");
+  await app.press("model-settings-tab-pricing");
   await app.press("pricing-unknown");
   await app.press("pricing-save");
   await app.press("nav-settings");
-  const offset = app.layout("global-pricing-panel")!.y - app.layout("settings-scroll")!.y;
-  if (offset > 1) await app.scroll("settings-scroll", offset);
+  const panel = app.layout("global-pricing-panel")!;
+  const viewport = app.layout("settings-scroll")!;
+  const overflow = panel.y + panel.height - (viewport.y + viewport.height);
+  if (overflow > 0) await app.scroll("settings-scroll", Math.ceil(overflow));
   await app.press("global-pricing-open");
   await app.type("pricing-output", ".5");
   await app.press("pricing-save");
   await app.press("nav-models");
-  await app.press("models-pricing-alpha");
+  await app.press("models-settings-alpha");
+  await app.press("model-settings-tab-pricing");
   expect(app.accessibility("pricing-custom")?.checked).toBe("true");
   expect(app.value("pricing-output")).toBe("15.125");
   await app.press("pricing-inherit");
   expect(app.value("pricing-output")).toBe("15.5");
   await app.press("pricing-cancel");
-  await app.press("models-pricing-beta");
+  await app.press("models-settings-beta");
+  await app.press("model-settings-tab-pricing");
   expect(app.accessibility("pricing-unknown")?.checked).toBe("true");
   expect(prices(app)).toEqual(["", "", "", ""]);
   expect(JSON.parse(app.storage()["fixture.priceWrites"])).toEqual(["alpha", "beta"]);
@@ -118,7 +126,8 @@ test("new global prices reach inherited fields without replacing custom or unpri
 });
 
 test("failed global reads and writes retry independently without losing the draft on refresh", async () => {
-  const app = await settings({ "fixture.globalPriceReadFailure": "yes", "fixture.globalPriceWriteFailure": "yes", "fixture.live": "yes" });
+  const app = await settings({ "fixture.globalPriceReadFailure": "yes", "fixture.globalPriceWriteFailure": "yes", "fixture.slowSnapshot": "2" });
+  expect(app.storage()["fixture.reads"]).toBe("1");
   await app.press("global-pricing-open");
   expect(app.shows("pricing-load-error")).toBe(true);
   expect(app.enabled("pricing-save")).toBe(false);
@@ -129,7 +138,8 @@ test("failed global reads and writes retry independently without losing the draf
   expect(app.shows("pricing-save-error")).toBe(true);
   expect(app.shows("desktop-error")).toBe(false);
   expect(app.texts().join(" ")).not.toContain("PRIVATE_PRICE_ERROR");
-  await app.wait(1200);
+  await app.host.send("notifyChange");
+  await app.wait(700);
   expect(Number(app.storage()["fixture.reads"])).toBeGreaterThan(1);
   expect(app.value("pricing-cacheWrite")).toBe("3.752");
   expect(app.storage()["fixture.globalPriceReads"]).toBe("2");
@@ -189,7 +199,7 @@ test("a failed global price write after closing the window is reported once and 
 });
 
 test("global price editing and the missing-price notice fit the minimum window in all locales and themes", async () => {
-  for (const [locale, title, unit] of [["zh-CN", "全局单价", "USD / 百万 Token"], ["en-US", "Global prices", "USD per million tokens"], ["pt-BR", "Preços globais", "USD por milhão de tokens"]]) {
+  for (const [locale, title, unit] of [["zh-CN", "全局单价", "USD / 百万 Token"], ["en-US", "Global prices", "USD per million tokens"]]) {
     for (const scheme of ["light", "dark"] as const) {
       const app = await settings({ "fixture.globalPriceMissing": "yes" }, locale, scheme);
       expect(app.layout("global-pricing-open")).toMatchObject({ hidden: false, clipped: false });

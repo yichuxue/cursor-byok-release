@@ -1,10 +1,11 @@
 //! Persists application settings.
 use serde::{Deserialize, Deserializer, Serialize};
-use zeroize::Zeroizing;
+use sqlx::SqliteConnection;
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{Error, Result};
 
-use super::{models::MODEL_CATALOG, now_ms, Store};
+use super::{credentials::CredentialStore, models::MODEL_CATALOG, now_ms, Store};
 
 #[cfg(test)]
 mod credentials;
@@ -17,7 +18,23 @@ const COMMIT_SETTINGS_KEY: &str = "commit_settings";
 const CURSOR_TAKEOVER_ENABLED_KEY: &str = "cursor_takeover_enabled";
 const PRICING_SETTINGS_KEY: &str = "token_pricing";
 const EXTERNAL_API_SETTINGS_KEY: &str = "external_api";
+const DEFAULT_CONTEXT_WINDOW_KEY: &str = "default_context_window";
 pub(crate) const DEFAULT_MODEL_ID_KEY: &str = "default_model";
+
+pub(crate) const DEFAULT_CONTEXT_WINDOW: &str = "200k";
+pub(crate) const DEFAULT_CONTEXT_PRESETS: [(&str, &str); 5] = [
+    ("200k", "200K"),
+    ("356k", "356K"),
+    ("500k", "500K"),
+    ("800k", "800K"),
+    ("1m", "1M"),
+];
+
+fn is_default_context_preset(value: &str) -> bool {
+    DEFAULT_CONTEXT_PRESETS
+        .iter()
+        .any(|(preset, _)| *preset == value)
+}
 
 /// Embedded default system prompts for commit message generation.
 pub const DEFAULT_COMMIT_PROMPT_ZH_CN: &str = include_str!("../../prompt/cursor/commit/zh-CN.md");
@@ -57,12 +74,12 @@ struct StoredExternalApi {
 }
 
 impl StoredExternalApi {
-    fn view(&self) -> ExternalApiView {
-        ExternalApiView {
+    async fn view_on(&self, connection: &mut SqliteConnection) -> Result<ExternalApiView> {
+        Ok(ExternalApiView {
             enabled: self.enabled,
             port: self.port,
-            has_api_key: !self.credential_ref.is_empty(),
-        }
+            has_api_key: CredentialStore::exists_on(connection, &self.credential_ref).await?,
+        })
     }
 }
 
@@ -312,15 +329,16 @@ struct StoredProxy {
     credential_ref: String,
 }
 
-impl From<StoredProxy> for ProxySettings {
-    fn from(settings: StoredProxy) -> Self {
-        Self {
-            mode: settings.mode,
-            address: settings.address,
-            auth_enabled: settings.auth_enabled,
-            username: settings.username,
-            has_password: !settings.credential_ref.is_empty(),
-        }
+impl StoredProxy {
+    async fn view_on(self, connection: &mut SqliteConnection) -> Result<ProxySettings> {
+        let has_password = CredentialStore::exists_on(connection, &self.credential_ref).await?;
+        Ok(ProxySettings {
+            mode: self.mode,
+            address: self.address,
+            auth_enabled: self.auth_enabled,
+            username: self.username,
+            has_password,
+        })
     }
 }
 
@@ -422,12 +440,88 @@ fn read_proxy_settings(value: &str) -> Result<StoredProxy> {
 
 impl Store {
     async fn setting_json(&self, key: &str) -> Result<Option<String>> {
+        let mut connection = self.pool.acquire().await?;
+        Self::setting_json_on(&mut connection, key).await
+    }
+
+    async fn setting_json_on(
+        connection: &mut SqliteConnection,
+        key: &str,
+    ) -> Result<Option<String>> {
         Ok(
             sqlx::query_scalar("SELECT value_json FROM service_settings WHERE setting_key = ?")
                 .bind(key)
-                .fetch_optional(&self.pool)
+                .fetch_optional(connection)
                 .await?,
         )
+    }
+
+    async fn stored_credential_ref_on(
+        connection: &mut SqliteConnection,
+        key: &str,
+    ) -> Result<String> {
+        let Some(raw) = Self::setting_json_on(connection, key).await? else {
+            return Ok(String::new());
+        };
+        Ok(serde_json::from_str::<serde_json::Value>(&raw)
+            .ok()
+            .and_then(|value| value.get("credential_ref")?.as_str().map(str::to_owned))
+            .unwrap_or_default())
+    }
+
+    /// Returns the persisted global default context window preset (`200k`..`1m`).
+    pub async fn default_context_window(&self) -> Result<String> {
+        let Some(raw) = self.setting_json(DEFAULT_CONTEXT_WINDOW_KEY).await? else {
+            return Ok(DEFAULT_CONTEXT_WINDOW.to_owned());
+        };
+        match serde_json::from_str::<String>(&raw) {
+            Ok(value) => {
+                let normalized = value.trim().to_ascii_lowercase();
+                if is_default_context_preset(&normalized) {
+                    Ok(normalized)
+                } else {
+                    tracing::warn!(
+                        setting = DEFAULT_CONTEXT_WINDOW_KEY,
+                        value = %value,
+                        fallback = DEFAULT_CONTEXT_WINDOW,
+                        "ignoring invalid default context window preset"
+                    );
+                    Ok(DEFAULT_CONTEXT_WINDOW.to_owned())
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    setting = DEFAULT_CONTEXT_WINDOW_KEY,
+                    %error,
+                    fallback = DEFAULT_CONTEXT_WINDOW,
+                    "ignoring malformed default context window setting"
+                );
+                Ok(DEFAULT_CONTEXT_WINDOW.to_owned())
+            }
+        }
+    }
+
+    pub async fn set_default_context_window(&self, preset: &str) -> Result<String> {
+        let normalized = preset.trim().to_ascii_lowercase();
+        if !is_default_context_preset(&normalized) {
+            return Err(Error::Config(
+                "invalid default context window preset".into(),
+            ));
+        }
+        let value_json = serde_json::to_string(&normalized)?;
+        let _write = self.writes.lock().await;
+        sqlx::query(
+            "INSERT INTO service_settings(setting_key, value_json, updated_at_ms)
+             VALUES (?, ?, ?)
+             ON CONFLICT(setting_key) DO UPDATE SET
+             value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms",
+        )
+        .bind(DEFAULT_CONTEXT_WINDOW_KEY)
+        .bind(value_json)
+        .bind(now_ms())
+        .execute(&self.pool)
+        .await?;
+        Ok(normalized)
     }
 
     /// Returns the explicitly persisted default model ID, if any.
@@ -482,7 +576,15 @@ impl Store {
     }
 
     async fn stored_external_api(&self) -> Result<StoredExternalApi> {
-        let Some(value) = self.setting_json(EXTERNAL_API_SETTINGS_KEY).await? else {
+        let mut connection = self.pool.acquire().await?;
+        Self::stored_external_api_on(&mut connection).await
+    }
+
+    async fn stored_external_api_on(
+        connection: &mut SqliteConnection,
+    ) -> Result<StoredExternalApi> {
+        let Some(value) = Self::setting_json_on(connection, EXTERNAL_API_SETTINGS_KEY).await?
+        else {
             return Ok(StoredExternalApi::default());
         };
         if !value.trim_start().starts_with('{') {
@@ -495,18 +597,25 @@ impl Store {
     }
 
     pub async fn external_api_view(&self) -> Result<ExternalApiView> {
-        Ok(self.stored_external_api().await?.view())
+        let mut connection = self.pool.acquire().await?;
+        let stored = Self::stored_external_api_on(&mut connection).await?;
+        stored.view_on(&mut connection).await
     }
 
     pub(crate) async fn stored_external_api_config(
         &self,
     ) -> Result<(ExternalApiView, Option<String>)> {
-        let stored = self.stored_external_api().await?;
-        let view = stored.view();
+        let mut connection = self.pool.acquire().await?;
+        let stored = Self::stored_external_api_on(&mut connection).await?;
+        let view = stored.view_on(&mut connection).await?;
         let key = if stored.credential_ref.is_empty() {
             None
         } else {
-            Some(self.credentials.read(&stored.credential_ref).await?)
+            let mut secret = self
+                .credentials
+                .read_on(&mut connection, &stored.credential_ref)
+                .await?;
+            Some(std::mem::take(&mut *secret))
         };
         Ok((view, key))
     }
@@ -519,14 +628,15 @@ impl Store {
                     "external API key is required when enabled".into(),
                 ));
             }
-            let existing = Zeroizing::new(self.credentials.read(&settings.credential_ref).await?);
+            let existing = self.credentials.read(&settings.credential_ref).await?;
             validate_external_api_key(&existing)?;
             Some(settings.credential_ref)
         } else {
             None
         };
         let _write = self.writes.lock().await;
-        let mut settings = self.stored_external_api().await?;
+        let mut connection = self.pool.acquire().await?;
+        let mut settings = Self::stored_external_api_on(&mut connection).await?;
         if verified.is_some_and(|reference| reference != settings.credential_ref) {
             return Err(Error::Config(
                 "external API credential changed; confirm the current selection again".into(),
@@ -540,14 +650,14 @@ impl Store {
             .bind(if enabled { "true" } else { "false" })
             .bind(now_ms())
             .bind(EXTERNAL_API_SETTINGS_KEY)
-            .execute(&self.pool)
+            .execute(&mut *connection)
             .await?;
             if saved.rows_affected() != 1 {
                 return Err(Error::Store("external API switch was not saved".into()));
             }
             settings.enabled = enabled;
         }
-        Ok(settings.view())
+        settings.view_on(&mut connection).await
     }
 
     pub(crate) async fn active_external_api_key(&self) -> Result<Option<String>> {
@@ -561,7 +671,7 @@ impl Store {
         self.credentials
             .read(&settings.credential_ref)
             .await
-            .map(Some)
+            .map(|mut secret| Some(std::mem::take(&mut *secret)))
     }
 
     #[cfg(test)]
@@ -571,7 +681,8 @@ impl Store {
             if settings.credential_ref.is_empty() {
                 return Err(Error::CredentialsUnavailable);
             }
-            Some(self.credentials.read(&settings.credential_ref).await?)
+            let mut secret = self.credentials.read(&settings.credential_ref).await?;
+            Some(std::mem::take(&mut *secret))
         } else {
             None
         };
@@ -586,64 +697,61 @@ impl Store {
         &self,
         mut settings: ExternalApiSettings,
     ) -> Result<ExternalApiView> {
+        let mut raw_key = Zeroizing::new(std::mem::take(&mut settings.api_key));
         validate_external_api_port(settings.port)?;
-        settings.api_key = settings.api_key.trim().to_owned();
-        let (next_ref, verified_existing) = if !settings.api_key.is_empty() {
-            validate_external_api_key(&settings.api_key)?;
-            (Some(self.credentials.save(&settings.api_key).await?), None)
-        } else if settings.enabled {
-            let existing = self.stored_external_api().await?;
-            if existing.credential_ref.is_empty() {
-                return Err(Error::Config("invalid external settings".into()));
-            }
-            let secret = Zeroizing::new(self.credentials.read(&existing.credential_ref).await?);
-            validate_external_api_key(&secret)?;
-            (None, Some(existing.credential_ref))
+        let mut api_key = Zeroizing::new(raw_key.trim().to_owned());
+        raw_key.zeroize();
+        if !api_key.is_empty() {
+            validate_external_api_key(&api_key)?;
+        }
+        let _write = self.writes.lock().await;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous_ref =
+            Self::stored_credential_ref_on(&mut transaction, EXTERNAL_API_SETTINGS_KEY).await?;
+        let credential_ref = if !api_key.is_empty() {
+            let reference = self
+                .credentials
+                .save_on(&mut transaction, api_key.as_str())
+                .await;
+            api_key.zeroize();
+            reference?
         } else {
-            (None, None)
-        };
-        let result = async {
-            let _write = self.writes.lock().await;
-            let credential_ref = match &next_ref {
-                Some(reference) => reference.clone(),
-                None => {
-                    let current = self.stored_external_api().await?.credential_ref;
-                    if verified_existing
-                        .as_deref()
-                        .is_some_and(|expected| expected != current)
-                    {
-                        return Err(Error::Config(
-                            "external API credential changed; confirm the current selection again"
-                                .into(),
-                        ));
-                    }
-                    current
+            let existing = Self::stored_external_api_on(&mut transaction).await?;
+            if settings.enabled {
+                if existing.credential_ref.is_empty() {
+                    return Err(Error::Config("invalid external settings".into()));
                 }
-            };
-            if settings.enabled && credential_ref.is_empty() {
-                return Err(Error::Config("invalid external settings".into()));
+                let secret = self
+                    .credentials
+                    .read_on(&mut transaction, &existing.credential_ref)
+                    .await?;
+                validate_external_api_key(&secret)?;
             }
-            let saved = StoredExternalApi {
-                enabled: settings.enabled,
-                port: settings.port,
-                credential_ref,
-            };
-            let value_json = serde_json::to_string(&saved)?;
-            sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-                .bind(EXTERNAL_API_SETTINGS_KEY)
-                .bind(value_json)
-                .bind(now_ms())
-                .execute(&self.pool)
+            existing.credential_ref
+        };
+        if settings.enabled && credential_ref.is_empty() {
+            return Err(Error::Config("invalid external settings".into()));
+        }
+        let saved = StoredExternalApi {
+            enabled: settings.enabled,
+            port: settings.port,
+            credential_ref,
+        };
+        let value_json = serde_json::to_string(&saved)?;
+        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
+            .bind(EXTERNAL_API_SETTINGS_KEY)
+            .bind(value_json)
+            .bind(now_ms())
+            .execute(&mut *transaction)
+            .await?;
+        if !previous_ref.is_empty() && previous_ref != saved.credential_ref {
+            self.credentials
+                .delete_if_unreferenced_on(&mut transaction, &previous_ref)
                 .await?;
-            Ok(saved.view())
         }
-        .await;
-        if result.is_err() {
-            if let Some(reference) = &next_ref {
-                self.credentials.delete_best_effort(reference).await;
-            }
-        }
-        result
+        let view = saved.view_on(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(view)
     }
 
     pub(crate) async fn cursor_takeover_enabled(&self) -> Result<bool> {
@@ -679,7 +787,12 @@ impl Store {
     }
 
     async fn stored_proxy_settings(&self) -> Result<StoredProxy> {
-        self.setting_json(PROXY_SETTINGS_KEY)
+        let mut connection = self.pool.acquire().await?;
+        Self::stored_proxy_settings_on(&mut connection).await
+    }
+
+    async fn stored_proxy_settings_on(connection: &mut SqliteConnection) -> Result<StoredProxy> {
+        Self::setting_json_on(connection, PROXY_SETTINGS_KEY)
             .await?
             .as_deref()
             .map_or_else(|| Ok(StoredProxy::default()), read_proxy_settings)
@@ -691,7 +804,8 @@ impl Store {
             && settings.auth_enabled
             && !settings.credential_ref.is_empty()
         {
-            self.credentials.read(&settings.credential_ref).await?
+            let mut secret = self.credentials.read(&settings.credential_ref).await?;
+            std::mem::take(&mut *secret)
         } else {
             String::new()
         };
@@ -705,61 +819,69 @@ impl Store {
     }
 
     pub async fn proxy_settings(&self) -> Result<ProxySettings> {
-        Ok(self.stored_proxy_settings().await?.into())
+        let mut connection = self.pool.acquire().await?;
+        let stored = Self::stored_proxy_settings_on(&mut connection).await?;
+        stored.view_on(&mut connection).await
     }
 
-    pub async fn set_proxy_settings(&self, input: ProxySettingsInput) -> Result<ProxySettings> {
+    pub async fn set_proxy_settings(&self, mut input: ProxySettingsInput) -> Result<ProxySettings> {
+        let mut password = Zeroizing::new(input.password.take().unwrap_or_default());
         let address = input.address.trim().to_owned();
         let username = input.username.trim().to_owned();
         validate_proxy_address(input.mode, &address)?;
-        let mut created_ref = None;
-        let next = match input.password.filter(|password| !password.is_empty()) {
-            _ if !input.auth_enabled => Some(String::new()),
-            Some(password) => {
-                let reference = self.credentials.save(&password).await?;
-                created_ref = Some(reference.clone());
-                Some(reference)
+        let _write = self.writes.lock().await;
+        let mut transaction = self.pool.begin_with("BEGIN IMMEDIATE").await?;
+        let previous_ref =
+            Self::stored_credential_ref_on(&mut transaction, PROXY_SETTINGS_KEY).await?;
+        let credential_ref = if !input.auth_enabled {
+            password.zeroize();
+            String::new()
+        } else if !password.is_empty() {
+            let reference = self
+                .credentials
+                .save_on(&mut transaction, password.as_str())
+                .await;
+            password.zeroize();
+            reference?
+        } else {
+            let existing = Self::stored_proxy_settings_on(&mut transaction).await?;
+            if !existing.credential_ref.is_empty()
+                && (existing.address != address || existing.username != username)
+            {
+                return Err(Error::Config(
+                    "re-enter the proxy password after changing the address or username".into(),
+                ));
             }
-            None => None,
+            if input.mode.is_custom() && !existing.credential_ref.is_empty() {
+                let _ = self
+                    .credentials
+                    .read_on(&mut transaction, &existing.credential_ref)
+                    .await?;
+            }
+            existing.credential_ref
         };
-        let result = async {
-            let _write = self.writes.lock().await;
-            let credential_ref = if let Some(next) = next {
-                next
-            } else {
-                let existing = self.stored_proxy_settings().await?;
-                if !existing.credential_ref.is_empty()
-                    && (existing.address != address || existing.username != username)
-                {
-                    return Err(Error::Config(
-                        "re-enter the proxy password after changing the address or username".into(),
-                    ));
-                }
-                existing.credential_ref
-            };
-            let settings = StoredProxy {
-                mode: input.mode,
-                address,
-                auth_enabled: input.auth_enabled,
-                username,
-                credential_ref,
-            };
-            let value_json = serde_json::to_string(&settings)?;
-            sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
-                .bind(PROXY_SETTINGS_KEY)
-                .bind(value_json)
-                .bind(now_ms())
-                .execute(&self.pool)
+        let settings = StoredProxy {
+            mode: input.mode,
+            address,
+            auth_enabled: input.auth_enabled,
+            username,
+            credential_ref,
+        };
+        let value_json = serde_json::to_string(&settings)?;
+        sqlx::query("INSERT INTO service_settings(setting_key, value_json, updated_at_ms) VALUES (?, ?, ?) ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json, updated_at_ms = excluded.updated_at_ms")
+            .bind(PROXY_SETTINGS_KEY)
+            .bind(value_json)
+            .bind(now_ms())
+            .execute(&mut *transaction)
+            .await?;
+        if !previous_ref.is_empty() && previous_ref != settings.credential_ref {
+            self.credentials
+                .delete_if_unreferenced_on(&mut transaction, &previous_ref)
                 .await?;
-            Ok(settings.into())
         }
-        .await;
-        if result.is_err() {
-            if let Some(reference) = &created_ref {
-                self.credentials.delete_best_effort(reference).await;
-            }
-        }
-        result
+        let view = settings.view_on(&mut transaction).await?;
+        transaction.commit().await?;
+        Ok(view)
     }
 
     pub async fn tab_settings(&self) -> Result<TabSettings> {
@@ -978,7 +1100,7 @@ mod tests {
             CommitPromptLocale::EnUs
         );
         assert_eq!(
-            serde_json::from_str::<CommitPromptLocale>(r#""pt-BR""#).unwrap(),
+            serde_json::from_str::<CommitPromptLocale>(r#""fr-FR""#).unwrap(),
             CommitPromptLocale::EnUs
         );
         assert_eq!(
@@ -1028,7 +1150,8 @@ mod tests {
         store.set_commit_settings(original.clone()).await.unwrap();
         let revision = store.channel_catalog().await.unwrap().0[0].revision.clone();
         let write = store.writes.lock().await;
-        let disable = store.save_channel_draft(channel, &[], &revision);
+        let empty = std::collections::BTreeMap::new();
+        let disable = store.save_channel_draft(channel, &[], &revision, &empty);
         tokio::pin!(disable);
         assert!(futures_util::poll!(&mut disable).is_pending());
         let save = store.set_commit_settings(CommitSettings {
@@ -1326,10 +1449,7 @@ mod tests {
     async fn external_api_requires_a_key_validates_port_and_preserves_reference_when_omitted() {
         let directory = tempfile::tempdir().unwrap();
         let url = format!("sqlite://{}", directory.path().join("test.db").display());
-        let credentials = crate::store::Credentials::fixture();
-        let store = Store::connect_with_credentials(&url, credentials.clone())
-            .await
-            .unwrap();
+        let store = Store::connect(&url).await.unwrap();
 
         assert_eq!(
             store.external_api_settings().await.unwrap(),
@@ -1415,7 +1535,7 @@ mod tests {
         );
         store.close().await;
         assert_eq!(
-            Store::connect_with_credentials(&url, credentials)
+            Store::connect(&url)
                 .await
                 .unwrap()
                 .external_api_settings()
@@ -1427,5 +1547,56 @@ mod tests {
                 api_key: key.into(),
             }
         );
+    }
+
+    #[tokio::test]
+    async fn default_context_window_persists_presets_normalizes_and_falls_back_on_malformed_json() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!("sqlite://{}", directory.path().join("context.db").display());
+        let store = Store::connect(&url).await.unwrap();
+
+        assert_eq!(store.default_context_window().await.unwrap(), "200k");
+
+        for preset in ["200k", "356k", "500k", "800k", "1m"] {
+            assert_eq!(
+                store.set_default_context_window(preset).await.unwrap(),
+                preset
+            );
+            assert_eq!(store.default_context_window().await.unwrap(), preset);
+        }
+
+        assert_eq!(
+            store.set_default_context_window(" 500K ").await.unwrap(),
+            "500k"
+        );
+        assert_eq!(store.default_context_window().await.unwrap(), "500k");
+
+        for invalid in ["", "   ", "128k", "2m", "invalid"] {
+            assert!(
+                store.set_default_context_window(invalid).await.is_err(),
+                "expected invalid preset {invalid:?} to fail"
+            );
+            assert_eq!(store.default_context_window().await.unwrap(), "500k");
+        }
+
+        for malformed in ["not-json", "123", "null", "\"999k\"", "\"\""] {
+            sqlx::query(
+                "INSERT INTO service_settings(setting_key, value_json, updated_at_ms)
+                 VALUES (?1, ?2, 1)
+                 ON CONFLICT(setting_key) DO UPDATE SET value_json = excluded.value_json",
+            )
+            .bind(super::DEFAULT_CONTEXT_WINDOW_KEY)
+            .bind(malformed)
+            .execute(store.pool())
+            .await
+            .unwrap();
+            assert_eq!(
+                store.default_context_window().await.unwrap(),
+                "200k",
+                "expected fallback for stored JSON {malformed:?}"
+            );
+        }
+
+        store.close().await;
     }
 }

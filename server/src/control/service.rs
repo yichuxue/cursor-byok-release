@@ -212,8 +212,23 @@ impl ControlService {
         input: ChannelInput,
         models: &[String],
         revision: &str,
+        declared_contexts: &std::collections::BTreeMap<String, u64>,
     ) -> Result<()> {
-        self.store.save_channel_draft(input, models, revision).await
+        self.store
+            .save_channel_draft(input, models, revision, declared_contexts)
+            .await
+    }
+
+    pub async fn channel_api_key(&self, id: &str) -> Result<Option<String>> {
+        self.store.channel_api_key(id).await
+    }
+
+    pub async fn default_context_window(&self) -> Result<String> {
+        self.store.default_context_window().await
+    }
+
+    pub async fn set_default_context_window(&self, preset: &str) -> Result<String> {
+        self.store.set_default_context_window(preset).await
     }
 
     pub async fn set_channel_models_enabled(&self, ids: &[String], enabled: bool) -> Result<usize> {
@@ -259,6 +274,10 @@ impl ControlService {
         let requested = model_id.map(str::trim);
         self.store.set_default_model_id(requested).await?;
         Ok(requested.map(str::to_owned))
+    }
+
+    pub async fn reconcile_default_model(&self) -> Result<()> {
+        self.store.reconcile_default_model().await
     }
 
     pub async fn overview(

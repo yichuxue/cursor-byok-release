@@ -41,7 +41,7 @@ async fn protected_channels_upgrade_once_without_accessing_the_credential_backen
     let url = format!("sqlite://{}", path.display());
     protected_channels(&path).await.close().await;
     for _restart in 0..2 {
-        let store = Store::connect_with_credentials(&url, Credentials::default())
+        let store = Store::connect_with_credentials(&url, Credentials::unavailable())
             .await
             .unwrap();
         let preserved: bool = sqlx::query_scalar(
@@ -97,7 +97,7 @@ async fn damaged_backfill_rolls_back_schema_history_and_original_references() {
         .unwrap();
         original.close().await;
         let url = format!("sqlite://{}", path.display());
-        let error = Store::connect_with_credentials(&url, Credentials::default())
+        let error = Store::connect_with_credentials(&url, Credentials::unavailable())
             .await
             .err()
             .unwrap();
@@ -163,7 +163,7 @@ async fn deployment_grants_preserve_local_and_unknown_attempts_and_cannot_overla
     let path = directory.path().join("deployment.db");
     historical_grants(&path).await.close().await;
     let url = format!("sqlite://{}", path.display());
-    let store = Store::connect_with_credentials(&url, Credentials::default())
+    let store = Store::connect_with_credentials(&url, Credentials::unavailable())
         .await
         .unwrap();
     let pool = store.pool();
@@ -197,7 +197,7 @@ async fn deployment_grants_preserve_local_and_unknown_attempts_and_cannot_overla
         assert!(matches!(error, sqlx::Error::Database(error) if error.is_check_violation()));
     }
     store.close().await;
-    let store = Store::connect_with_credentials(&url, Credentials::default())
+    let store = Store::connect_with_credentials(&url, Credentials::unavailable())
         .await
         .unwrap();
     let retained: bool = sqlx::query_scalar(
@@ -244,7 +244,7 @@ async fn deployment_grant_backfill_or_local_grant_damage_rolls_back_to_1017() {
         .unwrap();
         original.close().await;
         let url = format!("sqlite://{}", path.display());
-        let error = Store::connect_with_credentials(&url, Credentials::default())
+        let error = Store::connect_with_credentials(&url, Credentials::unavailable())
             .await
             .err()
             .unwrap();

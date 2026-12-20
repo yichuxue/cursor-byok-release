@@ -1,7 +1,8 @@
 import type { Gateway, ModelLimits } from "cursor-byok/native";
-import { cleanup, computed, resource, signal, Text, View, type InputRef } from "nsh";
-import { Button, Dialog, Input, Tooltip } from "nsh/base";
+import { cleanup, computed, effect, resource, type Resource, signal, type Signal, Text, View, type InputRef } from "nsh";
+import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
+import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 
 export interface LimitsTarget {
   id: string;
@@ -18,9 +19,9 @@ const fields = [
   { id: "context", key: "contextWindowTokens" },
   { id: "output", key: "maxOutputTokens" },
 ] as const;
-const buttonClass = "h-8 shrink-0 items-center justify-center rounded-lg border border-border px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const buttonClass = "h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 
-function limitsIssue(error: unknown) {
+export function limitsIssue(error: unknown) {
   switch (error instanceof Error ? error.message : error) {
     case "model limits conflict": return "limits.conflict" as const;
     case "model limits changed": return "limits.stale" as const;
@@ -42,25 +43,87 @@ function validate(value: ModelLimits) {
   }
 }
 
-export function ModelLimitsForm(props: { target: LimitsTarget; limits: LimitsActions; stale: boolean; close: () => void }) {
-  const { id, name, version } = props.target;
-  const title = () => t("limits.edit", { name });
-  const saved = resource(() => props.limits.load(id, version));
-  const draft = signal<ModelLimits>();
+export function LimitsPanel(props: {
+  target: LimitsTarget;
+  limits: LimitsActions;
+  saved?: Resource<ModelLimits>;
+  draft?: Signal<ModelLimits | undefined>;
+  stale: boolean;
+  blocked?: boolean;
+  onLocalStale?: () => void;
+  onSavingChange?: (saving: boolean) => void;
+  close: () => void;
+}) {
+  const { id, version } = props.target;
+  const saved = props.saved ?? resource(() => props.limits.load(id, version));
+  const draft = props.draft ?? signal<ModelLimits | undefined>(undefined);
   const current = () => draft() ?? saved();
+  const toast = useToast();
   const attempted = signal(false);
+  const attemptTick = signal(0);
   const saving = signal(false);
   const saveError = signal<ReturnType<typeof limitsIssue> | "limits.saveFailed">();
   const loadIssue = () => limitsIssue(saved.error());
   const stale = () => props.stale || loadIssue() === "limits.stale" || saveError() === "limits.stale";
-  const locked = () => saving() || stale();
+  const locked = () => saving() || stale() || !!props.blocked;
   const invalid = computed(() => {
     const value = current();
     return value && attempted() && !stale() ? validate(value) : undefined;
   });
   const inputs: Partial<Record<typeof fields[number]["id"], InputRef>> = {};
   let active = true;
-  cleanup(() => { active = false; });
+  effect(() => { props.onSavingChange?.(saving()); });
+  effect(() => {
+    attemptTick();
+    if (stale()) {
+      toast.show({
+        id: "limits-form",
+        testID: "limits-stale",
+        tone: "error",
+        message: () => t("limits.stale"),
+        timeout: null,
+      });
+      return;
+    }
+    if (!saved() && saved.state() === "errored") {
+      toast.show({
+        id: "limits-form",
+        testID: "limits-load-error",
+        tone: "error",
+        message: () => t(loadIssue() ?? "limits.loadFailed"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+      return;
+    }
+    const issue = invalid();
+    if (issue) {
+      toast.show({
+        id: "limits-form",
+        testID: "limits-invalid",
+        tone: "error",
+        message: () => t(issue.message),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+      return;
+    }
+    const error = saveError();
+    if (error) {
+      toast.show({
+        id: "limits-form",
+        testID: "limits-save-error",
+        tone: "error",
+        message: () => t(error),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+      return;
+    }
+    toast.clear("limits-form");
+  });
+  cleanup(() => {
+    active = false;
+    props.onSavingChange?.(false);
+    toast.clear("limits-form");
+  });
 
   function change(key: keyof ModelLimits, text: string) {
     const value = current();
@@ -73,6 +136,7 @@ export function ModelLimitsForm(props: { target: LimitsTarget; limits: LimitsAct
     const value = current();
     if (!active || !value || locked()) return;
     attempted.set(true);
+    attemptTick.update(count => count + 1);
     const issue = invalid();
     if (issue) {
       inputs[issue.field]?.focus();
@@ -88,32 +152,21 @@ export function ModelLimitsForm(props: { target: LimitsTarget; limits: LimitsAct
     }
     if (!active) return;
     if (failure) {
+      if (failure === "limits.stale") props.onLocalStale?.();
       saveError.set(failure);
       saving.set(false);
     } else props.close();
   }
 
   return (
-    <Dialog accessibilityLabel={title()} animation="fade" backdropTestID="limits-backdrop" backdropClass="bg-black/45"
-      closeOnBackdropPress={!saving()} closeOnEscape={!saving()} onOpenChange={props.close}
-      class="m-auto w-[90%] max-w-[620px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl">
-      <View class="border-b border-border bg-muted/50 px-[18px] py-3">
-        <Text testID="limits-title" role="header" class="truncate text-sm font-semibold text-foreground" tooltip={
-          <Tooltip class="max-w-[440px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
-            <Text class="text-xs text-foreground">{title()}</Text>
-          </Tooltip>
-        }>{title()}</Text>
-      </View>
-      <View class="gap-3 px-[18px] py-3.5">
+    <>
+      <View selectable class="gap-3 px-[18px] py-3.5">
         <If when={!saved() && !stale()}>
           <If when={saved.state() === "errored"} else={
             <Text testID="limits-loading" accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">{t("limits.loading")}</Text>
           }>
-            <View class="flex-row items-center gap-2">
-              <Text testID="limits-load-error" role="alert" class="min-w-0 flex-1 text-xs text-destructive">
-                {t(loadIssue() ?? "limits.loadFailed")}
-              </Text>
-              <Button testID="limits-retry" onPress={saved.refetch} class={buttonClass}>
+            <View class="flex-row items-center justify-end">
+              <Button testID="limits-retry" style={{ userSelect: "none" }} onPress={saved.refetch} disabled={!!props.blocked} class={buttonClass}>
                 <Text class="text-[13px] font-medium text-foreground">{t("nav.retry")}</Text>
               </Button>
             </View>
@@ -138,29 +191,21 @@ export function ModelLimitsForm(props: { target: LimitsTarget; limits: LimitsAct
               );
             }}</Each>
           </View>
-          <If when={invalid()} else={
-            <Text testID="limits-hint" class="text-xs text-muted-foreground">{t("limits.hint")}</Text>
-          }>
-            {issue => <Text testID="limits-invalid" role="alert" class="text-xs text-destructive">{t(issue().message)}</Text>}
-          </If>
-          <If when={stale() ? undefined : saveError()}>
-            {error => <Text testID="limits-save-error" role="alert" class="text-xs text-destructive">{t(error())}</Text>}
-          </If>
-        </If>
-        <If when={stale()}>
-          <Text testID="limits-stale" role="alert" class="text-xs text-destructive">{t("limits.stale")}</Text>
+          <Text testID="limits-hint" class="text-xs text-muted-foreground">{t("limits.hint")}</Text>
         </If>
       </View>
       <View class="flex-row items-center gap-2 border-t border-border px-[18px] py-3">
-        <Text testID="limits-scope" class="min-w-0 flex-1 text-xs text-muted-foreground">{t("limits.scope")}</Text>
+        <View selectable class="min-w-0 flex-1">
+          <Text testID="limits-scope" class="text-xs text-muted-foreground">{t("limits.scope")}</Text>
+        </View>
         <Button testID="limits-cancel" onPress={props.close} disabled={saving()} class={buttonClass}>
           <Text class="text-[13px] font-medium text-foreground">{t("models.cancel")}</Text>
         </Button>
         <Button testID="limits-save" onPress={save} disabled={!saved() || locked()}
-          class="h-8 shrink-0 justify-center rounded-lg bg-action px-3 hover:opacity-90 active:opacity-75 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+          class="h-8 shrink-0 cursor-pointer justify-center rounded-lg bg-action px-3 hover:opacity-90 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
           <Text class="text-[13px] font-medium text-primary-foreground">{saving() ? t("models.saving") : t("models.save")}</Text>
         </Button>
       </View>
-    </Dialog>
+    </>
   );
 }

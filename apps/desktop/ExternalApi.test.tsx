@@ -77,7 +77,7 @@ test("external API requires a valid independent key when none is saved and valid
   checkPrivate(app);
 });
 
-test("reconfiguring or re-enabling pre-fills saved port and retains saved system-credential key when left blank", async () => {
+test("reconfiguring or re-enabling pre-fills saved port and retains saved encrypted key when left blank", async () => {
   const app = await desktop();
   await edit(app, "12345");
   await app.press("external-start");
@@ -275,11 +275,10 @@ test("unexpected native start and stop errors reveal no private detail and never
   checkPrivate(app);
 });
 
-test("API state, disclosure, address, configure and stop fit all three minimum windows", async () => {
+test("API state, disclosure, address, configure and stop fit minimum windows in both languages", async () => {
   for (const [locale, off, running, start, configure, stop] of [
     ["zh-CN", "已关闭", "运行中", "确认启动", "设置", "停止"],
     ["en-US", "Off", "Running", "Start API", "Configure", "Stop"],
-    ["pt-BR", "Desativada", "Em execução", "Iniciar API", "Configurar", "Parar"],
   ]) {
     const app = await desktop({ locale });
     expect(app.accessibility("external-state")?.name).toBe(off);
@@ -366,10 +365,10 @@ test("a stop failure clears once the API becomes inactive, and a running model t
       }),
     },
   });
+  await tall.press("nav-models");
+  await tall.press("models-test-alpha");
+  expect(tall.shows("models-stop-alpha")).toBe(true);
   await tall.press("nav-settings");
-  await tall.press("settings-test");
-  await tall.press("settings-send");
-  expect(tall.shows("settings-stop")).toBe(true);
   expect(tall.enabled("external-configure")).toBe(false);
   expect(tall.enabled("external-stop")).toBe(true);
   await tall.press("external-stop");

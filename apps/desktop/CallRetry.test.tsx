@@ -6,11 +6,10 @@ async function calls(locale: string, storage?: Record<string, string>) {
   return app;
 }
 
-test("retry advice follows terminal status and send evidence in all three minimum windows", async () => {
+test("retry advice follows terminal status and send evidence in both languages at minimum size", async () => {
   for (const [locale, retry, running] of [
     ["zh-CN", "修正配置后可手动重试。", "请等待调用结束，不要重复发送。"],
     ["en-US", "Fix the configuration, then retry manually.", "Wait for this request to finish; don’t resend it."],
-    ["pt-BR", "Corrija a configuração e tente novamente manualmente.", "Aguarde a solicitação terminar; não a reenvie."],
   ]) {
     const app = await calls(locale);
     await app.press("call-status-two");
@@ -31,7 +30,6 @@ test("cancellation before sending needs no configuration fix in any language", a
   for (const [locale, phase, advice] of [
     ["zh-CN", "请求在发送前已取消，未发往服务商。", "如有需要，可手动发起新调用。"],
     ["en-US", "The request was canceled before it was sent to the provider.", "If needed, start a new call manually."],
-    ["pt-BR", "A solicitação foi cancelada antes do envio ao provedor.", "Se necessário, inicie uma nova chamada manualmente."],
   ]) {
     const app = await calls(locale, { "fixture.calls": JSON.stringify([{
       id: "before", conversationId: "", route: "model_test", status: "cancelled", sendState: "failed_before_send",
@@ -69,7 +67,6 @@ test("uncertain and official traces never imply a safe retry", async () => {
   for (const [locale, caution, unknown] of [
     ["zh-CN", "重试前请向服务商核实；可能重复计费。", "记录不足，无法判断是否已发送或收到响应。"],
     ["en-US", "Check with the provider before retrying; a duplicate charge is possible.", "The record does not show whether the request was sent or a response was received."],
-    ["pt-BR", "Confirme com o provedor antes de tentar novamente; pode haver cobrança duplicada.", "O registro não indica se a solicitação foi enviada ou se houve resposta."],
   ]) {
     const app = await calls(locale, { "fixture.unknownUsage": "yes", "fixture.official": "yes" });
     await app.press("id:call-status-cursor:one");
@@ -79,7 +76,7 @@ test("uncertain and official traces never imply a safe retry", async () => {
     await app.keyboard.press("escape");
     await app.press("call-status-two");
     expect(app.accessibility("call-send-caution")?.name).toBe(caution);
-    expect(app.texts()).not.toContain(locale === "zh-CN" ? "修正配置后可手动重试。" : locale === "pt-BR" ? "Corrija a configuração e tente novamente manualmente." : "Fix the configuration, then retry manually.");
+    expect(app.texts()).not.toContain(locale === "zh-CN" ? "修正配置后可手动重试。" : "Fix the configuration, then retry manually.");
   }
 });
 
@@ -87,12 +84,10 @@ test("a received provider error warns before any further retry in every language
   for (const [locale, phase, caution] of [
     ["zh-CN", "已收到服务商响应。响应可能是错误，不能据此判断调用成功。", "重试前请向服务商核实；可能重复计费。"],
     ["en-US", "The provider responded. The response may be an error and does not imply success.", "Check with the provider before retrying; a duplicate charge is possible."],
-    ["pt-BR", "O provedor respondeu. A resposta pode indicar um erro e não garante sucesso.", "Confirme com o provedor antes de tentar novamente; pode haver cobrança duplicada."],
   ]) {
     const app = await calls(locale, { "fixture.failed": "yes" });
-    await app.press("nav-settings");
-    await app.press("settings-test");
-    await app.press("settings-send");
+    await app.press("nav-models");
+    await app.press("models-test-alpha");
     await app.press("nav-calls");
     await app.press("calls-filter-error");
     await app.press("call-status-test-1");

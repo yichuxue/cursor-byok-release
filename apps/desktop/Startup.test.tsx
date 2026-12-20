@@ -47,8 +47,8 @@ test("startup is shared across windows and blocks all gateway actions until it s
   await app.press("nav-calls");
   expect(app.shows("calls-search")).toBe(false);
   await app.press("nav-settings");
-  expect(app.shows("diagnostics-save")).toBe(false);
-  expect(app.shows("storage-preview")).toBe(false);
+  expect(app.shows("cursor-proxy-card")).toBe(false);
+  expect(app.shows("external-card")).toBe(false);
   await app.window("main").pressClose();
   await app.reopen();
   noReads(app);
@@ -58,7 +58,8 @@ test("startup is shared across windows and blocks all gateway actions until it s
   expect(app.storage()["fixture.listeners"]).toBe("1");
   await app.press("refresh");
   await app.press("nav-settings");
-  expect(app.shows("diagnostics-save")).toBe(true);
+  expect(app.shows("cursor-proxy-card")).toBe(true);
+  expect(app.shows("external-card")).toBe(true);
   await app.window("main").pressClose();
   expect(app.storage()["fixture.listeners"]).toBe("0");
   await app.reopen();
@@ -80,15 +81,14 @@ test("startup finishing while hidden reads nothing until the window reopens", as
 test("repeated Windows and Linux wakeups preserve the active test and only one gateway subscription", async () => {
   for (const platform of ["windows", "linux"] as const) {
     const app = await desktop({ "fixture.slow": "yes" }, platform);
-    await app.press("nav-settings");
-    await app.press("settings-test");
-    await app.press("settings-send");
+    await app.press("nav-models");
+    await app.press("models-test-alpha");
     await app.window("main").pressClose();
     expect(app.windowIds()).toEqual([]);
     expect(app.storage()["fixture.listeners"]).toBe("0");
     expect(app.storage()["fixture.shutdown"]).toBeUndefined();
     await app.reopen();
-    await app.press("nav-settings");
+    await app.press("nav-models");
     const reads = app.storage()["fixture.reads"];
     await app.reopen();
     expect(app.windowIds()).toEqual(["main"]);
@@ -96,8 +96,8 @@ test("repeated Windows and Linux wakeups preserve the active test and only one g
     expect(app.storage()["fixture.reads"]).toBe(reads);
     expect(app.storage()["fixture.listeners"]).toBe("1");
     expect(app.storage()["fixture.starts"]).toBe("1");
-    await app.press("settings-stop");
-    expect(app.texts()).toContain("Test canceled");
+    await app.press("models-stop-alpha");
+    expect(app.shows("models-test-status-alpha >> text:Canceled")).toBe(true);
     expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["alpha"]);
   }
 });

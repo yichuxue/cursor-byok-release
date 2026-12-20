@@ -12,7 +12,7 @@ use cursor_server::{
 };
 use tokio::net::TcpListener;
 
-use super::{call_query, credentials, desktop, draft, edit, provider, recorded_calls};
+use super::{call_query, desktop, draft, edit, provider, recorded_calls};
 use crate::{ChannelDraft, ModelLimits, ModelTestMetrics, ModelTestReceipt};
 
 pub(super) fn completed_test(receipt: ModelTestReceipt) -> String {
@@ -21,10 +21,12 @@ pub(super) fn completed_test(receipt: ModelTestReceipt) -> String {
         status,
         metrics,
         issue,
+        detail,
     } = receipt;
     assert_eq!(status, "ok");
     assert!(!call_id.is_empty());
     assert!(issue.is_none());
+    assert!(detail.is_none());
     let ModelTestMetrics {
         duration_ms,
         first_valid_response_ms,
@@ -49,11 +51,7 @@ pub(super) fn cancelled_test(receipt: ModelTestReceipt) -> String {
 
 async fn seed_store(directory: &tempfile::TempDir) -> cursor_server::Result<Store> {
     let database = directory.path().join("cursor-byok.db");
-    Store::connect_with_credentials(
-        &format!("sqlite://{}", database.display()),
-        credentials(directory.path())?,
-    )
-    .await
+    Store::connect(&format!("sqlite://{}", database.display())).await
 }
 
 fn call(id: &str) -> NewLlmCall {
@@ -188,7 +186,7 @@ async fn reported_total_survives_missing_output_in_history_and_overview() -> Res
         .save_channel(draft(&url, "Local"), vec!["local-chat".into()])
         .await?;
     let model = runtime.snapshot().await?.models.remove(0);
-    let receipt = runtime.test_model(&model, false).await?;
+    let receipt = runtime.test_model(&model).await?;
     server.abort();
     let metrics = receipt.metrics.as_ref().unwrap();
     assert!(metrics.tokens_estimated);
@@ -277,12 +275,13 @@ async fn failed_model_test_returns_a_redacted_issue_and_recorded_id() -> Result<
         .save_channel(draft(&url, "Local"), vec!["local-chat".into()])
         .await?;
     let model = runtime.snapshot().await?.models.remove(0);
-    let receipt = runtime.test_model(&model, false).await?;
+    let receipt = runtime.test_model(&model).await?;
     server.abort();
     assert_eq!(receipt.status, "failed");
     assert!(!receipt.call_id.is_empty());
     assert!(receipt.metrics.is_none());
     assert!(receipt.issue.as_deref() == Some("model test failed"));
+    assert_eq!(receipt.detail.as_deref(), Some("HTTP 400"));
     let calls = recorded_calls(&runtime).await;
     assert_eq!(calls.len(), 1);
     assert!(calls[0].id == receipt.call_id);
@@ -307,7 +306,7 @@ async fn attempt_keeps_its_public_grant_id_after_key_replacement_and_restart() -
     let snapshot = runtime.snapshot().await?;
     let model = &snapshot.models[0];
     let channel = &snapshot.channels[0];
-    let receipt = runtime.test_model(model, false).await?;
+    let receipt = runtime.test_model(model).await?;
     let metrics = receipt.metrics.as_ref().unwrap();
     assert!(!metrics.tokens_estimated);
     assert_eq!(metrics.output_tokens, "5");
@@ -358,7 +357,7 @@ async fn setting_the_model_window_does_not_backfill_an_unknown_call() -> Result<
         .save_channel(draft(&url, "Local"), vec!["local-chat".into()])
         .await?;
     let model = runtime.snapshot().await?.models.remove(0);
-    let call_id = completed_test(runtime.test_model(&model, false).await?);
+    let call_id = completed_test(runtime.test_model(&model).await?);
     assert_eq!(requests.try_recv(), Ok(()));
     runtime
         .set_model_limits(

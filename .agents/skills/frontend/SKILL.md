@@ -14,7 +14,7 @@ apps/desktop/
 ├── App.tsx                       # Creates the application-owned native Gateway
 ├── nsh.json                      # NSH app identity, window bounds, capabilities, and locales
 ├── theme.json                    # Light/dark theme design tokens
-├── locales/                      # YAML locale catalogs (zh.yml, en.yml, pt.yml)
+├── locales/                      # YAML locale catalogs (zh.yml, en.yml)
 ├── src/
 │   ├── shell/
 │   │   ├── Application.tsx       # Explicit quit lifecycle, system tray, and main window

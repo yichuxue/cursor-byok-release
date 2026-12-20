@@ -3,6 +3,7 @@ import { Button, Dialog, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import bookIcon from "../../assets/mdi/book-open.svg";
 import { scrollbar } from "../ui/Scrollbar";
+import { ToastViewport } from "../ui/Toast";
 
 function Step(props: { number: number; heading: string; detail: string }) {
   return (
@@ -45,14 +46,14 @@ export function UserGuide() {
         tooltip={<Tooltip class="rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
           <Text class="text-xs text-foreground">{t("guide.title")}</Text>
         </Tooltip>}
-        class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-capsule focus-visible:ring-2 focus-visible:ring-primary">
+        class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
         <Image src={bookIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
       </Button>
       <If when={open()}>
         <Dialog testID="guide-dialog" accessibilityLabel={t("guide.title")} onOpenChange={close} onOpen={() => steps.focus()}
           animation="fade" backdropClass="bg-black/45" closeOnEscape closeOnBackdropPress
           class="m-auto h-[90%] max-h-[500px] w-[90%] max-w-[660px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl">
-          <View class="shrink-0 gap-1 border-b border-border bg-muted/50 px-5 py-3.5">
+          <View selectable class="shrink-0 gap-1 border-b border-border bg-muted/50 px-5 py-3.5">
             <Text testID="guide-title" role="header" class="text-base font-semibold text-foreground">{t("guide.title")}</Text>
             <Text testID="guide-connection" class="text-xs text-muted-foreground">{t("guide.connection")}</Text>
           </View>
@@ -60,18 +61,21 @@ export function UserGuide() {
             ref={ref => { steps = ref; offset = 0; }} onLayout={({ bounds }) => { height = bounds.size.height; }}
             onScroll={event => { offset = event.offset.y; }}
             class="min-h-0 flex-1 focus-visible:ring-2 focus-visible:ring-primary" contentClass="gap-4 px-5 py-4">
-            <Step number={1} heading={t("setup.add")} detail={t("guide.model", { page: t("nav.models") })} />
-            <Step number={2} heading={t("cursorProxy.title")} detail={t("guide.proxy", {
-              page: t("nav.settings"), toggle: t("settings.localInference"),
-            })} />
-            <Step number={3} heading={t("guide.useInCursor")} detail={t("guide.history", { page: t("nav.calls") })} />
+            <View selectable class="gap-4">
+              <Step number={1} heading={t("setup.add")} detail={t("guide.model", { page: t("nav.models") })} />
+              <Step number={2} heading={t("cursorProxy.title")} detail={t("guide.proxy", {
+                page: t("nav.settings"), toggle: t("settings.localInference"),
+              })} />
+              <Step number={3} heading={t("guide.useInCursor")} detail={t("guide.history", { page: t("nav.calls") })} />
+            </View>
           </Scroll>
           <View class="shrink-0 flex-row justify-end border-t border-border px-5 py-3">
             <Button testID="guide-close" onPress={close} accessibilityLabel={t("guide.close")}
-              class="h-8 justify-center rounded-lg border border-border px-4 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+              class="h-8 cursor-pointer justify-center rounded-lg border border-border px-4 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
               <Text class="text-[13px] font-medium text-foreground">{t("guide.close")}</Text>
             </Button>
           </View>
+          <ToastViewport inDialog />
         </Dialog>
       </If>
     </>

@@ -14,7 +14,7 @@ test("call export captures the filters and includes every history page", async (
   expect(app.texts()).toContain("Saved 55 calls and 3 attempts to cursor-byok-calls.json.");
   expect(app.shows("calls-export-reasons")).toBe(false);
   await app.press("calls-export-dismiss");
-  expect(app.shows("calls-export-status")).toBe(false);
+  await app.waitUntil(() => !app.shows("calls-export-status"));
   await app.press("calls-filter-error");
   await app.type("calls-search", "thread-b");
   await app.wait(200);
@@ -117,7 +117,6 @@ test("truncated exports report the call and attempt omissions in every language 
   for (const [locale, partial, calls, attempts] of [
     ["zh-CN", "导出已截断。", "达到 100,000 次调用上限", "每次调用最多导出 100 次尝试"],
     ["en-US", "Export truncated.", "The export reached 100,000 calls", "Only 100 attempts per call are exported"],
-    ["pt-BR", "Exportação truncada.", "Limite de 100.000 chamadas atingido", "São exportadas até 100 tentativas por chamada"],
   ]) {
     const app = await desktop({ "fixture.exportTruncated": "yes" }, locale, 820, 558);
     await app.press("nav-calls");
@@ -133,7 +132,7 @@ test("truncated exports report the call and attempt omissions in every language 
     expect(app.accessibility("calls-export-status")?.role).toBe("alert");
     expect(app.texts().join(" ")).not.toContain("%{");
     await app.press("calls-export-dismiss");
-    expect(app.shows("calls-export-reasons")).toBe(false);
+    await app.waitUntil(() => !app.shows("calls-export-reasons"));
     expect(app.enabled("calls-export")).toBe(true);
   }
 });
@@ -142,7 +141,6 @@ test("an oversized first record reports zero written calls and points to history
   for (const [locale, summary, advice] of [
     ["zh-CN", "匹配 3 次调用，cursor-byok-calls.json 中未写入调用记录", "调用明细"],
     ["en-US", "Of 3 matching calls, none were written to cursor-byok-calls.json", "request log"],
-    ["pt-BR", "Das 3 chamadas encontradas, nenhuma foi salva em cursor-byok-calls.json", "histórico de solicitações"],
   ]) {
     const app = await desktop({ "fixture.exportReasons": JSON.stringify(["record_bytes"]) }, locale, 820, 558);
     await app.press("nav-calls");

@@ -22,23 +22,29 @@ function localOnly(app: App) {
 
 test("model limits fit the minimum window in every language and exclude unassigned models", async () => {
   for (const [locale, title, context, output] of [
-    ["zh-CN", "模型上限", "上下文窗口（Token）", "输出上限（Token）"],
-    ["en-US", "Model limits", "Context window (tokens)", "Maximum output (tokens)"],
-    ["pt-BR", "Limites do modelo", "Janela de contexto (tokens)", "Saída máxima (tokens)"],
+    ["zh-CN", "模型设置", "上下文窗口（Token）", "输出上限（Token）"],
+    ["en-US", "Model settings", "Context window (tokens)", "Maximum output (tokens)"],
   ]) {
     const app = await models({ "fixture.unassigned": "yes" }, locale);
     expect(app.shows("models-row-legacy")).toBe(true);
-    expect(app.shows("models-limits-legacy")).toBe(false);
+    expect(app.shows("models-settings-legacy")).toBe(false);
     expect(app.storage()["fixture.limitsReads"]).toBeUndefined();
-    for (const selector of ["models-limits-alpha", "models-pricing-alpha", "models-test-alpha", "models-default-alpha"]) {
+    expect(app.storage()["fixture.priceReads"]).toBeUndefined();
+    for (const selector of ["models-context-alpha", "models-settings-alpha", "models-test-alpha", "models-default-alpha"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
     }
-    await app.press("models-limits-alpha");
+    await app.press("models-settings-alpha");
     expect(app.accessibility("role:dialog")?.name).toContain(title);
-    expect(app.accessibility("limits-title")?.name).toContain("alpha-1");
+    expect(app.accessibility("model-settings-title")?.name).toContain("alpha-1");
+    expect(app.accessibility("model-settings-tab-limits")?.checked).toBe("true");
+    expect(app.accessibility("model-settings-tab-pricing")?.checked).toBe("false");
+    expect(app.storage()["fixture.priceReads"]).toBeUndefined();
     expect(app.accessibility("limits-context")?.name).toBe(context);
     expect(app.accessibility("limits-output")?.name).toBe(output);
-    for (const field of ["title", "context", "output", "hint", "scope", "cancel", "save"]) {
+    for (const selector of ["model-settings-title", "model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
+      expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
+    }
+    for (const field of ["context", "output", "hint", "scope", "cancel", "save"]) {
       expect(app.layout(`limits-${field}`)).toMatchObject({ hidden: false, clipped: false });
     }
     expect(app.texts().join(" ")).not.toContain("%{");
@@ -46,7 +52,7 @@ test("model limits fit the minimum window in every language and exclude unassign
     await app.type("limits-context", "8192");
     await app.keyboard.press("escape");
     expect(app.shows("limits-save")).toBe(false);
-    await app.press("models-limits-alpha");
+    await app.press("models-settings-alpha");
     expect(draft(app)).toEqual(["", ""]);
     await app.press("limits-cancel");
     expect(app.storage()["fixture.limitsWrites"]).toBeUndefined();
@@ -56,16 +62,24 @@ test("model limits fit the minimum window in every language and exclude unassign
 
 test("limits round trip independent fields and only advance the model version when values change", async () => {
   const app = await models();
-  await app.press("models-limits-alpha");
-  for (const [contextWindowTokens, maxOutputTokens] of [["1", ""], ["1", ""], ["", "1"], ["2147483647", "2147483647"], ["", ""]]) {
+  expect(app.accessibility("models-context-alpha")?.name).toBe("Default context 200K");
+  await app.press("models-settings-alpha");
+  for (const [contextWindowTokens, maxOutputTokens, badge] of [
+    ["1", "", "Context 1"],
+    ["1", "", "Context 1"],
+    ["", "1", "Default context 200K"],
+    ["2147483647", "2147483647", "Context 2147.5M"],
+    ["", "", "Default context 200K"],
+  ]) {
     for (const [input, value] of [["limits-context", contextWindowTokens], ["limits-output", maxOutputTokens]]) {
       if (app.value(input)) await app.clear(input);
       if (value) await app.type(input, value);
     }
     await app.press("limits-save");
     expect(app.shows("limits-save")).toBe(false);
+    expect(app.accessibility("models-context-alpha")?.name).toBe(badge);
     expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({ id: "alpha", contextWindowTokens, maxOutputTokens });
-    await app.press("models-limits-alpha");
+    await app.press("models-settings-alpha");
     expect(draft(app)).toEqual([contextWindowTokens, maxOutputTokens]);
   }
   const reads = JSON.parse(app.storage()["fixture.limitsReads"]);
@@ -79,16 +93,16 @@ test("limits round trip independent fields and only advance the model version wh
 test("model limits stay separate for identical names on different channels", async () => {
   const app = await models({ "fixture.orderCatalog": "same" });
   await app.type("models-search", "long-0");
-  await app.press("models-limits-shared-1");
+  await app.press("models-settings-shared-1");
   await app.type("limits-context", "8192");
   await app.type("limits-output", "512");
   await app.press("limits-save");
   expect(app.value("models-search")).toBe("long-0");
-  await app.press("models-limits-shared-0");
+  await app.press("models-settings-shared-0");
   expect(draft(app)).toEqual(["", ""]);
   await app.type("limits-output", "1");
   await app.press("limits-cancel");
-  await app.press("models-limits-shared-1");
+  await app.press("models-settings-shared-1");
   expect(draft(app)).toEqual(["8192", "512"]);
   expect(JSON.parse(app.storage()["fixture.limitsWrites"])).toEqual([JSON.parse(app.storage()["fixture.limitsReads"])[0]]);
   expect(JSON.parse(app.storage()["fixture.limitsSaved"]).id).toBe("shared-1");
@@ -97,7 +111,7 @@ test("model limits stay separate for identical names on different channels", asy
 
 test("invalid model limits and output above the context window never reach the gateway", async () => {
   const app = await models();
-  await app.press("models-limits-alpha");
+  await app.press("models-settings-alpha");
   for (const field of ["limits-context", "limits-output"]) {
     for (const text of ["0", "-1", "+1", " 1", "1 ", "１", "1.5", "1e3", "2147483648", "9".repeat(64)]) {
       await app.paste(field, { text });
@@ -124,7 +138,7 @@ test("model limits retry failed reads and writes without exposing errors or disc
   for (const error of ["PRIVATE_LIMIT_ERROR", "model limits conflict"]) {
     const app = await models({ "fixture.limitsLoadError": error, "fixture.limitsSaveError": error });
     const conflict = error === "model limits conflict" ? "Check for conflicts with older settings or extra parameters." : undefined;
-    await app.press("models-limits-beta");
+    await app.press("models-settings-beta");
     expect(app.accessibility("limits-load-error")?.name).toBe(conflict ?? "Could not load model limits. Try again.");
     expect(app.enabled("limits-save")).toBe(false);
     await app.press("limits-retry");
@@ -145,19 +159,22 @@ test("model limits retry failed reads and writes without exposing errors or disc
   }
 });
 
-test("a cancelled load cannot overwrite a different draft and pending saves block dismissal", async () => {
+test("a cancelled load cannot overwrite a different draft and pending saves block dismissal and tab switches", async () => {
   const app = await models({ "fixture.slowLimitsRead": "alpha", "fixture.slowLimitsWrite": "beta" });
-  await app.press("models-limits-alpha");
+  await app.press("models-settings-alpha");
   expect(app.shows("limits-loading")).toBe(true);
   expect(app.enabled("limits-save")).toBe(false);
   await app.press("limits-cancel");
-  await app.press("models-limits-beta");
+  await app.press("models-settings-beta");
   await app.type("limits-output", "256");
   await app.wait(800);
   expect(draft(app)).toEqual(["", "256"]);
   await app.press("limits-save");
   for (const field of ["context", "output", "cancel", "save"]) expect(app.enabled(`limits-${field}`)).toBe(false);
-  await app.press("limits-backdrop", { position: { x: 8, y: 8 } });
+  for (const control of ["model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
+    expect(app.enabled(control)).toBe(false);
+  }
+  await app.press("model-settings-backdrop", { position: { x: 8, y: 8 } });
   expect(app.shows("limits-save")).toBe(true);
   await app.wait(800);
   expect(app.shows("limits-save")).toBe(false);
@@ -168,7 +185,7 @@ test("a cancelled load cannot overwrite a different draft and pending saves bloc
 
 test("a late read for an obsolete model version cannot be edited or retried", async () => {
   const app = await models({ "fixture.testChanged": "version", "fixture.missedChange": "yes", "fixture.slowLimitsRead": "alpha" });
-  await app.press("models-limits-alpha");
+  await app.press("models-settings-alpha");
   expect(app.shows("limits-loading")).toBe(true);
   await app.host.send("changeModel", {});
   await app.wait(800);
@@ -182,7 +199,7 @@ test("a late read for an obsolete model version cannot be edited or retried", as
 
 test("a default change keeps the current model limits editable without reloading the draft", async () => {
   const app = await models({ "fixture.testChanged": "default" });
-  await app.press("models-limits-alpha");
+  await app.press("models-settings-alpha");
   await app.type("limits-output", "256");
   await app.host.send("changeModel", {});
   expect(draft(app)).toEqual(["", "256"]);
@@ -197,7 +214,7 @@ test("a default change keeps the current model limits editable without reloading
 test("model version changes preserve the limits draft and prevent writes even after a missed refresh", async () => {
   for (const missed of [false, true]) {
     const app = await models({ "fixture.testChanged": "version", "fixture.missedChange": missed ? "yes" : "" });
-    await app.press("models-limits-alpha");
+    await app.press("models-settings-alpha");
     await app.type("limits-context", "4096");
     await app.type("limits-output", "256");
     await app.host.send("changeModel", {});
@@ -214,7 +231,7 @@ test("model version changes preserve the limits draft and prevent writes even af
     expect(app.storage()["fixture.limitsSaved"]).toBeUndefined();
     await app.press("limits-cancel");
     await app.press("refresh");
-    await app.press("models-limits-alpha");
+    await app.press("models-settings-alpha");
     expect(draft(app)).toEqual(["", ""]);
     expect(app.enabled("limits-save")).toBe(true);
     const reads = JSON.parse(app.storage()["fixture.limitsReads"]);

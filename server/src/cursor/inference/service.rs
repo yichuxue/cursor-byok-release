@@ -28,7 +28,7 @@ use crate::{
         services::official_catalog::{OfficialCatalog, OfficialSlug, TokenKey},
         transport::{validate_request_id, ClientRequest, InferenceBudget, Replay, UpstreamPermit},
     },
-    model::{ModelInvocation, ModelSummary, ModelType, SelectionReason},
+    model::{parse_token_count, ModelInvocation, ModelSummary, ModelType, SelectionReason},
     provider::{ModelEvent, Provider},
     store::Store,
     Error, Result,
@@ -40,14 +40,68 @@ use super::{options::RunOptions, project, subagent_models};
 const SUBAGENT_FORCE_POLICY_NONE: &str = "none";
 const UPSTREAM_ROUTE_IDLE_TTL: std::time::Duration = std::time::Duration::from_secs(1800);
 const FINISHED_TTL: std::time::Duration = std::time::Duration::from_secs(300);
+const HANDSHAKE_FAILURE_TTL: std::time::Duration = std::time::Duration::from_secs(15);
+const MAX_HANDSHAKE_FAILURES: usize = 1024;
+const MAX_HANDSHAKE_ERROR_BYTES: usize = 1024;
 const MAX_INVOCATIONS: usize = 4096;
 const MAX_PARALLEL: usize = 16;
 pub(super) use crate::cursor::transport::MAX_ID_BYTES;
 
 type Routes = Mutex<HashMap<String, RegisteredRoute>>;
 
+fn truncate_utf8(text: &str, max_bytes: usize) -> String {
+    if text.len() <= max_bytes {
+        text.to_owned()
+    } else {
+        text[..text.floor_char_boundary(max_bytes)].to_owned()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum HandshakeError {
+    Protocol(String),
+    ModelRevoked,
+    Capacity(&'static str),
+}
+
+impl HandshakeError {
+    pub(crate) fn from_error(error: &Error) -> Option<Self> {
+        match error {
+            Error::Protocol(msg) => Some(Self::Protocol(truncate_utf8(
+                msg,
+                MAX_HANDSHAKE_ERROR_BYTES,
+            ))),
+            Error::ModelRevoked => Some(Self::ModelRevoked),
+            Error::Capacity(msg) => Some(Self::Capacity(msg)),
+            _ => None,
+        }
+    }
+
+    fn into_error(self) -> Error {
+        match self {
+            Self::Protocol(msg) => Error::Protocol(msg),
+            Self::ModelRevoked => Error::ModelRevoked,
+            Self::Capacity(msg) => Error::Capacity(msg),
+        }
+    }
+
+    fn to_error(&self) -> Error {
+        match self {
+            Self::Protocol(msg) => Error::Protocol(msg.clone()),
+            Self::ModelRevoked => Error::ModelRevoked,
+            Self::Capacity(msg) => Error::Capacity(msg),
+        }
+    }
+}
+
+struct FailedHandshake {
+    error: HandshakeError,
+    expires_at: Instant,
+}
+
 struct Generation {
     state: Arc<Routes>,
+    failures: Mutex<HashMap<(String, TokenKey), FailedHandshake>>,
     changed: Arc<Notify>,
     shutdown: CancellationToken,
     tasks: TaskTracker,
@@ -57,6 +111,7 @@ impl Generation {
     fn new() -> Self {
         Self {
             state: Arc::new(Mutex::new(HashMap::new())),
+            failures: Mutex::new(HashMap::new()),
             changed: Arc::new(Notify::new()),
             shutdown: CancellationToken::new(),
             tasks: TaskTracker::new(),
@@ -187,7 +242,20 @@ struct ServeContext {
     model_id: String,
     via_alias: bool,
     model: Option<LocalModel>,
+    client_user_agent: Option<String>,
     observation: Arc<Observation>,
+}
+
+fn client_user_agent(headers: &HeaderMap) -> Option<String> {
+    let value = headers
+        .get(axum::http::header::USER_AGENT)?
+        .to_str()
+        .ok()?
+        .trim();
+    if value.is_empty() || value.len() > 512 || value.chars().any(char::is_control) {
+        return None;
+    }
+    Some(value.to_owned())
 }
 
 impl InferenceService {
@@ -306,6 +374,7 @@ impl InferenceService {
         };
         {
             let mut state = old.state.lock();
+            old.failures.lock().clear();
             old.shutdown.cancel();
             old.tasks.close();
             state.clear();
@@ -329,6 +398,7 @@ impl InferenceService {
         {
             let current = self.generation.write();
             let mut state = current.state.lock();
+            current.failures.lock().clear();
             self.stopped.cancel();
             current.shutdown.cancel();
             current.tasks.close();
@@ -391,6 +461,7 @@ impl InferenceService {
         timeout: std::time::Duration,
     ) -> Result<Option<InferenceRoute>> {
         let gen = self.current_generation();
+        let failure_key = (request_id.to_owned(), token);
         let wait = async {
             loop {
                 let changed = gen.changed.notified();
@@ -399,12 +470,26 @@ impl InferenceService {
                 if self.stopped.is_cancelled() || gen.shutdown.is_cancelled() {
                     return Err(Error::Cancelled);
                 }
-                if let Some(route) = active_route(&mut gen.state.lock(), request_id) {
-                    route.require_scope(token)?;
-                    if let RegisteredRoute::Upstream(run) = route {
-                        run.refresh();
+                {
+                    let mut state = gen.state.lock();
+                    if let Some(route) = active_route(&mut state, request_id) {
+                        route.require_scope(token)?;
+                        if let RegisteredRoute::Upstream(run) = route {
+                            run.refresh();
+                        }
+                        return Ok(Some(route.snapshot()));
                     }
-                    return Ok(Some(route.snapshot()));
+                    let mut failures = gen.failures.lock();
+                    if let Some(failure) = failures.get(&failure_key).map(|entry| {
+                        (entry.expires_at > Instant::now()).then(|| entry.error.to_error())
+                    }) {
+                        match failure {
+                            Some(error) => return Err(error),
+                            None => {
+                                failures.remove(&failure_key);
+                            }
+                        }
+                    }
                 }
                 tokio::select! {
                     biased;
@@ -420,8 +505,46 @@ impl InferenceService {
         }
     }
 
+    pub(crate) fn fail_handshake(&self, request_id: &str, token: TokenKey, error: &Error) {
+        let Some(failure) = HandshakeError::from_error(error) else {
+            return;
+        };
+        self.record_handshake_failure(request_id, token, failure);
+    }
+
+    fn record_handshake_failure(&self, request_id: &str, token: TokenKey, error: HandshakeError) {
+        let gen = self.current_generation();
+        let mut state = gen.state.lock();
+        if self.stopped.is_cancelled() || gen.shutdown.is_cancelled() {
+            return;
+        }
+        if active_route(&mut state, request_id).is_some() {
+            return;
+        }
+        let now = Instant::now();
+        let key = (request_id.to_owned(), token);
+        let mut failures = gen.failures.lock();
+        if failures.len() >= MAX_HANDSHAKE_FAILURES {
+            failures.retain(|_, entry| entry.expires_at > now);
+        }
+        if failures.len() >= MAX_HANDSHAKE_FAILURES && !failures.contains_key(&key) {
+            return;
+        }
+        failures.insert(
+            key,
+            FailedHandshake {
+                error,
+                expires_at: now + HANDSHAKE_FAILURE_TTL,
+            },
+        );
+        drop(failures);
+        drop(state);
+        gen.changed.notify_waiters();
+    }
+
     pub async fn wait_route(&self, request_id: &str, token: TokenKey) -> Result<InferenceRoute> {
         let gen = self.current_generation();
+        let failure_key = (request_id.to_owned(), token);
         loop {
             let changed = gen.changed.notified();
             tokio::pin!(changed);
@@ -429,12 +552,21 @@ impl InferenceService {
             if self.stopped.is_cancelled() || gen.shutdown.is_cancelled() {
                 return Err(Error::Cancelled);
             }
-            if let Some(route) = active_route(&mut gen.state.lock(), request_id) {
-                route.require_scope(token)?;
-                if let RegisteredRoute::Upstream(run) = route {
-                    run.generation = Arc::new(());
+            {
+                let mut state = gen.state.lock();
+                if let Some(route) = active_route(&mut state, request_id) {
+                    route.require_scope(token)?;
+                    if let RegisteredRoute::Upstream(run) = route {
+                        run.generation = Arc::new(());
+                    }
+                    return Ok(route.snapshot());
                 }
-                return Ok(route.snapshot());
+                let mut failures = gen.failures.lock();
+                if let Some(entry) = failures.remove(&failure_key) {
+                    if entry.expires_at > Instant::now() {
+                        return Err(entry.error.into_error());
+                    }
+                }
             }
             tokio::select! {
                 biased;
@@ -481,24 +613,13 @@ impl InferenceService {
             .await?;
         let requested_id = model_id;
         let mut official = Vec::new();
+        let mut fetched_available = false;
         let (model_id, upstream) = if binding.is_some() {
             if !local_only {
                 // Use cached official slugs without blocking local BYOK route registration
                 // on a 2.5s upstream AvailableModels round-trip; only fetch on demand if a
                 // subagent override explicitly references a non-local model slug.
                 official = self.catalog.get(token);
-                if official.is_empty()
-                    && validate_client_models(&store_models, model_id, request, &official).is_err()
-                {
-                    let byok_hashes = store_models
-                        .iter()
-                        .map(|model| model.model_hash.clone())
-                        .collect::<HashSet<_>>();
-                    official = self
-                        .catalog
-                        .get_or_fetch(token, headers, &self.proxy, &byok_hashes)
-                        .await;
-                }
             }
             (model_id.to_string(), false)
         } else if !local_only {
@@ -506,10 +627,25 @@ impl InferenceService {
                 .iter()
                 .map(|model| model.model_hash.clone())
                 .collect::<HashSet<_>>();
-            official = self
-                .catalog
-                .get_or_fetch(token, headers, &self.proxy, &byok_hashes)
-                .await;
+            let cached = self.catalog.get(token);
+            official = if !cached.is_empty() {
+                cached
+            } else {
+                fetched_available = true;
+                self.catalog
+                    .fetch_available(token, headers, &self.proxy, &byok_hashes)
+                    .await
+            };
+            if !is_official_slug(&official, model_id)
+                && !fetched_available
+                && !self.catalog.has_fresh_available(token)
+            {
+                fetched_available = true;
+                official = self
+                    .catalog
+                    .fetch_available(token, headers, &self.proxy, &byok_hashes)
+                    .await;
+            }
             let reserved = official_reserved(&official);
             let mut selection_error = None;
             // The official lookup can take time. Resolve aliases against the
@@ -573,7 +709,30 @@ impl InferenceService {
                 }
             }
         };
-        validate_client_models(&store_models, &model_id, request, &official)?;
+        if let Err(error) = check_client_models(&store_models, &model_id, request, &official) {
+            if !local_only
+                && !fetched_available
+                && error.maybe_official()
+                && !self.catalog.has_fresh_available(token)
+            {
+                let byok_hashes = store_models
+                    .iter()
+                    .map(|model| model.model_hash.clone())
+                    .collect::<HashSet<_>>();
+                official = self
+                    .catalog
+                    .fetch_available(token, headers, &self.proxy, &byok_hashes)
+                    .await;
+                validate_client_models(&store_models, &model_id, request, &official)?;
+            } else {
+                return Err(error.into_error());
+            }
+        }
+        let default_context_window = if !upstream && seqno == 0 {
+            parse_token_count(&self.store.default_context_window().await?)
+        } else {
+            None
+        };
 
         let mut state = gen.state.lock();
         if self.stopped.is_cancelled() || gen.shutdown.is_cancelled() {
@@ -610,7 +769,10 @@ impl InferenceService {
                 .map(|model| LocalModel {
                     display_name: model.display_name.clone(),
                     model_type: model.model_type,
-                    context_window_tokens: model.context_window_tokens,
+                    context_window_tokens: model
+                        .context_window_tokens
+                        .filter(|tokens| (1..=i32::MAX as u64).contains(tokens))
+                        .or(default_context_window),
                 });
             let models = SubagentCatalog {
                 choices: store_models,
@@ -642,6 +804,7 @@ impl InferenceService {
                 via_alias: requested_id != model_id,
                 model_id,
                 model,
+                client_user_agent: client_user_agent(headers),
                 observation: self.observation.clone(),
             };
             self.start(&gen, context, run.clone());
@@ -656,6 +819,7 @@ impl InferenceService {
         };
         let snapshot = route.snapshot();
         state.insert(request_id.into(), route);
+        gen.failures.lock().retain(|(id, _), _| id != request_id);
         drop(state);
         gen.changed.notify_waiters();
         Ok(snapshot)
@@ -714,6 +878,7 @@ impl InferenceService {
             request_id.into(),
             self.upstream_route(&gen, request_id, token)?,
         );
+        gen.failures.lock().retain(|(id, _), _| id != request_id);
         drop(state);
         gen.changed.notify_waiters();
         Ok(())
@@ -810,27 +975,61 @@ fn resolve_by_display_name<'model>(
         .find(|model| model.model_hash == selected.hash))
 }
 
+enum ModelValidationError {
+    Local(Error),
+    UnknownModel(Error),
+}
+
+impl ModelValidationError {
+    fn into_error(self) -> Error {
+        match self {
+            Self::Local(error) | Self::UnknownModel(error) => error,
+        }
+    }
+
+    fn maybe_official(&self) -> bool {
+        matches!(self, Self::UnknownModel(_))
+    }
+}
+
 fn validate_client_models(
     models: &[ModelSummary],
     parent_model: &str,
     request: &pb::RunInferenceRunRequest,
     official: &[OfficialSlug],
 ) -> Result<()> {
+    check_client_models(models, parent_model, request, official)
+        .map_err(ModelValidationError::into_error)
+}
+
+fn check_client_models(
+    models: &[ModelSummary],
+    parent_model: &str,
+    request: &pb::RunInferenceRunRequest,
+    official: &[OfficialSlug],
+) -> std::result::Result<(), ModelValidationError> {
     use pb::run_inference_subagent_model_override::Selection;
 
     let reserved = official_reserved(official);
     let mut byok = subagent_models::models_from_summaries(models);
     subagent_models::assign_slugs(&mut byok, &reserved);
     let resolve = |requested: &str| {
-        match subagent_models::resolve_for_client(&byok, requested, &reserved)? {
-            Some(model) if model.supports_agent => Ok(Some(model)),
-            Some(_) => Err(Error::Protocol(format!(
-                "RunInference model {requested:?} does not support Agent"
-            ))),
-            None if is_official_slug(official, requested) => Ok(None),
-            None => Err(Error::Protocol(format!(
+        if requested.is_empty() {
+            return Err(ModelValidationError::Local(Error::Protocol(format!(
                 "RunInference model {requested:?} is neither configured locally nor in the official catalog"
-            ))),
+            ))));
+        }
+        match subagent_models::resolve_for_client(&byok, requested, &reserved)
+            .map_err(ModelValidationError::Local)?
+        {
+            Some(model) if model.supports_agent => Ok(Some(model)),
+            Some(_) => Err(ModelValidationError::Local(Error::Protocol(format!(
+                "RunInference model {requested:?} does not support Agent"
+            )))),
+            None if is_official_slug(official, requested) => Ok(None),
+            None => Err(ModelValidationError::UnknownModel(Error::Protocol(format!(
+                "RunInference model {requested:?} is neither configured locally nor in the official catalog"
+            )))),
         }
     };
     resolve(parent_model)?;
@@ -839,12 +1038,14 @@ fn validate_client_models(
         .as_ref()
         .map(|model| model.model_id.as_str())
         .filter(|model| !model.is_empty())
-        .ok_or_else(|| Error::Protocol("RunInference model is required".into()))?;
+        .ok_or_else(|| {
+            ModelValidationError::Local(Error::Protocol("RunInference model is required".into()))
+        })?;
     let selected = resolve(requested)?;
     if selected.map_or(requested, |model| model.hash.as_str()) != parent_model {
-        return Err(Error::Protocol(
+        return Err(ModelValidationError::Local(Error::Protocol(
             "RunInference model differs from the bound request".into(),
-        ));
+        )));
     }
     let overrides = request.subagent_model_overrides.iter().filter_map(|entry| {
         match entry.selection.as_ref()? {
@@ -852,15 +1053,29 @@ fn validate_client_models(
             _ => None,
         }
     });
-    let selected = request
-        .selected_subagent_models
-        .iter()
-        .map(|model| model.model_id.as_str());
-    for requested in selected.chain(overrides) {
+    for requested in overrides {
         if requested == "default" {
             continue;
         }
         resolve(requested)?;
+    }
+    // `selected_subagent_models` is Cursor's checked model-picker snapshot rather than an explicit
+    // per-turn override. Keep rejecting text-only or ambiguous BYOK selections, while ignoring
+    // stale disabled hashes or unseen official picker models so they cannot block unrelated turns.
+    for model in &request.selected_subagent_models {
+        let requested = model.model_id.as_str();
+        if requested.is_empty() || requested == "default" {
+            continue;
+        }
+        if let Some(local) = subagent_models::resolve_for_client(&byok, requested, &reserved)
+            .map_err(ModelValidationError::Local)?
+        {
+            if !local.supports_agent {
+                return Err(ModelValidationError::Local(Error::Protocol(format!(
+                    "RunInference model {requested:?} does not support Agent"
+                ))));
+            }
+        }
     }
     Ok(())
 }
@@ -932,6 +1147,7 @@ async fn serve(
         model_id,
         via_alias,
         model,
+        client_user_agent,
         observation,
     } = context;
     let input = &run.client;
@@ -1111,6 +1327,7 @@ async fn serve(
                         &conversation_id,
                         provider_call_index,
                         selection_reason,
+                        client_user_agent.clone(),
                         projected,
                     ),
                     observation.clone(),
@@ -1278,49 +1495,12 @@ fn subagent_model_config(
     let mut policies = subagent_models::summary_policies(models, &reserved);
     let mut byok = subagent_models::models_from_summaries(models);
     subagent_models::assign_slugs(&mut byok, &reserved);
-    let existing = policies
+    let mut existing = policies
         .iter()
         .map(|policy| policy.slug.clone())
         .collect::<HashSet<_>>();
-    let byok_hashes = models
-        .iter()
-        .map(|model| model.model_hash.as_str())
-        .collect::<HashSet<_>>();
-    for selected in &request.selected_subagent_models {
-        let slug = selected.model_id.as_str();
-        if slug.is_empty() || slug == "default" {
-            continue;
-        }
-        match subagent_models::resolve_for_client(&byok, slug, &reserved) {
-            Ok(Some(model)) if !model.supports_agent => continue,
-            Err(_) => continue,
-            _ => {}
-        }
-        if byok_hashes.contains(slug) {
-            if let Some(policy) = policies.iter_mut().find(|policy| policy.slug == slug) {
-                policy.advertised = false;
-            }
-            continue;
-        }
-        if existing.contains(slug) {
-            continue;
-        }
-        policies.push(pb::RunInferenceSubagentModelPolicy {
-            slug: slug.into(),
-            advertised: true,
-            valid: true,
-            blocked: false,
-            requires_max_mode: false,
-            representative_cost_dollars: 0.0,
-            legacy_aliases: Vec::new(),
-            turned_off_by_user: false,
-        });
-    }
     for slug in official {
-        if existing.contains(&slug.slug)
-            || is_byok_owned_slug(&byok, &slug.slug)
-            || policies.iter().any(|policy| policy.slug == slug.slug)
-        {
+        if is_byok_owned_slug(&byok, &slug.slug) || !existing.insert(slug.slug.clone()) {
             continue;
         }
         policies.push(pb::RunInferenceSubagentModelPolicy {
@@ -1911,30 +2091,38 @@ mod tests {
             legacy_aliases: vec!["Official Alias".into()],
         }];
         for selected in ["", "unknown-model", "inherit", "disabled"] {
-            for overridden in [false, true] {
-                let selection = pb::InferenceRequestedModel {
-                    model_id: selected.into(),
+            let selection = pb::InferenceRequestedModel {
+                model_id: selected.into(),
+                ..Default::default()
+            };
+            let override_request = pb::RunInferenceRunRequest {
+                requested_model: Some(pb::InferenceRequestedModel {
+                    model_id: "chat-hash".into(),
                     ..Default::default()
-                };
-                let mut request = pb::RunInferenceRunRequest {
-                    requested_model: Some(pb::InferenceRequestedModel {
-                        model_id: "chat-hash".into(),
-                        ..Default::default()
-                    }),
+                }),
+                subagent_model_overrides: vec![pb::RunInferenceSubagentModelOverride {
+                    subagent_type: "explore".into(),
+                    selection: Some(Selection::Model(selection.clone())),
+                }],
+                ..Default::default()
+            };
+            assert!(
+                validate_client_models(&models, "chat-hash", &override_request, &official).is_err()
+            );
+
+            // Advisory `selected_subagent_models` tolerates stale/unknown picker entries without
+            // failing the turn and without advertising them in `subagent_model_config`.
+            let picker_request = pb::RunInferenceRunRequest {
+                requested_model: Some(pb::InferenceRequestedModel {
+                    model_id: "chat-hash".into(),
                     ..Default::default()
-                };
-                if overridden {
-                    request
-                        .subagent_model_overrides
-                        .push(pb::RunInferenceSubagentModelOverride {
-                            subagent_type: "explore".into(),
-                            selection: Some(Selection::Model(selection)),
-                        });
-                } else {
-                    request.selected_subagent_models.push(selection);
-                }
-                assert!(validate_client_models(&models, "chat-hash", &request, &official).is_err());
-            }
+                }),
+                selected_subagent_models: vec![selection],
+                ..Default::default()
+            };
+            validate_client_models(&models, "chat-hash", &picker_request, &official).unwrap();
+            let config = subagent_model_config("chat-hash", &models, &picker_request, &official);
+            assert!(config.models.iter().all(|policy| policy.slug != selected));
         }
         let request = pb::RunInferenceRunRequest {
             requested_model: Some(pb::InferenceRequestedModel {
@@ -2641,5 +2829,617 @@ mod tests {
             .await
             .unwrap();
         assert!(matches!(official_route, InferenceRoute::Upstream(_)));
+    }
+
+    #[tokio::test]
+    async fn run_ready_variant_harvest_does_not_break_subsequent_official_or_byok_runs() {
+        let (_directory, store, model) = inference_with_deepseek().await;
+        let token = [0u8; 32];
+        let catalog = OfficialCatalog::new();
+        let slug = |name: &str| OfficialSlug {
+            slug: name.into(),
+            advertised: true,
+            valid: true,
+            blocked: false,
+            legacy_aliases: vec![],
+        };
+        // Step 1: AvailableModels seeds top-level selectable official slugs.
+        catalog.remember_available_models(
+            token,
+            vec![
+                slug("grok-4.7"),
+                slug("grok-4.6"),
+                slug("claude-opus-5-5"),
+                slug("gpt-6.2-sol"),
+            ],
+        );
+        // Step 2: An upstream prewarm RunReady harvests ONLY expanded variant slugs.
+        catalog.remember_run_ready(
+            token,
+            vec![
+                slug("grok-4.7-high"),
+                slug("cursor-grok-4.6-high"),
+                slug("claude-opus-5-5-high"),
+                slug("gpt-6.2-sol-high"),
+            ],
+        );
+        let proxy =
+            CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+        let service = InferenceService::new(
+            store.clone(),
+            Arc::new(SilentProvider),
+            catalog,
+            proxy,
+            InferenceBudget::default(),
+        );
+        let picker_models = [
+            "default",
+            "grok-4.7",
+            "grok-4.6",
+            "claude-opus-5-5",
+            "gpt-6.2-sol",
+            "stale-disabled-byok-hash",
+            model.model_hash.as_str(),
+        ]
+        .into_iter()
+        .map(|id| pb::InferenceRequestedModel {
+            model_id: id.into(),
+            ..Default::default()
+        })
+        .collect::<Vec<_>>();
+
+        // Step 3: Subsequent native official run (`grok-4.7`) must still route upstream.
+        let official_msg = pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-official".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: "grok-4.7".into(),
+                        ..Default::default()
+                    }),
+                    selected_subagent_models: picker_models.clone(),
+                    ..Default::default()
+                },
+            )),
+        };
+        let official_route = service
+            .begin(
+                "req-official-after-harvest",
+                0,
+                &official_msg.encode_to_vec(),
+                &official_msg,
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert!(matches!(official_route, InferenceRoute::Upstream(_)));
+
+        // Step 4: Subsequent local BYOK run must still route locally even with picker official
+        // models and stale disabled BYOK hashes in `selected_subagent_models`.
+        let byok_msg = pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-byok".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: model.model_hash.clone(),
+                        ..Default::default()
+                    }),
+                    selected_subagent_models: picker_models,
+                    ..Default::default()
+                },
+            )),
+        };
+        let byok_route = service
+            .begin(
+                "req-byok-after-harvest",
+                0,
+                &byok_msg.encode_to_vec(),
+                &byok_msg,
+                &HeaderMap::new(),
+            )
+            .await
+            .unwrap();
+        assert_local(&byok_route);
+        service.shutdown().await;
+        store.close().await;
+    }
+
+    struct RecordingUsageProvider {
+        invocations: Arc<Mutex<Vec<ModelInvocation>>>,
+    }
+
+    impl Provider for RecordingUsageProvider {
+        fn stream(
+            &self,
+            invocation: ModelInvocation,
+            _cancellation: CancellationToken,
+        ) -> ProviderStream {
+            self.invocations.lock().push(invocation);
+            let events: Vec<crate::Result<ModelEvent>> = vec![
+                Ok(ModelEvent::Usage(crate::model::Usage {
+                    input_tokens: Some(1_000),
+                    output_tokens: Some(100),
+                    total_tokens: Some(1_100),
+                    cache_read_tokens: Some(0),
+                    cache_write_tokens: Some(0),
+                    ..Default::default()
+                })),
+                Ok(ModelEvent::TextDelta("ok".into())),
+                Ok(ModelEvent::Done(crate::provider::FinishReason::Stop)),
+            ];
+            Box::pin(stream::iter(events))
+        }
+    }
+
+    #[tokio::test]
+    async fn parameterless_run_inference_falls_back_to_global_default_context_window() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}",
+            directory.path().join("default-context.db").display()
+        );
+        let store = Store::connect(&url).await.unwrap();
+        store.set_default_context_window("500k").await.unwrap();
+
+        let mut no_limit_input = deepseek_input();
+        no_limit_input.model_id = "no-limit-model".into();
+        no_limit_input.display_name = "No Limit".into();
+        no_limit_input.context_window_tokens = None;
+        let no_limit = store.create_model(&no_limit_input).await.unwrap();
+
+        let with_limit = store.create_model(&deepseek_input()).await.unwrap();
+
+        let invocations = Arc::new(Mutex::new(Vec::new()));
+        let provider = Arc::new(RecordingUsageProvider {
+            invocations: invocations.clone(),
+        });
+        let proxy =
+            CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+        let service = InferenceService::new(
+            store.clone(),
+            provider,
+            OfficialCatalog::new(),
+            proxy,
+            InferenceBudget::default(),
+        );
+
+        let run_case =
+            |request_id: &'static str, model_hash: String, context_param: Option<&'static str>| {
+                let service = service.clone();
+                async move {
+                    let parameters = context_param
+                        .map(|value| {
+                            vec![pb::InferenceModelParameterValue {
+                                id: "context".into(),
+                                value: value.into(),
+                            }]
+                        })
+                        .unwrap_or_default();
+                    let start = pb::RunInferenceClientMessage {
+                        message: Some(pb::run_inference_client_message::Message::RunRequest(
+                            pb::RunInferenceRunRequest {
+                                conversation_id: format!("conv-{request_id}"),
+                                requested_model: Some(pb::InferenceRequestedModel {
+                                    model_id: model_hash,
+                                    parameters,
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        )),
+                    };
+                    let route = service
+                        .begin(
+                            request_id,
+                            0,
+                            &start.encode_to_vec(),
+                            &start,
+                            &HeaderMap::new(),
+                        )
+                        .await
+                        .unwrap();
+                    let InferenceRoute::Local(run) = route else {
+                        panic!("expected local route");
+                    };
+                    let mut output = run.client.subscribe();
+                    let _ready = output.recv().await.unwrap();
+
+                    let invoke = pb::RunInferenceClientMessage {
+                        message: Some(pb::run_inference_client_message::Message::InvokeModel(
+                            pb::RunInferenceInvokeModel {
+                                invocation_id: format!("inv-{request_id}"),
+                                request: Some(pb::InferenceStreamRequest {
+                                    messages: vec![pb::InferenceCoreMessage {
+                                        role: 1,
+                                        content: Some(pb::inference_core_message::Content::Text(
+                                            "hi".into(),
+                                        )),
+                                        ..Default::default()
+                                    }],
+                                    ..Default::default()
+                                }),
+                                ..Default::default()
+                            },
+                        )),
+                    };
+                    run.client
+                        .append(1, &invoke.encode_to_vec(), invoke)
+                        .unwrap();
+                    let finish = pb::RunInferenceClientMessage {
+                        message: Some(pb::run_inference_client_message::Message::FinishRun(
+                            Default::default(),
+                        )),
+                    };
+                    run.client
+                        .append(2, &finish.encode_to_vec(), finish)
+                        .unwrap();
+
+                    let mut extended_max_tokens = None;
+                    while let Some(frame) = output.recv().await {
+                        for (flags, payload) in connect::decode_frames(&frame).unwrap() {
+                            if flags & connect::END_STREAM_FLAG != 0 {
+                                continue;
+                            }
+                            let msg = pb::RunInferenceServerMessage::decode(payload).unwrap();
+                            if let Some(
+                                pb::run_inference_server_message::Message::InvocationResponse(resp),
+                            ) = msg.message
+                            {
+                                if let Some(
+                                    pb::inference_stream_response::Response::ExtendedUsage(usage),
+                                ) = resp.response.and_then(|inner| inner.response)
+                                {
+                                    extended_max_tokens = Some(usage.max_tokens);
+                                }
+                            }
+                        }
+                    }
+                    extended_max_tokens
+                }
+            };
+
+        // 1. Parameterless call on model without context window falls back to global 500k.
+        let global_max = run_case("fallback-global", no_limit.model_hash.clone(), None).await;
+        assert_eq!(global_max, Some(500_000));
+
+        // 2. Parameterless call on model with 128k uses model's 128k instead of global 500k.
+        let model_max = run_case("prefer-model", with_limit.model_hash.clone(), None).await;
+        assert_eq!(model_max, Some(128_000));
+
+        // 3. Explicit request parameter (800k) overrides both model and global default.
+        let explicit_max = run_case("explicit-param", no_limit.model_hash, Some("800k")).await;
+        assert_eq!(explicit_max, Some(800_000));
+
+        let recorded: Vec<Option<u64>> = invocations
+            .lock()
+            .iter()
+            .map(|inv| inv.request.model.context_window_tokens)
+            .collect();
+        assert_eq!(recorded, vec![Some(500_000), Some(128_000), Some(800_000)]);
+
+        service.shutdown().await;
+        store.close().await;
+    }
+
+    #[test]
+    fn subagent_model_config_preserves_cjk_byok_and_official_run_ready_policies() {
+        let models = [
+            byok("cjk-hash-001", "qwen-max", "千问"),
+            byok("fallback-hash", "fallback-model", "星火"),
+            byok("ascii-hash-002", "deepseek-v4", "Deepseek V4"),
+        ];
+        let official = [
+            OfficialSlug {
+                slug: "fallback-hash-fallba".into(),
+                advertised: true,
+                valid: true,
+                blocked: false,
+                legacy_aliases: vec![],
+            },
+            OfficialSlug {
+                slug: "blocked-official".into(),
+                advertised: false,
+                valid: true,
+                blocked: true,
+                legacy_aliases: vec!["blocked-legacy".into()],
+            },
+            OfficialSlug {
+                slug: "hidden-official".into(),
+                advertised: false,
+                valid: false,
+                blocked: false,
+                legacy_aliases: vec!["hidden-legacy".into()],
+            },
+        ];
+        let request = pb::RunInferenceRunRequest {
+            selected_subagent_models: [
+                "cjk-hash-001",
+                "fallback-hash",
+                "ascii-hash-002",
+                "Deepseek V4",
+                "blocked-official",
+                "blocked-legacy",
+                "hidden-official",
+                "auto",
+            ]
+            .into_iter()
+            .map(|id| pb::InferenceRequestedModel {
+                model_id: id.into(),
+                ..Default::default()
+            })
+            .collect(),
+            ..Default::default()
+        };
+
+        let config = subagent_model_config("cjk-hash-001", &models, &request, &official);
+
+        let cjk = config
+            .models
+            .iter()
+            .find(|policy| policy.slug == "cjk-hash-001-cjk-ha")
+            .expect("CJK BYOK advertised policy must exist");
+        assert!(cjk.advertised);
+        assert!(cjk.valid);
+
+        let fallback = config
+            .models
+            .iter()
+            .find(|policy| policy.slug == "fallback-hash")
+            .expect("hash-fallback BYOK policy must exist");
+        assert!(
+            fallback.advertised,
+            "BYOK model whose slug falls back to model.hash must remain advertised"
+        );
+        assert!(fallback.valid);
+
+        let blocked = config
+            .models
+            .iter()
+            .find(|policy| policy.slug == "blocked-official")
+            .expect("blocked official policy must exist");
+        assert!(blocked.blocked);
+        assert!(!blocked.advertised);
+        assert!(blocked.valid);
+        assert_eq!(blocked.legacy_aliases, vec!["blocked-legacy"]);
+
+        let hidden = config
+            .models
+            .iter()
+            .find(|policy| policy.slug == "hidden-official")
+            .expect("hidden official policy must exist");
+        assert!(!hidden.blocked);
+        assert!(!hidden.advertised);
+        assert!(!hidden.valid);
+        assert_eq!(hidden.legacy_aliases, vec!["hidden-legacy"]);
+
+        for leaked in ["auto", "blocked-legacy", "hidden-legacy", "Deepseek V4"] {
+            assert!(
+                config.models.iter().all(|policy| policy.slug != leaked),
+                "policy list must not leak standalone slug {leaked:?}"
+            );
+        }
+        let unique_slugs = config
+            .models
+            .iter()
+            .map(|policy| policy.slug.as_str())
+            .collect::<HashSet<_>>();
+        assert_eq!(
+            unique_slugs.len(),
+            config.models.len(),
+            "policy list must not contain duplicate slugs"
+        );
+    }
+
+    #[test]
+    fn selected_subagent_models_rejects_ambiguous_byok_names() {
+        let models = [
+            byok("hash-a", "model-a", "Shared Model"),
+            byok("hash-b", "model-b", "Shared Model"),
+        ];
+        let request = pb::RunInferenceRunRequest {
+            requested_model: Some(pb::InferenceRequestedModel {
+                model_id: "hash-a".into(),
+                ..Default::default()
+            }),
+            selected_subagent_models: vec![pb::InferenceRequestedModel {
+                model_id: "Shared Model".into(),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let error = validate_client_models(&models, "hash-a", &request, &[]).unwrap_err();
+        assert!(error.to_string().contains("ambiguous"));
+    }
+
+    #[tokio::test]
+    async fn cold_catalog_upstream_failure_fetches_available_models_at_most_once() {
+        use axum::{http::StatusCode, routing::any, Router};
+        use std::sync::atomic::AtomicUsize;
+
+        let (_directory, store, model) = inference_with_deepseek().await;
+        let gemini = store
+            .create_model(&ModelConfigInput {
+                model_type: ModelType::Gemini,
+                model_id: "gemini-text".into(),
+                display_name: "Gemini Text".into(),
+                ..deepseek_input()
+            })
+            .await
+            .unwrap();
+
+        let hits = Arc::new(AtomicUsize::new(0));
+        let counted = hits.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(any(move || {
+                let counted = counted.clone();
+                async move {
+                    counted.fetch_add(1, Ordering::SeqCst);
+                    StatusCode::SERVICE_UNAVAILABLE
+                }
+            }));
+            axum::serve(listener, app).await.unwrap();
+        });
+
+        let proxy = CursorProxy::with_upstream(NetworkClients::new(store.clone()), upstream_url);
+        let service = InferenceService::new(
+            store.clone(),
+            Arc::new(SilentProvider),
+            OfficialCatalog::new(),
+            proxy,
+            InferenceBudget::default(),
+        );
+
+        // 1. Unknown parent model with cold catalog and failing upstream fetches at most once.
+        let unknown = run_request("nonexistent-official");
+        let err = service
+            .begin(
+                "cold-unknown",
+                0,
+                &unknown.encode_to_vec(),
+                &unknown,
+                &HeaderMap::new(),
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Protocol(_))));
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
+
+        // 2. Display-name BYOK alias + unknown subagent override still fetches at most once.
+        let alias_with_override = pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-alias-override".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: "Deepseek V4.1 Flash (TT Switch)".into(),
+                        ..Default::default()
+                    }),
+                    subagent_model_overrides: vec![pb::RunInferenceSubagentModelOverride {
+                        subagent_type: "explore".into(),
+                        selection: Some(
+                            pb::run_inference_subagent_model_override::Selection::Model(
+                                pb::InferenceRequestedModel {
+                                    model_id: "unknown-subagent".into(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ),
+                    }],
+                    ..Default::default()
+                },
+            )),
+        };
+        let err = service
+            .begin(
+                "cold-alias-override",
+                0,
+                &alias_with_override.encode_to_vec(),
+                &alias_with_override,
+                &HeaderMap::new(),
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Protocol(_))));
+        assert_eq!(hits.swap(0, Ordering::SeqCst), 1);
+
+        // 3. Local-only validation errors (non-agent Gemini model, empty subagent override) do
+        // not trigger any upstream AvailableModels fetch.
+        let gemini_req = run_request(&gemini.model_hash);
+        let err = service
+            .begin(
+                "cold-gemini",
+                0,
+                &gemini_req.encode_to_vec(),
+                &gemini_req,
+                &HeaderMap::new(),
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Protocol(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        let empty_override = pb::RunInferenceClientMessage {
+            message: Some(pb::run_inference_client_message::Message::RunRequest(
+                pb::RunInferenceRunRequest {
+                    conversation_id: "conv-empty-override".into(),
+                    requested_model: Some(pb::InferenceRequestedModel {
+                        model_id: model.model_hash,
+                        ..Default::default()
+                    }),
+                    subagent_model_overrides: vec![pb::RunInferenceSubagentModelOverride {
+                        subagent_type: "explore".into(),
+                        selection: Some(
+                            pb::run_inference_subagent_model_override::Selection::Model(
+                                pb::InferenceRequestedModel {
+                                    model_id: String::new(),
+                                    ..Default::default()
+                                },
+                            ),
+                        ),
+                    }],
+                    ..Default::default()
+                },
+            )),
+        };
+        let err = service
+            .begin(
+                "cold-empty-override",
+                0,
+                &empty_override.encode_to_vec(),
+                &empty_override,
+                &HeaderMap::new(),
+            )
+            .await;
+        assert!(matches!(err, Err(Error::Protocol(_))));
+        assert_eq!(hits.load(Ordering::SeqCst), 0);
+
+        service.shutdown().await;
+        server.abort();
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn handshake_error_classifies_truncates_utf8_and_respects_shutdown() {
+        let long_cjk = "中".repeat(500); // 1500 UTF-8 bytes
+        let Some(HandshakeError::Protocol(truncated)) =
+            HandshakeError::from_error(&Error::Protocol(long_cjk))
+        else {
+            panic!("expected HandshakeError::Protocol");
+        };
+        assert!(truncated.len() <= MAX_HANDSHAKE_ERROR_BYTES);
+        assert_eq!(truncated.len(), 1023);
+        assert!(truncated.chars().all(|ch| ch == '中'));
+
+        assert_eq!(
+            HandshakeError::from_error(&Error::Protocol("plain detail".into())),
+            Some(HandshakeError::Protocol("plain detail".into()))
+        );
+        assert!(matches!(
+            HandshakeError::from_error(&Error::ModelRevoked)
+                .unwrap()
+                .into_error(),
+            Error::ModelRevoked
+        ));
+        assert!(matches!(
+            HandshakeError::from_error(&Error::Capacity("limit"))
+                .unwrap()
+                .to_error(),
+            Error::Capacity("limit")
+        ));
+        assert!(HandshakeError::from_error(&Error::Cancelled).is_none());
+        assert!(HandshakeError::from_error(&Error::Provider("upstream".into())).is_none());
+
+        let (_directory, store, _model) = inference_with_deepseek().await;
+        let proxy =
+            CursorProxy::with_upstream(NetworkClients::new(store.clone()), "http://127.0.0.1:0");
+        let service = InferenceService::new(
+            store.clone(),
+            Arc::new(SilentProvider),
+            OfficialCatalog::new(),
+            proxy,
+            InferenceBudget::default(),
+        );
+        service.shutdown().await;
+        service.fail_handshake("after-shutdown", [0; 32], &Error::ModelRevoked);
+        assert!(service.current_generation().failures.lock().is_empty());
+        store.close().await;
     }
 }

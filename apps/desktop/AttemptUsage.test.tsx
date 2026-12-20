@@ -25,11 +25,10 @@ function checkFields(app: App, number: number, values: Record<string, string>) {
   }
 }
 
-test("attempt details keep each model, protocol, timing and outcome separate in all three minimum windows", async () => {
+test("attempt details keep each model, protocol, timing and outcome separate in both languages at minimum size", async () => {
   for (const [locale, title, firstByte, reason, outputLimit] of [
     ["zh-CN", "模型与响应详情", "首字节耗时", "达到输出上限", "请求输出上限（Token）"],
     ["en-US", "Model and response details", "Time to first byte", "Output limit reached", "Requested output limit (tokens)"],
-    ["pt-BR", "Modelo e resposta", "Tempo até o 1º byte", "Limite de saída atingido", "Limite de saída solicitado (tokens)"],
   ]) {
     const reported = `retry-${"snapshot-".repeat(16)}2`;
     const app = await attempts([
@@ -54,7 +53,7 @@ test("attempt details keep each model, protocol, timing and outcome separate in 
     expect(app.texts()).toContain(outputLimit);
     expect(app.accessibility("attempt-2-output-limit")?.description).toBe(outputLimit);
     checkFields(app, 2, {
-      requested: "retry-model", reported, protocol: "OpenAI Responses", "output-limit": locale === "pt-BR" ? "8.192" : "8,192",
+      requested: "retry-model", reported, protocol: "OpenAI Responses", "output-limit": "8,192",
       "first-byte": "0 ms", "first-text": "1.2 s", reason,
     });
     expect(app.storage()["fixture.attemptReads"]).toBe(JSON.stringify(["one"]));
@@ -64,11 +63,10 @@ test("attempt details keep each model, protocol, timing and outcome separate in 
   }
 });
 
-test("an attempt canceled before sending shows the cancellation in all three minimum windows", async () => {
+test("an attempt canceled before sending shows the cancellation in both languages at minimum size", async () => {
   for (const [locale, cancelled, phase] of [
     ["zh-CN", "已取消", "发送前已取消"],
     ["en-US", "Canceled", "Canceled before sending"],
-    ["pt-BR", "Cancelada", "Cancelada antes do envio"],
   ]) {
     const app = await attempts([{ ...failed, status: "cancelled" }], locale);
     expect(app.accessibility("attempt-1-status")?.name).toBe(cancelled);
@@ -82,7 +80,7 @@ test("an attempt canceled before sending shows the cancellation in all three min
 });
 
 test("a sent and then canceled attempt retains its requested limit even when usage is unknown", async () => {
-  for (const [locale, cancelled] of [["zh-CN", "已取消"], ["en-US", "Canceled"], ["pt-BR", "Cancelada"]]) {
+  for (const [locale, cancelled] of [["zh-CN", "已取消"], ["en-US", "Canceled"]]) {
     const attempt = {
       ...failed, status: "cancelled", sendState: "send_started", maxOutputTokens: 2147483647, outputTokens: null,
       requestBody: "PRIVATE_ATTEMPT_INPUT", responseBody: "PRIVATE_ATTEMPT_OUTPUT",
@@ -90,7 +88,7 @@ test("a sent and then canceled attempt retains its requested limit even when usa
     const app = await attempts([attempt], locale);
     expect(app.accessibility("attempt-1-status")?.name).toBe(cancelled);
     await app.press("attempt-1-details");
-    checkFields(app, 1, { "output-limit": locale === "pt-BR" ? "2.147.483.647" : "2,147,483,647", reason: "—" });
+    checkFields(app, 1, { "output-limit": "2,147,483,647", reason: "—" });
     expect(JSON.stringify([app.texts(), app.accessibility()])).not.toContain("PRIVATE_ATTEMPT_");
     await app.press("attempt-1-details");
     await app.press("attempt-1-usage");
@@ -144,11 +142,10 @@ test("official Cursor traces never look up a custom call's attempts even with a 
   expect(app.shows("call-attempts-list")).toBe(false);
 });
 
-test("attempt usage shows only the selected attempt's saved estimate and rates in all three minimum windows", async () => {
+test("attempt usage shows only the selected attempt's saved estimate and rates in both languages at minimum size", async () => {
   for (const [locale, error, title, unit, reasoning] of [
     ["zh-CN", "配置错误", "用量和费用估算", "USD / 百万 Token", "推理 Token"],
     ["en-US", "Configuration error", "Usage and est. cost", "USD per million tokens", "Reasoning tokens"],
-    ["pt-BR", "Erro de configuração", "Uso e custo estimado", "USD por milhão de tokens", "Tokens de raciocínio"],
   ]) {
     const app = await attempts([
       { ...failed, errorKind: "configuration", ...rates },
@@ -167,8 +164,8 @@ test("attempt usage shows only the selected attempt's saved estimate and rates i
     expect(app.texts()).toContain(reasoning);
     for (const field of ["usage", "unit", "cost"]) expect(app.layout(`attempt-2-${field}`)).toMatchObject({ hidden: false, clipped: false });
     checkFields(app, 2, {
-      total: locale === "pt-BR" ? "1.360" : "1,360", input: locale === "pt-BR" ? "1.280" : "1,280",
-      uncached: locale === "pt-BR" ? "1.200" : "1,200", cacheRead: "64", cacheWrite: "16", output: "80", reasoning: "8",
+      total: "1,360", input: "1,280",
+      uncached: "1,200", cacheRead: "64", cacheWrite: "16", output: "80", reasoning: "8",
       "input-price": "3", "output-price": "15", "cacheRead-price": "0.25", "cacheWrite-price": "3.75",
     });
     await app.press("attempt-2-usage");
@@ -219,7 +216,7 @@ test("local capacity limits explain the failure independently of send status in 
   for (const [locale, sendState, phase, message] of [
     ["zh-CN", "failed_before_send", "发送前失败", "本地资源、队列长度或单个事件大小已达上限，调用无法继续。"],
     ["en-US", "send_started", "Sending started, response unrecorded", "The local gateway stopped the call because it reached a resource, queue length, or event size limit."],
-    ["pt-BR", "response_received", "Resposta recebida, veja o resultado acima", "O gateway local interrompeu a chamada ao atingir um limite de recursos, de tamanho da fila ou de tamanho de evento."],
+    ["en-US", "response_received", "Response received, check the result above", "The local gateway stopped the call because it reached a resource, queue length, or event size limit."],
   ]) {
     const app = await attempts([{ ...failed, sendState, errorKind: "capacity" }], locale);
     expect(app.texts()).toContain(phase);

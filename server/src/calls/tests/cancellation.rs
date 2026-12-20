@@ -47,11 +47,13 @@ async fn database() -> (tempfile::TempDir, Config, Store) {
     let config = Config::desktop_in(directory.path().into()).unwrap();
     let mut store = Store::connect(&config.database_url).await.unwrap();
     store.pool.close().await;
-    store.pool = SqlitePoolOptions::new()
-        .max_connections(1)
-        .connect(&config.database_url)
-        .await
-        .unwrap();
+    store.replace_pool(
+        SqlitePoolOptions::new()
+            .max_connections(1)
+            .connect(&config.database_url)
+            .await
+            .unwrap(),
+    );
     (directory, config, store)
 }
 

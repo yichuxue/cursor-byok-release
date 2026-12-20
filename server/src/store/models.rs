@@ -2,6 +2,7 @@
 use std::{collections::HashSet, str::FromStr};
 
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqliteConnection, Transaction};
+use zeroize::{Zeroize, Zeroizing};
 
 use crate::{
     model::{
@@ -13,6 +14,7 @@ use crate::{
 
 use super::{
     channels::{grants, require_model_revision},
+    credentials::CredentialStore,
     now_ms,
     settings::DEFAULT_MODEL_ID_KEY,
     ChannelGrant, Store,
@@ -113,8 +115,10 @@ pub(super) const MODEL_CATALOG: &str = "WITH channels AS (
     SELECT channel_models.model_hash, COALESCE(model_configs.display_name, channel_models.model_id),
            channel_models.model_id, channels.model_type,
            CASE protocol WHEN 'openai-chat' THEN '/v1/chat/completions' WHEN 'openai-responses' THEN '/v1/responses' ELSE '' END,
-           CASE WHEN model_configs.model_type = channels.model_type AND model_configs.model_id = channel_models.model_id
-                THEN model_configs.context_window_tokens END,
+           CASE WHEN model_configs.model_type = channels.model_type
+                     AND model_configs.model_id = channel_models.model_id
+                THEN model_configs.context_window_tokens
+                ELSE channel_models.declared_context_window_tokens END,
            channel_models.sort_order, channel_models.selected,
            channels.base_url, channels.channel_id, channels.updated_at_ms,
            channel_models.selection_generation, channels.name
@@ -126,7 +130,8 @@ const CATALOG_ORDER: &str = "ORDER BY sort_order, display_name, model_hash";
 
 const GRANTED: &str = "channel_id IS NULL OR EXISTS (
     SELECT 1 FROM channel_grants
-    WHERE channel_grants.channel_id = catalog.channel_id AND status = 'enabled'
+    JOIN credentials USING(credential_ref)
+    WHERE channel_grants.channel_id = catalog.channel_id AND channel_grants.status = 'enabled'
 ) AS granted";
 
 const SUMMARY_COLUMNS: &str =
@@ -227,7 +232,10 @@ impl Store {
 
     pub(crate) async fn model_api_key(&self, binding: &ModelBinding) -> Result<String> {
         drop(self.authorize_binding(binding).await?);
-        self.credentials.read(&binding.config.credential_ref).await
+        self.credentials
+            .read(&binding.config.credential_ref)
+            .await
+            .map(|mut secret| std::mem::take(&mut *secret))
     }
 
     pub(crate) async fn authorize_discovery(
@@ -331,18 +339,20 @@ impl Store {
                     return Err(Error::Config("choose a single credential source".into()));
                 }
             }
-            Some(self.model_api_key(source).await?)
+            Some(Zeroizing::new(self.model_api_key(source).await?))
         } else {
             None
         };
-        let mut normalized = Vec::with_capacity(inputs.len());
+        let mut normalized: Vec<(_, _, ModelConfigInput)> = Vec::with_capacity(inputs.len());
         let mut hashes = HashSet::with_capacity(inputs.len());
         for input in inputs {
             let mut draft = input.clone();
             if let Some(key) = &saved_key {
                 draft.api_key.clone_from(key);
             }
-            let input = normalize_model_input(&draft)?;
+            let input = normalize_model_input(&draft);
+            draft.api_key.zeroize();
+            let input = input?;
             let hash = config_hash(&input)?;
             let duplicate = !hashes.insert(hash.clone())
                 || sqlx::query_scalar::<_, bool>(
@@ -352,95 +362,78 @@ impl Store {
                 .fetch_one(&self.pool)
                 .await?;
             if duplicate {
+                for (_, _, item) in &mut normalized {
+                    item.api_key.zeroize();
+                }
                 return Err(Error::Config("model configurations must be unique".into()));
             }
-            normalized.push((new_model_identity(), hash, input, String::new()));
+            normalized.push((new_model_identity(), hash, input));
         }
-        let mut created_refs = Vec::new();
-        for (_, _, input, reference) in &mut normalized {
-            *reference = match source {
-                Some(binding) => binding.config.credential_ref.clone(),
-                None => match self.credentials.save(&input.api_key).await {
-                    Ok(saved) => {
-                        created_refs.push(saved.clone());
-                        saved
-                    }
-                    Err(error) => {
-                        for orphan in created_refs {
-                            self.credentials.delete_best_effort(&orphan).await;
-                        }
-                        return Err(error);
-                    }
-                },
-            };
-            input.api_key.clear();
+        let now = now_ms();
+        let (guards, mut transaction) = self.channel_transaction().await?;
+        if let Some(source) = source {
+            source.check_current(&mut transaction).await?;
+            require_model_revision(
+                &mut transaction,
+                source.config.channel_id.as_deref(),
+                revision,
+            )
+            .await?;
         }
-        let result = async {
-            let now = now_ms();
-            let (guards, mut transaction) = self.channel_transaction().await?;
-            if let Some(source) = source {
-                source.check_current(&mut transaction).await?;
-                require_model_revision(
-                    &mut transaction,
-                    source.config.channel_id.as_deref(),
-                    revision,
-                )
-                .await?;
-            }
-            let mut saved = Vec::with_capacity(normalized.len());
-            for (model_id, hash, input, reference) in &normalized {
-                insert_model(&mut transaction, model_id, hash, input, reference, now).await?;
-                if let Some(channel) =
-                    source.and_then(|binding| binding.config.channel_id.as_deref())
-                {
-                    let member = sqlx::query(
-                        "INSERT INTO channel_models(model_hash, channel_id, model_id, selected, sort_order, created_at_ms)
-                         SELECT ?, channel_id, ?, 1, ?, ? FROM model_channels
-                         WHERE channel_id = ? AND name = ? AND protocol = ? AND use_full_url = ?
-                         ON CONFLICT(channel_id, model_id) DO NOTHING",
-                    )
-                    .bind(model_id)
-                    .bind(&input.model_id)
-                    .bind(input.sort_order)
-                    .bind(now)
-                    .bind(channel)
-                    .bind(&input.group_name)
-                    .bind(
-                        input
-                            .model_type
-                            .provider_type(&input.openai_endpoint)
-                            .as_str(),
-                    )
-                    .bind(input.use_full_url)
-                    .execute(&mut *transaction)
-                    .await?;
-                    if member.rows_affected() != 1 {
-                        return Err(Error::Config(
-                            "channel model must be unique within its channel".into(),
-                        ));
-                    }
+        let mut saved = Vec::with_capacity(normalized.len());
+        for (model_id, hash, input) in &mut normalized {
+            let reference = match source {
+                Some(binding) => Ok(binding.config.credential_ref.clone()),
+                None => {
+                    self.credentials
+                        .save_on(&mut transaction, &input.api_key)
+                        .await
                 }
-                saved.push(
-                    Self::binding_on(&mut transaction, model_id)
-                        .await?
-                        .ok_or(Error::ModelRevoked)?
-                        .config,
-                );
+            };
+            input.api_key.zeroize();
+            let reference = reference?;
+            insert_model(&mut transaction, model_id, hash, input, &reference, now).await?;
+            if let Some(channel) = source.and_then(|binding| binding.config.channel_id.as_deref()) {
+                let member = sqlx::query(
+                    "INSERT INTO channel_models(model_hash, channel_id, model_id, selected, sort_order, created_at_ms)
+                     SELECT ?, channel_id, ?, 1, ?, ? FROM model_channels
+                     WHERE channel_id = ? AND name = ? AND protocol = ? AND use_full_url = ?
+                     ON CONFLICT(channel_id, model_id) DO NOTHING",
+                )
+                .bind(&*model_id)
+                .bind(&input.model_id)
+                .bind(input.sort_order)
+                .bind(now)
+                .bind(channel)
+                .bind(&input.group_name)
+                .bind(
+                    input
+                        .model_type
+                        .provider_type(&input.openai_endpoint)
+                        .as_str(),
+                )
+                .bind(input.use_full_url)
+                .execute(&mut *transaction)
+                .await?;
+                if member.rows_affected() != 1 {
+                    return Err(Error::Config(
+                        "channel model must be unique within its channel".into(),
+                    ));
+                }
             }
-            if saved.is_empty() {
-                transaction.commit().await?;
-            } else {
-                self.commit_channel(guards, transaction, None).await?;
-            }
-            Ok(saved)
+            saved.push(
+                Self::binding_on(&mut transaction, model_id)
+                    .await?
+                    .ok_or(Error::ModelRevoked)?
+                    .config,
+            );
         }
-        .await;
-        if result.is_err() {
-            for orphan in created_refs {
-                self.credentials.delete_best_effort(&orphan).await;
-            }
+        if saved.is_empty() {
+            transaction.commit().await?;
+        } else {
+            self.commit_channel(guards, transaction, None).await?;
         }
-        result
+        Ok(saved)
     }
 
     pub async fn update_model(
@@ -460,80 +453,77 @@ impl Store {
             current.require_scope(&draft)?;
             draft.api_key = self.model_api_key(&current).await?;
         }
-        let mut input = normalize_model_input(&draft)?;
+        let input = normalize_model_input(&draft);
+        draft.api_key.zeroize();
+        let mut input = input?;
         let next_hash = config_hash(&input)?;
         let same_key = retain
             || (current.config.channel_id.is_some()
                 && current.require_scope(&input).is_ok()
-                && self
-                    .model_api_key(&current)
-                    .await
-                    .is_ok_and(|key| key == input.api_key));
-        let (reference, created_ref) = if same_key {
-            (current.config.credential_ref.clone(), None)
+                && self.model_api_key(&current).await.is_ok_and(|mut key| {
+                    let matches = key == input.api_key;
+                    key.zeroize();
+                    matches
+                }));
+        let now = now_ms();
+        let (guards, mut transaction) = self.channel_transaction().await?;
+        current.check_current(&mut transaction).await?;
+        require_model_revision(
+            &mut transaction,
+            current.config.channel_id.as_deref(),
+            revision,
+        )
+        .await?;
+        let reference = if same_key {
+            Ok(current.config.credential_ref.clone())
         } else {
-            let saved = self.credentials.save(&input.api_key).await?;
-            (saved.clone(), Some(saved))
+            self.credentials
+                .save_on(&mut transaction, &input.api_key)
+                .await
         };
-        input.api_key.clear();
-        let result = async {
-            let now = now_ms();
-            let (guards, mut transaction) = self.channel_transaction().await?;
-            current.check_current(&mut transaction).await?;
-            require_model_revision(
+        input.api_key.zeroize();
+        let reference = reference?;
+        let mut cancel_channel = None;
+        if let Some(channel_id) = &current.config.channel_id {
+            let identity_hash = format!("{next_hash}:{current_hash}");
+            cancel_channel = update_channel_model(
                 &mut transaction,
-                current.config.channel_id.as_deref(),
-                revision,
+                &self.credentials,
+                &current.config,
+                channel_id,
+                &identity_hash,
+                &input,
+                &reference,
+                now,
             )
             .await?;
-            let mut cancel_channel = None;
-            if let Some(channel_id) = &current.config.channel_id {
-                let identity_hash = format!("{next_hash}:{current_hash}");
-                cancel_channel = update_channel_model(
-                    &mut transaction,
-                    &current.config,
-                    channel_id,
-                    &identity_hash,
-                    &input,
-                    &reference,
-                    now,
-                )
-                .await?;
-            } else {
-                let duplicate: bool = sqlx::query_scalar(
-                    "SELECT EXISTS(SELECT 1 FROM model_configs WHERE config_hash = ? AND model_hash != ?)",
-                )
-                .bind(&next_hash)
-                .bind(current_hash)
-                .fetch_one(&mut *transaction)
-                .await?;
-                if duplicate {
-                    return Err(Error::Config("model configurations must be unique".into()));
-                }
-                update_model_config(
-                    &mut transaction,
-                    current_hash,
-                    &next_hash,
-                    &input,
-                    &reference,
-                    now,
-                )
-                .await?;
+        } else {
+            let duplicate: bool = sqlx::query_scalar(
+                "SELECT EXISTS(SELECT 1 FROM model_configs WHERE config_hash = ? AND model_hash != ?)",
+            )
+            .bind(&next_hash)
+            .bind(current_hash)
+            .fetch_one(&mut *transaction)
+            .await?;
+            if duplicate {
+                return Err(Error::Config("model configurations must be unique".into()));
             }
-            let updated = Self::binding_on(&mut transaction, current_hash)
-                .await?
-                .ok_or(Error::ModelRevoked)?;
-            self.commit_channel(guards, transaction, cancel_channel)
-                .await?;
-            Ok(updated.config)
+            update_model_config(
+                &mut transaction,
+                current_hash,
+                &next_hash,
+                &input,
+                &reference,
+                now,
+            )
+            .await?;
         }
-        .await;
-        if result.is_err() {
-            if let Some(orphan) = created_ref {
-                self.credentials.delete_best_effort(&orphan).await;
-            }
-        }
-        result
+        let updated = Self::binding_on(&mut transaction, current_hash)
+            .await?
+            .ok_or(Error::ModelRevoked)?;
+        self.commit_channel(guards, transaction, cancel_channel)
+            .await?;
+        Ok(updated.config)
     }
 
     pub async fn delete_model(&self, hash: &str, revision: Option<&str>) -> Result<()> {
@@ -552,6 +542,18 @@ impl Store {
             revision,
         )
         .await?;
+        let mut candidate_refs = Vec::new();
+        if let Some(model_ref) = sqlx::query_scalar::<_, String>(
+            "SELECT credential_ref FROM model_configs WHERE model_hash = ?",
+        )
+        .bind(hash)
+        .fetch_optional(&mut *transaction)
+        .await?
+        {
+            if !model_ref.is_empty() {
+                candidate_refs.push(model_ref);
+            }
+        }
         if channel.is_some() {
             sqlx::query("DELETE FROM channel_models WHERE model_hash = ?")
                 .bind(hash)
@@ -574,6 +576,13 @@ impl Store {
             .fetch_one(&mut *transaction)
             .await?;
             if empty {
+                let grant_refs: Vec<String> = sqlx::query_scalar(
+                    "SELECT DISTINCT credential_ref FROM channel_grants WHERE channel_id = ?",
+                )
+                .bind(&channel_id)
+                .fetch_all(&mut *transaction)
+                .await?;
+                candidate_refs.extend(grant_refs);
                 sqlx::query("DELETE FROM model_channels WHERE channel_id = ?")
                     .bind(&channel_id)
                     .execute(&mut *transaction)
@@ -581,15 +590,14 @@ impl Store {
                 cancel_channel = Some(channel_id);
             }
         }
-        sqlx::query(
-            "UPDATE service_settings SET value_json = 'null', updated_at_ms = ?
-             WHERE setting_key = ? AND value_json = ?",
-        )
-        .bind(now_ms())
-        .bind(DEFAULT_MODEL_ID_KEY)
-        .bind(serde_json::to_string(hash)?)
-        .execute(&mut *transaction)
-        .await?;
+        candidate_refs.sort();
+        candidate_refs.dedup();
+        for old_ref in candidate_refs {
+            self.credentials
+                .delete_if_unreferenced_on(&mut transaction, &old_ref)
+                .await?;
+        }
+        super::channels::selection::reconcile_default_model(&mut transaction, now_ms()).await?;
         self.commit_channel(guards, transaction, cancel_channel)
             .await
     }
@@ -662,8 +670,10 @@ impl Store {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn update_channel_model(
     transaction: &mut Transaction<'_, Sqlite>,
+    credentials: &CredentialStore,
     current: &ModelConfig,
     channel_id: &str,
     next_hash: &str,
@@ -718,7 +728,7 @@ async fn update_channel_model(
         .bind(now)
         .execute(&mut **transaction)
         .await?;
-        grants::replace(transaction, &new_channel_id, reference).await?;
+        grants::replace(transaction, credentials, &new_channel_id, reference).await?;
         sqlx::query(
             "UPDATE channel_models SET channel_id = ?, model_id = ?, sort_order = ?
              WHERE model_hash = ?",
@@ -731,7 +741,7 @@ async fn update_channel_model(
         .await?;
     } else {
         if current.credential_ref != reference {
-            grants::replace(transaction, channel_id, reference).await?;
+            grants::replace(transaction, credentials, channel_id, reference).await?;
             cancel_channel = Some(channel_id.to_owned());
         }
         sqlx::query(
@@ -907,7 +917,7 @@ pub(super) fn model_from_row(row: sqlx::sqlite::SqliteRow) -> Result<ModelConfig
     })
 }
 
-fn optional_u64(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Option<u64>> {
+pub(super) fn optional_u64(row: &sqlx::sqlite::SqliteRow, column: &str) -> Result<Option<u64>> {
     row.try_get::<Option<i64>, _>(column)?
         .map(|value| {
             u64::try_from(value).map_err(|_| Error::Config(format!("{column} cannot be negative")))
@@ -1043,6 +1053,7 @@ mod tests {
                 .read(&updated.credential_ref)
                 .await
                 .unwrap()
+                .as_str()
                 == "rotated-key"
         );
         assert_eq!(updated.display_name, "Renamed");
@@ -1076,6 +1087,7 @@ mod tests {
 
         store.delete_model(&model.model_hash, None).await.unwrap();
         assert_eq!(store.default_model_id().await.unwrap(), None);
+        assert_eq!(store.credentials.count().await, 0);
     }
 
     #[tokio::test]
@@ -1150,6 +1162,7 @@ mod tests {
                 .read(&sibling.credential_ref)
                 .await
                 .unwrap()
+                .as_str()
                 == "shared-key"
         );
         assert_eq!(store.models().await.unwrap().len(), 2);
@@ -1206,7 +1219,15 @@ mod tests {
         let first = store.model(&first_id).await.unwrap().unwrap();
         let second = store.model(&second_id).await.unwrap().unwrap();
         assert_eq!(first.base_url, "https://other.example/v1");
-        assert!(store.credentials.read(&first.credential_ref).await.unwrap() == "other-key");
+        assert!(
+            store
+                .credentials
+                .read(&first.credential_ref)
+                .await
+                .unwrap()
+                .as_str()
+                == "other-key"
+        );
         assert_eq!(second.base_url, "https://example.com/v1");
         assert!(
             store
@@ -1214,6 +1235,7 @@ mod tests {
                 .read(&second.credential_ref)
                 .await
                 .unwrap()
+                .as_str()
                 == "shared-key"
         );
         let (channels, _) = store.channel_catalog().await.unwrap();
@@ -1288,5 +1310,6 @@ mod tests {
         assert_eq!(store.default_model_id().await.unwrap(), None);
         assert!(store.model(&model.model_hash).await.unwrap().is_none());
         assert!(store.channel_catalog().await.unwrap().0.is_empty());
+        assert_eq!(store.credentials.count().await, 0);
     }
 }

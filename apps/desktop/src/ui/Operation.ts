@@ -1,4 +1,4 @@
-import { cleanup, signal } from "nsh";
+import { batch, cleanup, signal } from "nsh";
 
 export function createOperation<Input, Output>(
   perform: (input: Input) => Promise<Output>,
@@ -17,20 +17,26 @@ export function createOperation<Input, Output>(
   async function start(input: Input) {
     if (!active || running()) return;
     const operation = ++generation;
-    result.set(undefined);
-    cancelling.set(false);
-    cancelFailed.set(false);
-    status.set("running");
+    batch(() => {
+      result.set(undefined);
+      cancelling.set(false);
+      cancelFailed.set(false);
+      status.set("running");
+    });
     try {
       const output = await perform(input);
       if (!active || generation !== operation) return;
-      cancelFailed.set(false);
-      result.set(output);
-      status.set(isCancelled(output) ? "cancelled" : "completed");
+      batch(() => {
+        cancelFailed.set(false);
+        result.set(output);
+        status.set(isCancelled(output) ? "cancelled" : "completed");
+      });
     } catch {
       if (active && generation === operation) {
-        cancelFailed.set(false);
-        status.set("failed");
+        batch(() => {
+          cancelFailed.set(false);
+          status.set("failed");
+        });
       }
     } finally {
       if (active && generation === operation) cancelling.set(false);

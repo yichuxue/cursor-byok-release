@@ -35,6 +35,7 @@ const OUTBOUND_TCP_KEEPALIVE: Duration = Duration::from_secs(30);
 /// Drop stale pooled connections sooner; a long-lived pool otherwise reuses a
 /// connection the local proxy closed while the machine was suspended.
 const OUTBOUND_POOL_IDLE_TIMEOUT: Duration = Duration::from_secs(30);
+const PROVIDER_USER_AGENT: &str = concat!("cursor-byok/", env!("CARGO_PKG_VERSION"));
 
 #[derive(Clone)]
 pub struct NetworkClients {
@@ -148,6 +149,7 @@ impl NetworkClients {
             ClientKind::Default => builder,
             ClientKind::Cursor => builder.redirect(reqwest::redirect::Policy::none()),
             ClientKind::Provider(timeout) => builder
+                .user_agent(PROVIDER_USER_AGENT)
                 .retry(reqwest::retry::never())
                 .timeout(timeout)
                 .redirect(reqwest::redirect::Policy::none()),

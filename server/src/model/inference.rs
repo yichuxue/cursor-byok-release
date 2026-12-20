@@ -24,5 +24,7 @@ pub struct ModelInvocation {
     pub provider_call_index: u64,
     #[serde(skip)]
     pub selection_reason: Option<SelectionReason>,
+    #[serde(skip)]
+    pub client_user_agent: Option<String>,
     pub request: ModelRequest,
 }

@@ -9,8 +9,7 @@ use crate::{
     network::NetworkClients,
     provider::ProviderRouter,
     store::{
-        CommitSettings, Credentials, ModelLimits, ModelPricing, TabMode, TabSettings,
-        TokenPricingSettings,
+        CommitSettings, ModelLimits, ModelPricing, TabMode, TabSettings, TokenPricingSettings,
     },
     Config,
 };
@@ -452,14 +451,9 @@ async fn cursor_restart_and_disable_drain_in_flight_commit_before_returning() {
         let (url, server) = serve(supplier(capture, CommitEnd::Shutdown)).await;
         let directory = tempfile::tempdir().unwrap();
         let (events, _changes) = tokio::sync::watch::channel(());
-        let gateway = DesktopGateway::open_with_credentials(
-            directory.path(),
-            "test".into(),
-            events,
-            Credentials::fixture(),
-        )
-        .await
-        .unwrap();
+        let gateway = DesktopGateway::open(directory.path(), "test".into(), events)
+            .await
+            .unwrap();
         let control = gateway.control();
         configure_commit(control, &url).await;
         let router = gateway.cursor_router();

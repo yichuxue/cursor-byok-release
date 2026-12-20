@@ -3,25 +3,21 @@ import { cleanup, effect, Image, resource, signal, Text, token, View } from "nsh
 import { Button, Tab, Tabs, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import refreshIcon from "../../assets/mdi/refresh.svg";
-import { createCallExport } from "../screens/CallExport";
+import { bindCallExportToast, createCallExport } from "../screens/CallExport";
 import type { MetricKey } from "../screens/CallMetric";
 import { CallFilters, Calls, type CallStatus, createCallView } from "../screens/Calls";
 import { modelSetup } from "../screens/ChannelAccess";
 import type { SaveChannel } from "../screens/ChannelForm";
-import type { CommitActions } from "../screens/CommitSettings";
-import { createDiagnostics } from "../screens/Diagnostics";
 import type { ExternalApiActions, ExternalApiChange } from "../screens/ExternalApi";
 import type { GlobalPricingActions } from "../screens/GlobalPricing";
 import type { LimitsActions } from "../screens/ModelLimitsForm";
-import { createModelFilters, createModelView, ModelActions, Models } from "../screens/Models";
-import { type ModelTestKind, type ModelTestState, type ModelTesting, nextStep } from "../screens/ModelTest";
+import { createModelFilters, createModelView, ModelActions, Models, type ModelTesting, type ModelTestOutcome } from "../screens/Models";
 import { ModelTestDetails } from "../screens/ModelTestDetails";
 import { Overview } from "../screens/Overview";
 import { type DatedScope, type RangeFilter, RangeSelector } from "../screens/Range";
-import type { RecordingActions } from "../screens/Recording";
 import { Settings } from "../screens/Settings";
-import { createStoragePreview } from "../screens/Storage";
 import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
+import { createToastController, DEFAULT_TOAST_TIMEOUT, ToastContext, ToastViewport } from "../ui/Toast";
 import type { DesktopGateway } from "./Application";
 import { StatusBar } from "./StatusBar";
 
@@ -74,31 +70,40 @@ function Header(props: {
 }
 
 let overviewSequence = 0;
+const TEST_CONCURRENCY = 6;
 
 export function createDesktopState(
   gateway: DesktopGateway,
   visible: () => boolean,
 ) {
+  const toast = createToastController(visible);
   const startup = resource(() => gateway.start());
   const subscribed = signal(false);
   const cursorAppState = signal("unknown");
   const callView = createCallView();
   const modelFilters = createModelFilters();
   const exporting = createCallExport(gateway);
-  const diagnostics = createDiagnostics(gateway);
-  const storage = createStoragePreview(gateway);
+  bindCallExportToast(exporting, toast);
   const range = signal<RangeFilter>({ preset: "month" });
   const dirty = signal(false);
   const snapshot = resource<boolean, Snapshot>(subscribed, () => gateway.snapshot());
-  const test = signal<ModelTestState>();
-  const cancelling = signal(false);
+  const activeTests = signal<ReadonlyMap<string, { stopping: boolean }>>(new Map());
+  const batchRunning = signal(false);
+  const batchStopping = signal(false);
+  const testProgress = signal({ done: 0, total: 0 });
+  const testResults = signal<ReadonlyMap<string, ModelTestOutcome>>(new Map());
+  const testRunning = () => activeTests().size > 0 || batchRunning();
   const writing = signal(false);
-  const busy = () => writing() || cancelling() || test()?.status === "testing" || test()?.status === "stopping";
+  const busy = () => writing() || testRunning();
   const writeError = signal<CredentialIssue | "nav.error">();
   const disableFailed = signal(false);
   const confirmingDisable = signal(false);
   const caRequired = signal(0);
   let rejectedCaSnapshot: Snapshot | undefined;
+  let batchCancelled = false;
+  let singleNeedsRefresh = false;
+  let stopInFlight: Promise<void> | undefined;
+  const cancelledIds = new Set<string>();
   const loading = () => startup.loading() || snapshot.loading();
   const loadFailed = () => startup.state() === "errored" || snapshot.state() === "errored";
   const gatewayError = () => loadFailed()
@@ -107,7 +112,14 @@ export function createDesktopState(
   const blocked = () => !subscribed() || busy() || loading() || loadFailed();
   const cursorBusy = () => snapshot()?.cursorEnabled ? writing() || confirmingDisable() : blocked();
   let active = true;
-  cleanup(() => { active = false; });
+  cleanup(() => {
+    active = false;
+    if (testRunning()) {
+      batchCancelled = true;
+      for (const id of activeTests().keys()) cancelledIds.add(id);
+      void gateway.cancelTest().catch(() => {});
+    }
+  });
 
   function invalidate() {
     if (active && subscribed()) dirty.set(true);
@@ -115,9 +127,9 @@ export function createDesktopState(
 
   const changingApi = signal<ExternalApiChange>();
   const externalUnavailable = () => !active || !visible() || !subscribed() || startup.state() !== "ready"
-    || snapshot.state() !== "ready" || dirty() || !!changingApi();
-  const externalBlocked = () => externalUnavailable() || busy();
-  const externalStopBlocked = () => externalUnavailable() || writing();
+    || snapshot.state() !== "ready" || !!changingApi();
+  const externalBlocked = () => externalUnavailable() || dirty() || busy();
+  const externalStopBlocked = () => externalUnavailable() || (dirty() && !testRunning()) || writing();
   async function changeExternalApi(change: ExternalApiChange, blocked: boolean, operation: () => Promise<boolean>) {
     if (blocked) return false;
     changingApi.set(change);
@@ -125,7 +137,12 @@ export function createDesktopState(
       return await operation();
     } finally {
       if (active) {
-        invalidate();
+        if (subscribed() && !writing() && !snapshot.loading()) {
+          dirty.set(false);
+          snapshot.refetch();
+        } else {
+          invalidate();
+        }
         changingApi.set(undefined);
       }
     }
@@ -146,17 +163,9 @@ export function createDesktopState(
 
   const callAttempts = (id: string) => gateway.callAttempts(id);
   const callPage = (query: CallQuery) => gateway.callPage(query);
-  const commitSettings: CommitActions = {
-    load: () => gateway.commitSettings(),
-    save: (draft, dialogOpen) => run(() => gateway.setCommitSettings(draft), { blocked: blocked(), handlesError: dialogOpen }),
-  };
   const globalPricing: GlobalPricingActions = {
     load: () => gateway.globalPricing(),
     save: (value, dialogOpen) => run(() => gateway.setGlobalPricing(value), { blocked: blocked(), handlesError: dialogOpen }),
-  };
-  const recording: RecordingActions = {
-    load: () => gateway.detailedLogging(),
-    disable: dialogOpen => run(() => gateway.disableDetailedLogging(), { blocked: blocked(), handlesError: dialogOpen }),
   };
 
   effect(() => {
@@ -176,7 +185,11 @@ export function createDesktopState(
   });
 
   effect(() => {
-    if (!dirty() || !subscribed() || writing() || snapshot.loading()) return;
+    if (!visible() && batchRunning()) void stopAllTests();
+  });
+
+  effect(() => {
+    if (!dirty() || !subscribed() || writing() || testRunning() || snapshot.loading()) return;
     dirty.set(false);
     snapshot.refetch();
   });
@@ -194,7 +207,7 @@ export function createDesktopState(
   });
 
   function refresh() {
-    if (!active || !visible() || writing() || loading()) return;
+    if (!active || !visible() || writing() || testRunning() || loading()) return;
     writeError.set(undefined);
     if (startup.state() === "errored") startup.refetch();
     else invalidate();
@@ -225,6 +238,8 @@ export function createDesktopState(
     }
   }
 
+  const channelApiKey = (id: string) => gateway.channelApiKey(id);
+
   async function discoverChannel(draft: ChannelDraft) {
     try {
       return await gateway.discoverChannel(draft);
@@ -234,45 +249,84 @@ export function createDesktopState(
     }
   }
 
-  const saveChannel: SaveChannel = async (draft, models, handlesError) => {
-    const tested = snapshot()?.models.find(row => row.id === test()?.id);
-    const saved = await run(() => gateway.saveChannel(draft, models), {
+  function channelModelIds(channelId: string) {
+    const ids = new Set<string>();
+    const data = snapshot();
+    if (!data) return ids;
+    for (const model of data.models) {
+      if (model.channelId === channelId) ids.add(model.id);
+    }
+    const existing = data.channels.find(channel => channel.id === channelId);
+    for (const model of existing?.models ?? []) ids.add(model.id);
+    return ids;
+  }
+
+  const saveChannel: SaveChannel = async (draft, models, declaredContexts, handlesError) => {
+    const affectedIds = draft.id ? channelModelIds(draft.id) : undefined;
+    const saved = await run(() => gateway.saveChannel(draft, models, declaredContexts), {
       handlesError: issue => {
         if (draft.id) invalidate();
         return handlesError(issue);
       },
     });
-    if (active && saved && draft.id && tested?.channelId === draft.id) test.set(undefined);
+    if (active && saved) {
+      if (draft.id && affectedIds) {
+        for (const id of channelModelIds(draft.id)) affectedIds.add(id);
+        if (affectedIds.size > 0) {
+          testResults.update(previous => {
+            let changed = false;
+            const next = new Map(previous);
+            for (const id of affectedIds) {
+              if (next.delete(id)) changed = true;
+            }
+            return changed ? next : previous;
+          });
+        }
+      }
+      if (snapshot()?.cursorEnabled) {
+        toast.show({
+          id: "channel-saved",
+          testID: "channel-saved-toast",
+          tone: "success",
+          message: () => t("channels.savedCursorRefresh"),
+          timeout: DEFAULT_TOAST_TIMEOUT,
+        });
+      }
+    }
     return saved;
   };
   const pricing = {
     load: (id: string) => gateway.modelPricing(id),
     save: (id: string, value: ModelPricing, dialogOpen: () => boolean) =>
-      run(() => gateway.setModelPricing(id, value), { handlesError: dialogOpen }),
+      run(() => gateway.setModelPricing(id, value), { blocked: blocked() || dirty(), handlesError: dialogOpen }),
   };
   const limits: LimitsActions = {
     load: (id, version) => gateway.modelLimits(id, version),
-    save: (id, version, value, dialogOpen) => run(() => gateway.setModelLimits(id, version, value), {
-      blocked: blocked() || dirty(), rethrow: true,
-      handlesError: () => {
-        invalidate();
-        return dialogOpen();
-      },
-    }),
+    save: async (id, version, value, dialogOpen) => {
+      const saved = await run(() => gateway.setModelLimits(id, version, value), {
+        blocked: blocked() || dirty(), rethrow: true,
+        handlesError: () => {
+          invalidate();
+          return dialogOpen();
+        },
+      });
+      if (active && saved) clearTestOutcome(id);
+      return saved;
+    },
   };
   const initializeCa = () => {
     void run(() => gateway.initializeCa(), { blocked: blocked() });
   };
-  const setDefault = (id: string) => run(() => gateway.setDefault(id));
-  const clearDefault = () => run(() => gateway.clearDefault(), { blocked: blocked() });
-  const reorderModels = (previous: string[], ordered: string[], dialogOpen: () => boolean) =>
-    run(() => gateway.reorderModels(previous, ordered), { blocked: blocked(), handlesError: dialogOpen });
-  async function setModelsEnabled(ids: string[], enabled: boolean, dialogOpen: () => boolean) {
-    const saved = await run(() => gateway.setModelsEnabled(ids, enabled), { blocked: blocked(), handlesError: dialogOpen });
-    const tested = test();
-    if (active && saved && tested && ids.includes(tested.id)) test.set(undefined);
-    return saved;
-  }
+  const setDefault = (id: string) => run(() => gateway.setDefault(id), { blocked: blocked() });
+  const setDefaultContextWindow = (preset: string) => {
+    void run(() => gateway.setDefaultContextWindow(preset), {
+      blocked: blocked(),
+      handlesError: () => {
+        invalidate();
+        return false;
+      },
+    });
+  };
 
   async function saveCursorEnabled(enabled: boolean): Promise<"saved" | "ca_required" | "failed"> {
     if (!active || !subscribed() || cursorBusy()) return "failed";
@@ -312,53 +366,277 @@ export function createDesktopState(
 
   function firstUse() {
     const data = snapshot();
-    return !!data && !test() && data.callCount === 0 && data.traceCount === 0;
+    return !!data && !testRunning() && data.callCount === 0 && data.traceCount === 0;
   }
 
-  async function testModel(model: ModelRow, requireDefault: boolean, kind: ModelTestKind) {
-    if (!active || blocked() || dirty()) return;
-    const { id, testVersion } = model;
-    if (!testVersion || !model.origin || !snapshot()?.models.some(row =>
-      row.id === id && row.testVersion === testVersion && (!requireDefault || row.isDefault))) return;
-    writeError.set(undefined);
-    const target = { id, testVersion, kind, firstUse: firstUse() || !!test()?.firstUse };
-    test.set({ ...target, status: "testing" });
+  function setTestOutcome(id: string, outcome: ModelTestOutcome) {
+    testResults.update(previous => {
+      const next = new Map(previous);
+      next.set(id, outcome);
+      return next;
+    });
+  }
+
+  function clearTestOutcome(id: string) {
+    if (!testResults().has(id)) return;
+    testResults.update(previous => {
+      const next = new Map(previous);
+      next.delete(id);
+      return next;
+    });
+  }
+
+  function desktopErrorMessage() {
+    const messages = [];
+    const problem = gatewayError();
+    if (problem) messages.push(t(problem));
+    if (disableFailed()) messages.push(t("settings.disableUnsaved"));
+    return messages.join(" ");
+  }
+
+  effect(() => {
+    const problem = gatewayError();
+    const retryable = disableFailed();
+    const persistent = loadFailed() || retryable;
+    if (!problem && !retryable) {
+      toast.clear("desktop-error");
+      return;
+    }
+    toast.show({
+      id: "desktop-error",
+      testID: "desktop-error",
+      tone: "error",
+      message: desktopErrorMessage,
+      timeout: persistent ? null : DEFAULT_TOAST_TIMEOUT,
+      action: retryable ? {
+        testID: "cursor-retry-disable",
+        label: () => t("settings.retryDisable"),
+        accessibilityLabel: () => t("settings.retryDisable"),
+        disabled: cursorBusy,
+        onPress: retryDisable,
+      } : undefined,
+      onDismiss: () => {
+        if (!loadFailed() && !disableFailed()) writeError.set(undefined);
+      },
+    });
+  });
+
+  function dismissWriteError(issue: CredentialIssue) {
+    if (writeError() === issue) writeError.set(undefined);
+  }
+
+  function setActiveTest(id: string, state: { stopping: boolean } | null) {
+    activeTests.update(previous => {
+      const next = new Map(previous);
+      if (state) next.set(id, state);
+      else next.delete(id);
+      return next;
+    });
+  }
+
+  function validTestTarget(model: ModelRow) {
+    const data = snapshot();
+    if (!data || !model.testVersion || !model.origin) return false;
+    if (!data.models.some(row => row.id === model.id && row.testVersion === model.testVersion)) return false;
+    const channel = data.channels.find(item => item.id === model.channelId);
+    return !channel || channel.hasEnabledGrant;
+  }
+
+  async function executeModelTest(model: ModelRow, batch: boolean): Promise<ModelTestOutcome["status"]> {
+    cancelledIds.delete(model.id);
+    setActiveTest(model.id, { stopping: false });
+    setTestOutcome(model.id, { status: "testing", testVersion: model.testVersion });
+    let status: ModelTestOutcome["status"] = "failed";
     try {
-      const receipt = await gateway.testModel(model, requireDefault, kind);
-      if (!active) return;
-      const status = receipt.status === "ok" || receipt.status === "cancelled" ? receipt.status : "failed";
-      test.set({ ...target, status, issue: credentialIssue(receipt.issue), receipt: receipt.callId.trim() ? receipt : undefined });
-      if (status === "failed") invalidate();
+      const receipt = await gateway.testModel(model);
+      if (!active) return "cancelled";
+      status = receipt.status === "ok" || receipt.status === "cancelled" ? receipt.status : "failed";
+      const issue = credentialIssue(receipt.issue);
+      if (status === "failed" && issue) writeError.set(issue);
+      setTestOutcome(model.id, {
+        status,
+        testVersion: model.testVersion,
+        durationMs: receipt.metrics?.durationMs,
+        receipt: receipt.callId.trim() ? receipt : undefined,
+        issue,
+      });
     } catch (error) {
+      if (!active) return "cancelled";
+      status = cancelledIds.has(model.id) ? "cancelled" : "failed";
+      const issue = credentialIssue(error);
+      if (status === "failed" && issue) writeError.set(issue);
+      setTestOutcome(model.id, {
+        status,
+        testVersion: model.testVersion,
+        issue,
+      });
+    } finally {
+      cancelledIds.delete(model.id);
+      if (!batch && status === "failed") singleNeedsRefresh = true;
       if (active) {
-        test.set({ ...target, status: "failed", issue: credentialIssue(error) });
+        setActiveTest(model.id, null);
+        if (!batch && activeTests().size === 0 && singleNeedsRefresh) {
+          singleNeedsRefresh = false;
+          if (!dirty()) invalidate();
+        }
+      }
+    }
+    return status;
+  }
+
+  function canTestModel(id: string) {
+    return active && subscribed() && !writing() && !loading() && !loadFailed()
+      && !batchRunning() && !activeTests().has(id);
+  }
+
+  function startSingleTest(model: ModelRow) {
+    if (!canTestModel(model.id)) return;
+    if (dirty() && activeTests().size === 0) return;
+    if (!validTestTarget(model)) return;
+    writeError.set(undefined);
+    void executeModelTest(model, false);
+  }
+
+  async function startBatchTests(models: ModelRow[]) {
+    if (!active || blocked() || dirty()) return;
+    const targets = models.filter(validTestTarget);
+    if (targets.length === 0) return;
+    writeError.set(undefined);
+    batchCancelled = false;
+    batchRunning.set(true);
+    batchStopping.set(false);
+    testProgress.set({ done: 0, total: targets.length });
+    testResults.update(previous => {
+      const next = new Map(previous);
+      for (const model of targets) {
+        next.set(model.id, { status: "queued", testVersion: model.testVersion });
+      }
+      return next;
+    });
+    let cursor = 0;
+    let done = 0;
+    let total = targets.length;
+    async function worker() {
+      while (active) {
+        while (stopInFlight) await stopInFlight;
+        if (!active) return;
+        const index = cursor++;
+        if (index >= targets.length) return;
+        const model = targets[index];
+        if (batchCancelled) {
+          setTestOutcome(model.id, { status: "cancelled", testVersion: model.testVersion });
+          continue;
+        }
+        const status = await executeModelTest(model, true);
+        if (!active) return;
+        while (stopInFlight) await stopInFlight;
+        if (!active) return;
+        if (status !== "cancelled") {
+          done++;
+          testProgress.set({ done, total });
+        } else if (!batchCancelled) {
+          total = Math.max(done, total - 1);
+          testProgress.set({ done, total });
+        }
+      }
+    }
+    try {
+      const concurrency = Math.min(TEST_CONCURRENCY, targets.length);
+      await Promise.all(Array.from({ length: concurrency }, worker));
+    } finally {
+      if (active) {
+        batchRunning.set(false);
+        batchStopping.set(false);
         invalidate();
       }
     }
   }
 
-  async function cancelTest() {
-    const current = test();
-    if (!active || current?.status !== "testing" || cancelling()) return;
-    cancelling.set(true);
-    writeError.set(undefined);
-    test.set({ ...current, status: "stopping" });
+  async function stopOneTest(id: string) {
+    const current = activeTests().get(id);
+    if (!active || !current || current.stopping) return;
+    cancelledIds.add(id);
+    setActiveTest(id, { stopping: true });
+    try {
+      await gateway.cancelTest(id);
+    } catch {
+      if (active && activeTests().get(id)?.stopping) {
+        cancelledIds.delete(id);
+        setActiveTest(id, { stopping: false });
+        writeError.set("nav.error");
+      }
+    }
+  }
+
+  async function stopAllTests() {
+    if (!active || !testRunning() || batchStopping()) return;
+    batchStopping.set(true);
+    const markedIds: string[] = [];
+    activeTests.update(previous => {
+      const next = new Map(previous);
+      for (const [id, state] of next) {
+        if (!state.stopping) {
+          markedIds.push(id);
+          cancelledIds.add(id);
+          next.set(id, { stopping: true });
+        }
+      }
+      return next;
+    });
+    let releaseStop!: () => void;
+    const gate = new Promise<void>(resolve => { releaseStop = resolve; });
+    stopInFlight = gate;
     try {
       await gateway.cancelTest();
+      if (!active) return;
+      batchCancelled = true;
+      testResults.update(previous => {
+        let changed = false;
+        const next = new Map(previous);
+        for (const [id, outcome] of next) {
+          if (outcome.status === "queued") {
+            next.set(id, { status: "cancelled", testVersion: outcome.testVersion });
+            changed = true;
+          }
+        }
+        return changed ? next : previous;
+      });
+      if (!batchRunning()) batchStopping.set(false);
     } catch {
-      if (active && test()?.status === "stopping") {
-        test.set(current);
+      if (active && batchStopping()) {
+        batchStopping.set(false);
+        activeTests.update(previous => {
+          const next = new Map(previous);
+          for (const id of markedIds) {
+            if (next.get(id)?.stopping) {
+              cancelledIds.delete(id);
+              next.set(id, { stopping: false });
+            }
+          }
+          return next;
+        });
         writeError.set("nav.error");
       }
     } finally {
-      if (active) cancelling.set(false);
+      if (stopInFlight === gate) stopInFlight = undefined;
+      releaseStop();
     }
   }
 
   const testing: ModelTesting = {
-    firstUse, nextStep: () => nextStep(snapshot(), test()),
-    current: test, blocked, start: testModel, stop: cancelTest,
-    dismiss: () => { if (!busy()) test.set(undefined); },
+    firstUse,
+    blocked,
+    batchRunning,
+    isRunning: id => activeTests().has(id),
+    isStopping: id => activeTests().get(id)?.stopping ?? false,
+    canTest: canTestModel,
+    stopping: batchStopping,
+    progress: testProgress,
+    results: testResults,
+    startSingle: startSingleTest,
+    startBatch: models => { void startBatchTests(models); },
+    stopOne: id => { void stopOneTest(id); },
+    stop: () => { void stopAllTests(); },
   };
   async function overview(start: number, end: number, models: string[], signal: AbortSignal) {
     signal.throwIfAborted();
@@ -372,20 +650,20 @@ export function createDesktopState(
     }
   }
 
-  const upgradeBackups = () => gateway.upgradeBackups();
   return {
-    visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
-    diagnostics, storage, upgradeBackups, recording, externalApi, commitSettings,
-    writing, cursorBusy, cursorAppState, gatewayError, loading, loadFailed, refresh, discoverChannel,
-    saveChannel, pricing, limits, globalPricing, initializeCa, caRequired, setDefault, clearDefault, reorderModels,
-    setModelsEnabled, setCursorEnabled, disableFailed, retryDisable, testing,
+    toast, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
+    externalApi,
+    writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
+    channelApiKey, discoverChannel, saveChannel, pricing, limits, globalPricing, initializeCa, caRequired,
+    setDefault, setDefaultContextWindow, setCursorEnabled, testing,
   };
 }
 
 export function Desktop(props: { state: ReturnType<typeof createDesktopState> }) {
   const {
-    snapshot, writing, gatewayError, loading, loadFailed, refresh, discoverChannel, saveChannel, setDefault,
-    setCursorEnabled, testing, range, callView, disableFailed, retryDisable, cursorBusy, caRequired, initializeCa,
+    toast, snapshot, writing, testRunning, loading, loadFailed, refresh, dismissWriteError,
+    channelApiKey, discoverChannel, saveChannel, setDefault, setDefaultContextWindow,
+    setCursorEnabled, testing, range, callView, cursorBusy, caRequired, initializeCa,
   } = props.state;
   const page = signal<Page>(pages[0]);
   const displayedRange = signal<DatedScope>();
@@ -394,12 +672,14 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
     callView.reset(status, scope, filters);
     page.set(pages[1]);
   }
-  const showTests = (id: string) => showCalls("all", { modelIds: [id] }, { source: "model_test" });
-  const testDetails = signal<{ receipt: ModelTestReceipt; kind: ModelTestKind }>();
-  function showTestDetails(receipt: ModelTestReceipt) {
-    const current = testing.current();
-    if (current?.receipt === receipt) testDetails.set({ receipt, kind: current.kind });
-  }
+  const testDetails = signal<ModelTestReceipt>();
+  effect(() => {
+    const receipt = testDetails();
+    if (receipt?.status === "failed") {
+      const issue = credentialIssue(receipt.issue);
+      if (issue) dismissWriteError(issue);
+    }
+  });
   function showTestCall(id: string) {
     testDetails.set(undefined);
     callView.reset("all", null, { source: "model_test", searchMode: "call_id", search: id });
@@ -422,123 +702,98 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
     });
   }
   const refreshLabel = () => loadFailed() ? t("nav.retry") : t("nav.refresh");
-  function errorMessage() {
-    const messages = [];
-    const problem = gatewayError();
-    if (problem) messages.push(t(problem));
-    if (disableFailed()) messages.push(t("settings.disableUnsaved"));
-    return messages.join(" ");
-  }
 
-  function startSetup(source: "overview" | "settings") {
+  function startSetup() {
     const data = snapshot();
     if (!data || testing.blocked()) return;
     const setup = modelSetup(data);
-    if (source === "overview" || setup.step !== "test") modelView.reset();
+    modelView.reset();
     if (setup.step === "add") modelView.editing.set("");
     if (setup.step === "key" && setup.channel) modelView.editing.set(setup.channel.id);
-    if (source === "overview" && setup.step === "test" && setup.model) modelView.confirming.set(setup.model);
     showModels();
   }
 
   return (
-    <View class="min-h-0 flex-1 bg-background">
-      <Header current={page()} select={page.set} />
-      <View role="tabpanel" accessibilityLabel={page().title()} class="min-h-0 w-full max-w-[1420px] flex-1 self-center gap-3.5 px-5 py-3.5">
-        <View class="h-9 shrink-0 flex-row items-center gap-1.5">
-          <Text role="header" testID="page-title" class="min-w-0 flex-1 truncate text-[18px] font-semibold text-foreground">{page().title()}</Text>
-          <If when={page().id === "overview" ? snapshot() : undefined}>
-            {data => (
-              <>
-                <If when={data().models.length === 0}>
-                  <Button testID="overview-add-model" onPress={showModels} class="h-7 justify-center rounded-lg px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
-                    <Text class="text-xs font-medium text-primary">{t("nav.models")}</Text>
-                  </Button>
-                </If>
-                <RangeSelector filter={range()} displayed={displayedRange()} select={range.set} models={data().models} />
-              </>
-            )}
-          </If>
-          <If when={page().id === "calls" && !!snapshot()}>
-            <CallFilters view={callView} />
-          </If>
-          <If when={page().id === "models" ? snapshot() : undefined}>
-            {data => <ModelActions view={modelView} disabled={testing.blocked()} canReorder={data().models.length > 1} canBatch={data().channels.some(channel => channel.models.length > 0)} empty={data().models.length === 0 && data().channels.length === 0}
-              noDefault={(data().channels.length > 0 || data().models.length > 0) && !data().models.some(row => row.isDefault)} />}
-          </If>
-          <Button
-            testID="refresh"
-            accessibilityLabel={refreshLabel()}
-            tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{refreshLabel()}</Text></Tooltip>}
-            onPress={refresh}
-            disabled={loading() || writing()}
-            class="size-8 items-center justify-center rounded-lg hover:bg-capsule active:opacity-75 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            <Image src={refreshIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
-          </Button>
-        </View>
-        <If when={errorMessage()}>
-          {message => (
-            <View class="shrink-0 flex-row items-center gap-2 rounded-lg bg-destructive/10 px-3 py-1">
-              <Text role="alert" testID="desktop-error" class="min-w-0 flex-1 text-xs text-destructive">{message()}</Text>
-              <If when={disableFailed()}>
-                <Button testID="cursor-retry-disable" disabled={cursorBusy()} onPress={retryDisable}
-                  accessibilityLabel={t("settings.retryDisable")}
-                  class="h-7 shrink-0 justify-center rounded-md border border-destructive/30 px-2 hover:bg-destructive/10 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-                  <Text class="text-xs font-medium text-destructive">{t("settings.retryDisable")}</Text>
-                </Button>
+    <ToastContext.Provider value={toast}>
+      <View class="min-h-0 flex-1 bg-background">
+        <Header current={page()} select={page.set} />
+        <View role="tabpanel" accessibilityLabel={page().title()} class="min-h-0 w-full max-w-[1420px] flex-1 self-center gap-3.5 px-5 py-3.5">
+          <View class="h-9 shrink-0 flex-row items-center gap-1.5">
+            <Text role="header" testID="page-title" class="min-w-0 flex-1 truncate text-[18px] font-semibold text-foreground">{page().title()}</Text>
+            <If when={page().id === "overview" ? snapshot() : undefined}>
+              {data => (
+                <>
+                  <If when={data().models.length === 0}>
+                    <Button testID="overview-add-model" onPress={showModels} class="h-7 justify-center rounded-lg px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
+                      <Text class="text-xs font-medium text-primary">{t("nav.models")}</Text>
+                    </Button>
+                  </If>
+                  <RangeSelector filter={range()} displayed={displayedRange()} select={range.set} models={data().models} />
+                </>
+              )}
+            </If>
+            <If when={page().id === "calls" && !!snapshot()}>
+              <CallFilters view={callView} />
+            </If>
+            <If when={page().id === "models" ? snapshot() : undefined}>
+              {data => <ModelActions view={modelView} models={data().models} channels={data().channels} testing={testing} empty={data().models.length === 0 && data().channels.length === 0} />}
+            </If>
+            <Button
+              testID="refresh"
+              accessibilityLabel={refreshLabel()}
+              tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{refreshLabel()}</Text></Tooltip>}
+              onPress={refresh}
+              disabled={loading() || writing() || testRunning()}
+              class="size-8 cursor-pointer items-center justify-center rounded-lg hover:bg-capsule active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Image src={refreshIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
+            </Button>
+          </View>
+          <If when={page().id === "settings" && !!snapshot()} else={
+            <If when={snapshot()} else={
+              <If when={loading()}>
+                <View class="flex-1 items-center justify-center">
+                  <Text class="text-sm text-muted-foreground">{t("nav.loading")}</Text>
+                </View>
               </If>
-            </View>
-          )}
-        </If>
-        <If when={page().id === "settings" && !!snapshot()} else={
-          <If when={snapshot()} else={
-            <If when={loading()}>
-              <View class="flex-1 items-center justify-center">
-                <Text class="text-sm text-muted-foreground">{t("nav.loading")}</Text>
-              </View>
+            }>
+              {data => (
+                <View class="min-h-0 flex-1">
+                  <If when={page().id === "overview"}>
+                    <Overview active={props.state.visible()} snapshot={data} range={range()} query={props.state.overview} onCalls={showCalls}
+                      onScope={displayedRange.set} onSetup={startSetup} testing={testing} />
+                  </If>
+                  <If when={page().id === "models"}>
+                    <Models view={modelView} channels={data().channels} models={data().models} defaultContextWindow={data().defaultContextWindow}
+                      testing={testing} pricing={props.state.pricing} limits={props.state.limits}
+                      onTestDetails={testDetails.set}
+                      channelApiKey={channelApiKey} discoverChannel={discoverChannel} saveChannel={saveChannel} setDefault={setDefault} />
+                  </If>
+                  <If when={page().id === "calls" && props.state.visible()}>
+                    <Calls snapshot={data} query={props.state.callPage} queryAttempts={props.state.callAttempts} exporting={props.state.exporting} view={callView} />
+                  </If>
+                </View>
+              )}
             </If>
           }>
-            {data => (
-              <View class="min-h-0 flex-1">
-                <If when={page().id === "overview"}>
-                  <Overview active={props.state.visible()} snapshot={data} range={range()} query={props.state.overview} onCalls={showCalls}
-                    onScope={displayedRange.set} onSetup={() => startSetup("overview")} testing={testing} />
-                </If>
-                <If when={page().id === "models"}>
-                  <Models view={modelView} channels={data().channels} models={data().models} testing={testing} pricing={props.state.pricing} limits={props.state.limits}
-                    onHistory={id => showCalls("all", { modelIds: [id] })} onTestHistory={showTests} onTestDetails={showTestDetails}
-                    clearDefault={props.state.clearDefault} reorderModels={props.state.reorderModels} setModelsEnabled={props.state.setModelsEnabled}
-                    discoverChannel={discoverChannel} saveChannel={saveChannel} setDefault={setDefault} />
-                </If>
-                <If when={page().id === "calls" && props.state.visible()}>
-                  <Calls snapshot={data} query={props.state.callPage} queryAttempts={props.state.callAttempts} exporting={props.state.exporting} view={callView} />
-                </If>
-              </View>
-            )}
+            <Settings snapshot={snapshot} blocked={testing.blocked()} externalApi={props.state.externalApi}
+              globalPricing={props.state.globalPricing} setDefaultContextWindow={setDefaultContextWindow}
+              caRequired={caRequired()} initializeCa={initializeCa} />
           </If>
-        }>
-          <Settings snapshot={snapshot} testing={testing} diagnostics={props.state.diagnostics} storage={props.state.storage} upgradeBackups={props.state.upgradeBackups}
-            recording={props.state.recording} externalApi={props.state.externalApi} globalPricing={props.state.globalPricing} onTestHistory={showTests} onTestDetails={showTestDetails}
-            commits={props.state.commitSettings} caRequired={caRequired()} initializeCa={initializeCa} writing={writing()} onModels={() => startSetup("settings")}
-            onEditChannel={channel => {
-              if (testing.blocked()) return;
-              modelView.editing.set(channel.id);
-              showModels();
-            }} />
+        </View>
+        <StatusBar
+          snapshot={snapshot()}
+          cursorAppState={props.state.cursorAppState()}
+          busy={cursorBusy()}
+          setCursorEnabled={toggleCursor}
+          onModels={showModels}
+          onSettings={showSettings}
+        />
+        <If when={testDetails()}>
+          {receipt => <ModelTestDetails receipt={receipt()} query={props.state.callAttempts} onHistory={showTestCall} close={() => testDetails.set(undefined)} />}
         </If>
+        <ToastViewport />
       </View>
-      <StatusBar
-        snapshot={snapshot()}
-        cursorAppState={props.state.cursorAppState()}
-        busy={cursorBusy()}
-        setCursorEnabled={toggleCursor}
-        onModels={showModels}
-        onSettings={showSettings}
-      />
-      <If when={testDetails()}>
-        {details => <ModelTestDetails receipt={details().receipt} kind={details().kind} query={props.state.callAttempts} onHistory={showTestCall} close={() => testDetails.set(undefined)} />}
-      </If>
-    </View>
+    </ToastContext.Provider>
   );
 }

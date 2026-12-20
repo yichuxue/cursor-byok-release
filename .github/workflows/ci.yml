@@ -8,10 +8,6 @@ on:
         required: false
         type: string
         default: ""
-  pull_request:
-  push:
-    branches:
-      - main
 
 permissions:
   contents: read

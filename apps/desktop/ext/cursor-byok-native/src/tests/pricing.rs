@@ -208,13 +208,13 @@ async fn changing_global_pricing_preserves_history_and_in_flight_attempts() -> R
     let fast = models.iter().find(|model| model.model == "fast").unwrap();
     let slow = models.iter().find(|model| model.model == "slow").unwrap();
     runtime.set_global_pricing(pricing("custom")).await?;
-    let original_id = completed_test(runtime.test_model(fast, false).await?);
+    let original_id = completed_test(runtime.test_model(fast).await?);
     let original = recorded_calls(&runtime).await.remove(0);
     assert!(original.id == original_id);
     assert!((original.estimated_cost_usd - 0.0000175).abs() < 1e-12);
 
     let (result, ()) = timeout(Duration::from_secs(10), async {
-        tokio::join!(runtime.test_model(slow, false), async {
+        tokio::join!(runtime.test_model(slow), async {
             slow_requests.recv().await.unwrap();
             runtime.set_global_pricing(free()).await.unwrap();
             runtime.cancel_test();
@@ -223,7 +223,7 @@ async fn changing_global_pricing_preserves_history_and_in_flight_attempts() -> R
     .await
     .expect("changing prices blocked an active test");
     let cancelled_id = cancelled_test(result?);
-    let free_id = completed_test(runtime.test_model(fast, false).await?);
+    let free_id = completed_test(runtime.test_model(fast).await?);
     assert_eq!(fast_requests.try_recv(), Ok(()));
     assert_eq!(fast_requests.try_recv(), Ok(()));
     assert!(fast_requests.is_empty() && slow_requests.is_empty());

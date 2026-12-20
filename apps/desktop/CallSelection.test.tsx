@@ -6,17 +6,17 @@ async function calls(locale: string, storage?: Record<string, string>) {
   return app;
 }
 
-test("call details show only the recorded selection basis in all three minimum windows", async () => {
+test("call details show only the recorded selection basis in both languages at minimum size", async () => {
   const reasons = [
-    ["run_binding", "使用 Cursor 握手绑定的 ID", "ID bound by the Cursor handshake", "ID vinculado no handshake do Cursor"],
-    ["invocation_model", "推理调用明确指定与握手相同的 ID", "Inference specified the same ID as the handshake", "A inferência especificou o mesmo ID do handshake"],
-    ["client_alias", "握手别名唯一匹配", "Unique handshake alias match", "Correspondência única do alias do handshake"],
-    ["public_name", "外部 API 唯一公开名", "Unique public name in the external API", "Nome público único na API externa"],
-    ["test_target", "测试指定目标", "Model specified for the test", "Modelo indicado para o teste"],
-    ["commit_setting", "Git 提交设置", "Git commit settings", "Configurações de commit do Git"],
-    ["prepared_run", "服务端本轮已绑定模型", "Model already bound by the server for this turn", "Modelo já vinculado pelo servidor neste turno"],
+    ["run_binding", "使用 Cursor 握手绑定的 ID", "ID bound by the Cursor handshake"],
+    ["invocation_model", "推理调用明确指定与握手相同的 ID", "Inference specified the same ID as the handshake"],
+    ["client_alias", "握手别名唯一匹配", "Unique handshake alias match"],
+    ["public_name", "外部 API 唯一公开名", "Unique public name in the external API"],
+    ["test_target", "测试指定目标", "Model specified for the test"],
+    ["commit_setting", "Git 提交设置", "Git commit settings"],
+    ["prepared_run", "服务端本轮已绑定模型", "Model already bound by the server for this turn"],
   ];
-  for (const [locale, title, column] of [["zh-CN", "选模依据", 1], ["en-US", "Model selection", 2], ["pt-BR", "Seleção do modelo", 3]] as const) {
+  for (const [locale, title, column] of [["zh-CN", "选模依据", 1], ["en-US", "Model selection", 2]] as const) {
     for (const reason of reasons) {
       const app = await calls(locale, { "fixture.selectionReason": reason[0] });
       const reads = app.storage()["fixture.callReads"];

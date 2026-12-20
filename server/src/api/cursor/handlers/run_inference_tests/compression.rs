@@ -1,5 +1,5 @@
 use super::*;
-use crate::{app::DesktopGateway, store::Credentials};
+use crate::app::DesktopGateway;
 use flate2::{write::GzEncoder, Compression};
 use futures_util::FutureExt;
 use pb::{
@@ -206,14 +206,9 @@ async fn post(router: &Router, path: &str, encoding: &str, body: Vec<u8>) -> Res
 }
 
 async fn setup(directory: &tempfile::TempDir) -> (DesktopGateway, Router, Vec<u8>) {
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "2.0.3".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "2.0.3".into(), Default::default())
+        .await
+        .unwrap();
     let mut models = gateway
         .control()
         .create_models(&[model_input()])

@@ -77,10 +77,7 @@ impl Config {
                 .parse()
                 .expect("desktop listen address is static"),
             database_url: database_url_for_dir(&private_data_dir(data_dir)?)?,
-            #[cfg(not(test))]
-            credentials: Credentials::system(),
-            #[cfg(test)]
-            credentials: Credentials::fixture(),
+            credentials: Credentials::default(),
             provider_request_timeout: DEFAULT_PROVIDER_REQUEST_TIMEOUT,
             provider_stream_idle_timeout: DEFAULT_PROVIDER_STREAM_IDLE_TIMEOUT,
             app_version: env!("CARGO_PKG_VERSION").into(),

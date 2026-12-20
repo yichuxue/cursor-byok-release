@@ -2,19 +2,15 @@ setup:
   add: 添加第一个模型
   addHint: 添加服务商渠道，拉取模型列表或手动填写模型 ID。保存时不会发送测试请求。
   enable: 选择要使用的模型
-  enableHint: 编辑已有渠道，勾选模型并保存。无需设为默认即可测试。
+  enableHint: 编辑已有渠道，勾选模型并保存，再测试模型连接。
   enableAction: 管理渠道
   key: 填写渠道 API Key
   keyHint: 请编辑模型所属渠道并填写 API Key，再测试模型。
-  choose: 点击模型旁的「测试」，核对服务商后再确认发送。无需设置默认模型。
+  choose: 点击模型旁的「测试」或顶栏「批量测试」，即可验证服务商连接。
   test: 测试模型连接
-  testHint: 选择已保存的模型并核对测试请求。只有确认后才会发送，服务商可能收费。
-  testAction: 查看测试选项
-  scope: 可测试文本响应、工具调用或图片输入。测试仅检查供应商连接，开启 Cursor 接管前请先在系统设置中信任本地根证书。
-  trustCa: 前往「%{page}」初始化并信任本地根证书，再开启底栏 Cursor 接管。
-  switchOn: 测试通过。开启底栏「%{name}」后，即可在 Cursor 模型选择器中选择已启用的模型。
-  cursorReady: Cursor 接管已开启，可在 Cursor 模型选择器中直接选择已启用的模型。
-  retry: 再次测试前请先查看调用明细。服务商可能已收到请求，重新测试需要再次确认。
+  testHint: 前往模型页测试已保存的模型连接，测试结果将直接显示在模型行右侧。
+  testAction: 前往测试
+  scope: 测试仅检查服务商连接，开启 Cursor 接管前请先在系统设置中信任本地根证书。
 usage:
   history: 按状态查看明细
   openStatus: "查看当前范围内的%{status}调用，共 %{count} 条"
@@ -94,8 +90,6 @@ log:
   clientAlias: 握手别名唯一匹配
   publicName: 外部 API 唯一公开名
   testTarget: 测试指定目标
-  testTool: 工具调用测试指定目标
-  testImage: 图片输入测试
   commitSetting: Git 提交设置
   reviewModel: 评审请求指定模型
   preparedRun: 服务端本轮已绑定模型
@@ -217,9 +211,6 @@ log:
   error: 失败
   cancelled: 已取消
   interrupted: 进程中断
-  singleCompleted: 已完成
-  singleCancelled: 已取消
-  singleInterrupted: 进程中断
   empty: 暂无调用记录
   noResults: 没有符合条件的调用
   reset: 清除所有筛选
@@ -243,22 +234,23 @@ log:
   cursorEditor: Cursor 编辑器入口
 
 models:
-  geminiLimit: Gemini 的外部 API 支持文本和内嵌图片输入。外部 Chat 还支持函数工具和思考签名回传。桌面可分别测试文本、工具调用和图片输入，不支持 Cursor Agent。
+  geminiLimit: Gemini 的外部 API 支持文本和内嵌图片输入。外部 Chat 还支持函数工具和思考签名回传。不支持 Cursor Agent。
   search: 搜索模型或渠道
   searchHint: 模型或渠道
   clear: 清空搜索
   reset: 清除筛选
   noResults: 没有符合条件的模型
-  noDefault: 未选择默认模型
-  history: 查看全部调用记录
-  testHistory: 模型测试记录
   test: 测试 %{name}
-  dismiss: 关闭测试结果
+  batchTest: 批量测试
+  batchTesting: "停止测试 (%{done}/%{total})"
+  batchQueued: 等待中
+  batchRunning: 测试中…
+  batchPassed: 通过
+  batchFailed: 失败
+  batchCancelled: 已取消
   empty: 暂无模型
-  name: 显示名称
   model: 模型 ID
   table: "%{name}的模型"
-  actions: 操作
   protocol: 协议
   url: 服务地址
   apiKey: API Key
@@ -267,61 +259,17 @@ models:
   saving: 保存中
   defaultModel: 默认模型
   setDefault: 设为默认
-  clearDefault: "立即取消默认 · %{name}"
-  savedKeyNote: API Key 由系统凭据存储保护，不会以明文保存。
+  settingsAction: 模型设置
+  settingsNamed: "模型设置 · %{name}"
+  contextBadge: "上下文 %{value}"
+  contextDefaultBadge: "默认上下文 %{value}"
+  savedKeyNote: API Key 将加密保存在本地数据库中，不会以明文存储。
 
 credentials:
-  unavailable: 系统凭据存储不可用。请解锁并检查访问权限后重试。应用不会改用明文保存凭据。
-
-modelBatch:
-  action: 批量启停
-  title: 批量启停渠道模型
-  hint: 只更改勾选的模型，不改变顺序。更换筛选会清空勾选。请先取消默认再停用默认模型。
-  enabled: 已启用 · %{count}
-  disabled: 已停用 · %{count}
-  all: 全选匹配项
-  clear: 清空勾选
-  enable: 启用所选
-  disable: 停用所选
-  stale: 渠道或默认模型已更改。请取消并重新打开此窗口。
-  failed: 更改未保存。请重试，或取消并刷新模型列表。
-
-modelOrder:
-  action: 调整顺序
-  title: 全局模型顺序
-  hint: 包含所有渠道的已启用模型。保存顺序不会改变默认模型。
-  up: "上移 %{name}"
-  down: "下移 %{name}"
-  save: 保存顺序
-  failed: 未能保存顺序。请重试，或取消后刷新模型列表。
-  stale: 模型列表或顺序已变化。请取消并重新打开排序窗口。
+  unavailable: 凭据不可用，请重新填写密钥
 
 modelTest:
-  details: 详情
   title: 模型测试详情
-  stableId: "模型标识：%{id}"
-  kind: 测试类型
-  text: 文本响应
-  tool: 工具调用
-  toolTitle: 工具调用测试详情
-  confirmTool: "只向供应商发送一次请求，要求模型返回 %{probe}。不执行工具，不验证 Cursor Agent，可能产生费用。"
-  toolMetricsHint: "模型已返回 %{probe}。未执行工具，也未验证其他工具或 Cursor Agent。平均速度按总用时计算。"
-  toolStatus:
-    testing: 正在测试工具调用…
-    stopping: 正在停止工具测试…
-    cancelled: 工具测试已取消
-    ok: 工具测试成功
-    failed: 工具测试失败
-  image: 图片输入
-  imageTitle: 图片输入测试详情
-  confirmImage: 仅向供应商发送一次请求，内容为本机合成的四色块 PNG 和固定问题。不读取用户文件，不验证 Cursor Agent，可能产生费用。
-  imageMetricsHint: 仅本次合成 PNG 的回复与预期匹配，未测试其他图片或 Cursor Agent。平均速度按总用时计算。
-  imageStatus:
-    testing: 正在测试图片输入…
-    stopping: 正在停止图片测试…
-    cancelled: 图片测试已取消
-    ok: 图片测试成功
-    failed: 图片测试失败
   firstEvent: 首个有效响应
   throughput: 平均输出速度
   estimated: "%{value} (估计)"
@@ -331,7 +279,6 @@ modelTest:
 
 pricing:
   action: 定价
-  edit: "模型定价 · %{name}"
   global: 全局单价
   globalEdit: 设置全局单价
   globalHint: 未单独定价的模型使用全局单价，初始值为内置默认价。「自定义」和「不估价」不受影响。
@@ -360,7 +307,6 @@ pricing:
 
 limits:
   action: 上限
-  edit: "模型上限 · %{name}"
   context: 上下文窗口（Token）
   output: 输出上限（Token）
   hint: 留空时使用默认行为。客户端明确指定的参数优先。这里的配置未经模型能力实测。
@@ -376,13 +322,15 @@ limits:
 channels:
   create: 添加渠道
   edit: 编辑渠道
+  editAction: 编辑
   close: 关闭
-  saveFailed: 无法保存渠道。请检查配置后重试。
+  saveFailed: 无法保存渠道，请检查配置
+  savedCursorRefresh: 已保存，在 Cursor 重载窗口即可刷新模型
   editNamed: "编辑 %{name}"
   table: 渠道
-  title: 渠道
-  serviceHost: 服务域名
-  modelCountHeader: 模型数
+  nameOrModel: 渠道 / 模型
+  hostOrModelId: 服务域名 / 模型 ID
+  protocolOrDefault: 协议 / 默认
   operations: 操作
   toggleNamed: 切换 %{name} 的模型列表
   unassigned: 未关联渠道
@@ -392,25 +340,27 @@ channels:
   invalidUrl: 请输入 HTTP 或 HTTPS 服务地址，不含账号、密码、查询参数或片段。
   endpointUrl: 请填写服务基础地址，不要填写完整的模型或推理端点。
   keyRequired: 请填写 API Key。
+  showKey: 显示 API Key
+  hideKey: 隐藏 API Key
   keepKey: 留空则保留当前 API Key
   newKey: 服务地址或协议已更改，请重新填写 API Key。
   rotateKey: 留空则保留当前 API Key；填写新值将替换原 API Key。
   resetKeys: 服务地址或协议已更改，请重新填写 API Key。
   noKey: 此渠道尚未配置 API Key，请先编辑渠道填写。
-  stale: 渠道已变更。请关闭并重新打开编辑窗口，核对接收方后再操作。
+  stale: 渠道已变更，请重新打开编辑窗口
   fetch: 获取模型
   loading: 获取中…
   fetchNote: 将使用密钥向此地址查询模型列表，不发送对话。
   specs: 能力声明
   specsNote: 供应商声明，未验证
-  specsHint: 仅展示本次目录返回的信息，不会更改模型上限。
+  specsHint: 仅展示本次获取到的信息，查看不会更改配置。保存渠道时，未单独配置上限的模型会自动带入声明的上下文窗口，不改变输出上限。
   specsWindow: "上下文窗口：%{tokens} Token"
   specsInput: "最大输入：%{tokens} Token"
   specsOutput: "最大输出：%{tokens} Token"
   specsImageYes: 图片输入：支持
   specsImageNo: 图片输入：不支持
   start: 获取列表后，勾选要在本应用启用的模型。
-  failed: 无法获取模型。请检查地址和密钥，或手动填写模型 ID。
+  failed: 获取模型失败，请检查地址和密钥
   empty: 渠道未返回模型，可手动填写模型 ID。
   models: 选择模型
   selected: 已选 %{count}
@@ -424,7 +374,7 @@ channels:
 guide:
   title: 使用教程
   connection: 通过本机 127.0.0.1 HTTPS 代理与受信任的本地根证书接管 Cursor 自定义模型请求，关闭开关时自动还原设置。
-  model: 在「%{page}」添加渠道，保存并启用模型。「测试」只检查供应商连接，可能计费，请在发送前核对接收方。
+  model: 在「%{page}」添加渠道，保存并启用模型。点击模型旁的「测试」或顶栏「批量测试」即可直接检查供应商连接，可能计费。
   proxy: 前往「%{page}」生成本地根证书并在系统钥匙串或证书库中完成信任，然后打开底栏的「%{toggle}」开关。
   useInCursor: 在 Cursor 中选择模型并核对调用
   history: 在 Cursor 的模型选择器中选用已启用的模型开始对话，在「%{page}」查看每次发送尝试、Token 用量和估算费用。
@@ -446,111 +396,6 @@ nav:
   error: 操作失败，请检查配置后重试。
   retry: 重试
   quit: 退出
-
-diagnostics:
-  title: 本地诊断
-  scope: 保存版本、运行状态、数据库结构摘要，以及最近 24 小时的调用、发送尝试和错误分类计数。
-  privacy: 仅在本机生成 JSON，不自动上传。不读取密钥、正文、附件、请求头或日志原文。报告不包含服务地址、模型名称、会话或调用标识。
-  limits: 延迟最多取最近 5,000 次终态自定义调用，包含网络和供应商耗时。CPU、内存、桌面交互和 72 小时稳定性尚未测量。
-  generate: 保存诊断报告
-  saveTitle: 保存本地诊断报告
-  save: 保存报告
-  cancel: 取消诊断
-  running: 正在选择保存位置或生成诊断…
-  stopping: 正在取消诊断…
-  completed: 诊断报告已保存到 %{file}。分享前请检查报告内容。
-  cancelled: 已取消诊断，目标文件保持原样。
-  failed: 无法生成诊断报告，目标文件保持原样。请确认网关已启动且保存位置可写后重试。
-  cancelFailed: 无法取消诊断，请重试取消操作。
-
-storage:
-  title: 按时间清理统计数据
-  readOnly: 预览只读。清理需在预览后 120 秒内另行确认。过期或范围变化后请重新预览。
-  scope: 预览清理范围
-  details: 仅详细内容
-  all: 全部统计记录
-  range: 预览时间范围
-  entireHistory: 全部历史
-  olderThan: "%{days} 天前"
-  before: "父记录创建于 %{time} 之前，不含该时刻。"
-  preview: 预览影响
-  cancel: 取消预览
-  running: 正在读取存储影响…
-  stopping: 正在取消预览…
-  completed: 已完成只读预览，未删除数据。
-  cancelled: 已取消预览，数据保持原样。
-  failed: 无法读取存储影响，数据保持原样。请确认网关已启动后重试。
-  cancelFailed: 无法取消预览，请重试取消操作。
-  cleanup: 准备清理
-  confirmCleanup: 永久清理
-  back: 取消
-  cleaning: 正在清理…
-  cleaned: 已清理本次预览范围内的记录。
-  cleanupFailed: 无法确认清理结果。请重新预览，系统不会自动重试。
-  stale: 预览已过期或数据已变化，请重新预览。
-  noRecords: 此范围内没有可清理的记录。
-  activeBlocked: 此范围内仍有在途记录。请等相关请求结束后重新预览。
-  pastOnly: 全部历史仅可预览。要清理记录，请选择 30、90 或 365 天前。
-  confirmHint: 确认后将永久删除预览中列出的受影响记录，无法撤销。配置和 Cursor 会话保持不变。清理不保证释放磁盘空间。
-  matched: "匹配调用 %{calls} 条 · 追踪 %{traces} 条"
-  calls: 调用记录
-  attempts: 发送尝试
-  requests: 请求正文记录
-  responseChunks: 响应分块
-  traces: 追踪记录
-  artifacts: 追踪附件引用
-  blobs: 内容对象
-  logicalBytes: "涉及逻辑内容 %{bytes} 字节"
-  shared: "保留 %{count} 项 · 旧版附件及共享、关联或另有用途的数据"
-  active: "匹配的在途调用 %{calls} 次 · 尝试 %{attempts} 次 · 追踪 %{traces} 次，未从预览中排除。"
-  snapshot: 结果来自单次只读快照。后续调用可能改变实际影响，请按需重新预览。
-  bytesHint: 逻辑字节仅包含请求正文、响应分块和可移除的内容对象，不含请求头或元数据，不代表实际可回收磁盘空间。
-
-backups:
-  title: 数据库升级备份
-  show: 查看备份清单
-  hide: 收起清单
-  notice: 只列出文件名符合升级备份规则的文件，未检查内容或能否恢复。历史备份可能包含敏感信息。
-  time: 文件名中的时间（UTC）
-  version: 升级前的数据库版本
-  size: 文件大小（字节）
-  loading: 正在读取备份清单…
-  empty: 未找到符合命名规则的升级备份。
-  failed: 无法读取备份清单。请确认有权访问备份目录后重试。
-  limit: 超出备份扫描上限，无法显示完整清单。
-
-commit:
-  title: Git 提交信息
-  edit: 配置
-  scope: 配置 Cursor 原生 Git 提交按钮所使用的模型、提示词与差异上限，不会更改默认模型。
-  disclosure: 开启 Cursor 接管并选择模型后，点击 Cursor 提交信息生成按钮会将提示词、变更差异和近期提交上下文发送至该模型所在服务商，可能产生费用。
-  model: 提交信息生成模型
-  disabled: 关闭 · 不转发给 Cursor
-  missing: 所选模型不可用，请另选模型或关闭。
-  prompt: 提交信息提示词
-  builtIn: "内置提示词 · %{language}"
-  reset: "恢复内置提示词 · %{language}"
-  promptInvalid: 请输入不超过 64 KiB 的文本，或清空后使用内置提示词。
-  limit: 差异字符上限
-  limitHint: 共 1,000–40,000 个 Unicode 字符，默认 40,000 个，每个区块最多 16,000 个。
-  limitInvalid: 请输入 1,000 至 40,000 之间的整数。
-  loading: 正在读取提交设置…
-  loadFailed: 无法读取提交设置，请重试。
-  saveFailed: 无法保存提交设置，请检查所选模型后重试。
-
-recording:
-  title: 详细记录
-  loading: 正在查询详细记录状态…
-  enabled: 已开启。网关可能在本机保存请求和响应正文，并为 Cursor 官方请求创建追踪记录。
-  disabled: 已关闭。网关仍记录本地模型调用的状态和已知用量，不再新增 Cursor 官方追踪。
-  history: 历史记录可能包含请求和响应正文。在「存储管理」中选择「%{preview}」可查看清理范围。
-  disable: 关闭详细记录
-  question: 关闭详细记录？
-  impact: 关闭后，网关不再保存新调用的请求和响应正文，也不再新增 Cursor 官方追踪。本地模型调用仍记录状态和已知用量。进行中的调用沿用原设置，历史记录不会被删除。
-  confirm: 确认关闭
-  saving: 正在关闭并核对状态…
-  loadFailed: 无法读取详细记录状态，请重试。
-  saveFailed: 无法确认详细记录是否已关闭。重试只会重新查询状态。
 
 external:
   title: 外部 API
@@ -575,15 +420,15 @@ external:
   key: 独立访问密钥
   keepKey: 留空则保留已保存的密钥
   keyHint: 请自行生成 32–128 位随机码，仅限 A–Z、a–z、0–9、下划线和连字符。切勿使用供应商密钥。
-  keepKeyHint: 留空继续使用系统凭据中已保存的密钥；填写 32–128 位新随机码（A–Z、a–z、0–9、_、-）即可轮换密钥。
-  lifetime: 端口与启用状态保存在本地，密钥保存在系统凭据存储中。开启后下次启动应用将自动恢复监听；停止后保留端口与密钥以便随时重开。
+  keepKeyHint: 留空继续使用已加密保存的密钥；填写 32–128 位新随机码（A–Z、a–z、0–9、_、-）即可轮换密钥。
+  lifetime: 端口、启用状态与加密密钥均保存在本地数据库中。开启后下次启动应用将自动恢复监听；停止后保留配置以便随时重开。
   confirmStart: 确认启动
   confirmConfigure: 保存并启动
   portUnavailable: 端口不可用，请换一个端口或留空。
-  invalid: 设置无效，请检查端口并重新输入独立访问密钥。
-  startFailed: 未能确认启动。请核对服务状态后再试。
-  stopFailed: 未能确认停止。服务可能仍在运行，请核对状态后再试。
-  expired: 服务状态已变更，此确认已失效。请关闭弹窗并重新核对。
+  invalid: 端口或访问密钥无效
+  startFailed: 未能确认启动，请核对状态
+  stopFailed: 未能确认停止，请核对状态
+  expired: 服务状态已变更，请重新核对
 
 cursorProxy:
   title: Cursor 接入
@@ -597,20 +442,12 @@ cursorProxy:
   untrustedHint: 证书已生成但尚未受系统信任。请在终端运行下方命令完成信任，然后刷新状态。
   readyOffHint: 本地根证书已受信任。开启底栏开关即可启动本地代理并写入 Cursor 设置。
   readyOnHint: 本地代理运行中，可在 Cursor 模型选择器中直接使用已启用的模型。
-  requireTrust: 请先完成本地根证书的初始化与系统信任，再开启 Cursor 接管。
+  requireTrust: 请先初始化并信任本地根证书
   selectCommand: 全选命令
   commandShortcut: "按 %{shortcut} 复制命令"
   proxyUrl: 本地代理
   settingsApplied: Cursor 代理设置已生效
   settingsPending: Cursor 代理设置未生效
-
-preflight:
-  scope: 本地预检 · 不发送请求，不验证 Cursor Agent 连接
-  supported: 网关支持用此协议处理 Agent 请求
-  unsupported: 网关不支持用此协议处理 Agent 请求
-  enabled: 已配置 API Key · 未验证
-  blocked: 此渠道尚未配置 API Key
-  unknown: 渠道 API Key 状态未知
 
 settings:
   launchAtLogin: 登录时启动
@@ -628,10 +465,7 @@ settings:
   preferenceReadFailed: 无法读取此偏好设置。
   preferenceWriteFailed: 此更改已临时生效，但未能保存。
   saveDialogHint: 系统保存窗口打开时，请使用该窗口中的取消按钮。保存窗口关闭前不会启动同类操作。
-  storage: 存储管理
   independent: 开发版使用独立数据库，数据不会与安装版同步。
-  installed: 正式版沿用原数据库，升级数据库前会自动备份。
-  records: 调用记录 %{calls} 条 · 追踪记录 %{traces} 条
   language: 界面语言
   system: 跟随系统
   localInference: Cursor 接管
@@ -650,20 +484,14 @@ settings:
   connectedHint: 已通过本地代理解析并转发 Cursor 请求。
   unsupportedMode: 该模式不支持本地推理
   inferenceScope: 开启后启动本机 HTTPS 代理并应用 Cursor 代理设置，将已选模型的请求转发至对应渠道。关闭时恢复原设置。
-  privacy: 调用明细可显示接收方、调用 ID 和会话 ID 等元数据，不展示请求正文或密钥。
   theme: 外观
   light: 浅色
   dark: 深色
-  version: 应用版本
+  defaultContext: 默认上下文
+  defaultContextHint: 未单独设置上下文窗口的模型默认使用该值。获取模型列表时若服务商声明了上下文窗口，保存时会自动带入。
   test: 测试
-  chooseDefault: 在「Cursor 模型」中设为默认后，可在这里测试该模型。
-  confirm: 仅向供应商发送一次固定测试文本，可能产生费用。
-  unknownRecipient: 无法确认测试请求的接收方，请先检查模型的供应商设置。
-  testing: 测试中…
-  stop: 停止测试
+  stop: 停止
   stopping: 正在停止…
   cancelled: 测试已取消
-  cancel: 取消
   ok: 测试成功
   failed: 测试失败
-  send: 确认发送

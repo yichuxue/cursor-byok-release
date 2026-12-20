@@ -6,7 +6,7 @@ use std::{
 use nsh_core::file_dialog::FileRequest;
 use serde_json::Value;
 
-use super::{launch, quit, save_model};
+use super::{launch_desktop, quit, save_model, wait_for_test_passed};
 
 #[test]
 fn export_calls_from_the_production_entry_uses_the_system_save_dialog_and_cleans_cancelled_work()
@@ -14,11 +14,11 @@ fn export_calls_from_the_production_entry_uses_the_system_save_dialog_and_cleans
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, mut requests) = server.block_on(super::super::provider(false));
-    let mut app = launch(&directory)?;
+    let (mut app, runtime) = launch_desktop(&directory)?;
     save_model(&mut app, &url)?;
+    let model_id = server.block_on(runtime.snapshot())?.models.remove(0).id;
     app.press("Test local-chat")?;
-    app.press("models-send")?;
-    app.wait_for("Test passed")?;
+    wait_for_test_passed(&mut app, &model_id)?;
     assert_eq!(requests.try_recv(), Ok(()));
     app.press("nav-calls")?;
     app.wait_for("calls-export")?;
@@ -51,7 +51,6 @@ async fn cancelled_exports_wait_for_the_open_save_dialog_and_discard_late_choice
     let target = directory.path().join("calls.json");
     let original = b"existing call export";
     std::fs::write(&target, original).unwrap();
-    let reporting = runtime.start_diagnostics().unwrap();
     let exporting = runtime.start_export().unwrap();
     let (response, answer) = tokio::sync::oneshot::channel();
     let mut pending = Box::pin(exporting.save_dialog_path(async move { answer.await.unwrap() }));
@@ -61,7 +60,6 @@ async fn cancelled_exports_wait_for_the_open_save_dialog_and_discard_late_choice
     runtime.cancel_export();
     assert!(pending.as_mut().poll(&mut context).is_pending());
     assert!(runtime.start_export().is_err());
-    assert!(!reporting.cancellation.is_cancelled());
     assert_eq!(std::fs::read(&target).unwrap(), original);
 
     response.send(Ok(Some(target.clone()))).unwrap();
@@ -69,7 +67,6 @@ async fn cancelled_exports_wait_for_the_open_save_dialog_and_discard_late_choice
     assert_eq!(std::fs::read(&target).unwrap(), original);
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 1);
     drop(runtime.start_export().unwrap());
-    drop(reporting);
     runtime.shutdown().await;
 }
 

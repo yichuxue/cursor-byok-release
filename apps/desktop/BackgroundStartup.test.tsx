@@ -163,9 +163,9 @@ test("missing and unrecognized settings open the window without silently changin
   }
 });
 
-test("both startup choices fit the minimum window in three languages and apply only to the next launch", async () => {
+test("both startup choices fit the minimum window in both languages and apply only to the next launch", async () => {
   const labels = new Set<string>();
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await desktop({}, { locale });
     await startupSettings(app);
     checkChoice(app, "window");
@@ -198,7 +198,7 @@ test("both startup choices fit the minimum window in three languages and apply o
     const visible = await desktop({ "settings.startup": restored.storage()["settings.startup"] }, { locale });
     mainWindow(visible);
   }
-  expect(labels.size).toBe(6);
+  expect(labels.size).toBe(4);
 });
 
 test("a language or appearance error opens the window without overwriting background startup", async () => {

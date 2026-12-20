@@ -11,15 +11,39 @@ import editIcon from "../../assets/mdi/edit.svg";
 import openAiIcon from "../../assets/mdi/open-ai.svg";
 import providerIcon from "../../assets/mdi/provider.svg";
 import searchIcon from "../../assets/mdi/search.svg";
+import settingsIcon from "../../assets/mdi/settings.svg";
 import rightIcon from "../../assets/mdi/chevron-right.svg";
+import type { CredentialIssue } from "../ui/GatewayError";
 import { modelSetup } from "./ChannelAccess";
 import { ChannelForm, type SaveChannel } from "./ChannelForm";
-import { ModelBatch, type SaveModelBatch } from "./ModelBatch";
-import { ModelLimitsForm, type LimitsActions, type LimitsTarget } from "./ModelLimitsForm";
-import { ModelOrder } from "./ModelOrder";
-import { ModelPricingForm, type PricingActions, type PricingTarget } from "./ModelPricingForm";
+import type { LimitsActions } from "./ModelLimitsForm";
+import type { PricingActions } from "./ModelPricingForm";
 import { protocolLabel } from "./ModelProtocol";
-import { DetachedTest, modelConfirmation, ModelTest, type ModelTesting, testedModel } from "./ModelTest";
+import { ModelSettingsForm, type ModelSettingsTarget } from "./ModelSettingsForm";
+
+export type ModelTestOutcome = {
+  status: "queued" | "testing" | "ok" | "failed" | "cancelled";
+  testVersion: string;
+  durationMs?: number;
+  receipt?: ModelTestReceipt;
+  issue?: CredentialIssue;
+};
+
+export interface ModelTesting {
+  firstUse(): boolean;
+  blocked(): boolean;
+  batchRunning(): boolean;
+  isRunning(id: string): boolean;
+  isStopping(id: string): boolean;
+  canTest(id: string): boolean;
+  stopping(): boolean;
+  progress(): { done: number; total: number };
+  results(): ReadonlyMap<string, ModelTestOutcome>;
+  startSingle(model: ModelRow): void;
+  startBatch(models: ModelRow[]): void;
+  stopOne(id: string): void;
+  stop(): void;
+}
 
 export function createModelFilters() {
   const search = signal("");
@@ -33,18 +57,74 @@ export function createModelFilters() {
 
 export function createModelView(filters: ReturnType<typeof createModelFilters>) {
   const editing = signal<string | null>(null);
-  const ordering = signal(false);
-  const batching = signal(false);
-  const confirming = signal<ModelRow | null>(null);
-  const limitsTarget = signal<LimitsTarget>();
-  return { ...filters, editing, ordering, batching, confirming, limitsTarget };
+  const settingsTarget = signal<ModelSettingsTarget>();
+  return { ...filters, editing, settingsTarget };
 }
 
 type ModelView = ReturnType<typeof createModelView>;
 
-export function ModelActions(props: { view: ModelView; disabled: boolean; empty: boolean; noDefault: boolean; canReorder: boolean; canBatch: boolean }) {
-  const { editing, ordering, batching, confirming, search } = props.view;
-  const busy = () => props.disabled || confirming() !== null || editing() !== null || ordering() || batching() || !!props.view.limitsTarget();
+interface ChannelGroup {
+  id: string;
+  channel?: ChannelRow;
+  models: ModelRow[];
+}
+
+function host(channel: ChannelRow) {
+  return URL.parse(channel.baseUrl)?.host ?? "—";
+}
+
+function filterChannelGroups(channels: ChannelRow[], models: ModelRow[], queryText: string): ChannelGroup[] {
+  const byChannel = new Map<string, ChannelGroup>();
+  for (const channel of channels) byChannel.set(channel.id, { id: channel.id, channel, models: [] });
+  for (const row of models) {
+    let group = byChannel.get(row.channelId);
+    if (!group && row.channelId === "") {
+      group = { id: "unassigned", models: [] };
+      byChannel.set("", group);
+    }
+    group?.models.push(row);
+  }
+  const query = queryText.trim().toLowerCase();
+  return [...byChannel.values()].flatMap(group => {
+    const channel = group.channel;
+    const groupFields = channel
+      ? [channel.name, channel.protocol, protocolLabel(channel.protocol), host(channel)]
+      : ["unassigned", t("channels.unassigned")];
+    const channelMatched = !query || groupFields.some(value => value.toLowerCase().includes(query));
+    const matchedModels = channelMatched ? group.models : group.models.filter(row =>
+      [row.name, row.model, row.protocol, protocolLabel(row.protocol)].some(value => value.toLowerCase().includes(query)),
+    );
+    return matchedModels.length || (channelMatched && channel) ? [{ ...group, models: matchedModels }] : [];
+  });
+}
+
+export function ModelActions(props: {
+  view: ModelView;
+  channels: ChannelRow[];
+  models: ModelRow[];
+  testing: ModelTesting;
+  empty: boolean;
+}) {
+  const { editing, search, collapsed, settingsTarget } = props.view;
+  const busy = () => props.testing.blocked() || editing() !== null || !!settingsTarget();
+  const visibleModels = computed(() => {
+    const query = search().trim();
+    const hidden = collapsed();
+    return filterChannelGroups(props.channels, props.models, search())
+      .filter(group => !!query || !hidden.has(group.id))
+      .flatMap(group => group.models)
+      .filter(model => {
+        const channel = props.channels.find(item => item.id === model.channelId);
+        return !!model.testVersion && !!model.origin && (!channel || channel.hasEnabledGrant);
+      });
+  });
+  const batchRunning = () => props.testing.batchRunning();
+  const batchLabel = () => {
+    if (!batchRunning()) return t("models.batchTest");
+    if (props.testing.stopping()) return t("settings.stopping");
+    const { done, total } = props.testing.progress();
+    return t("models.batchTesting", { done: String(done), total: String(total) });
+  };
   let input: InputRef;
   return (
     <>
@@ -64,27 +144,27 @@ export function ModelActions(props: { view: ModelView; disabled: boolean; empty:
           />
           <If when={search().length > 0}>
             <Button testID="models-clear" accessibilityLabel={t("models.clear")} onPress={() => { search.set(""); input.focus(); }}
-              class="size-5 items-center justify-center rounded-full hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+              class="size-5 cursor-pointer items-center justify-center rounded-full hover:bg-foreground/[0.10] focus-visible:ring-2 focus-visible:ring-primary">
               <Image src={closeIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
             </Button>
           </If>
         </View>
       </If>
-      <If when={props.noDefault}>
-        <Text testID="models-no-default" class="shrink-0 text-xs text-muted-foreground">{t("models.noDefault")}</Text>
-      </If>
-      <If when={props.canBatch}>
-        <Button testID="models-batch" accessibilityLabel={t("modelBatch.title")} disabled={busy()} onPress={() => batching.set(true)}
-          class="h-8 shrink-0 justify-center rounded-lg border border-border bg-card px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-          <Text class="text-[13px] font-medium text-foreground">{t("modelBatch.action")}</Text>
-        </Button>
-      </If>
-      <If when={!props.empty}>
-        <Button testID="models-reorder" accessibilityLabel={t("modelOrder.title")}
-          disabled={!props.canReorder || busy()}
-          onPress={() => ordering.set(true)}
-          class="h-8 shrink-0 justify-center rounded-lg border border-border bg-card px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-          <Text class="text-[13px] font-medium text-foreground">{t("modelOrder.action")}</Text>
+      <If when={props.models.length > 0 || batchRunning()}>
+        <Button
+          testID="models-batch-test"
+          accessibilityLabel={batchLabel()}
+          disabled={batchRunning() ? props.testing.stopping() : busy() || visibleModels().length === 0}
+          onPress={() => batchRunning() ? props.testing.stop() : props.testing.startBatch(visibleModels())}
+          class={`h-8 shrink-0 cursor-pointer justify-center rounded-lg border px-3 transition-colors duration-150 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary ${
+            batchRunning()
+              ? "border-destructive/40 bg-destructive/10 hover:bg-destructive/20"
+              : "border-border bg-card hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16]"
+          }`}
+        >
+          <Text class={`text-[13px] font-medium tabular-nums ${batchRunning() ? "text-destructive" : "text-foreground"}`}>
+            {batchLabel()}
+          </Text>
         </Button>
       </If>
       <Button
@@ -92,7 +172,7 @@ export function ModelActions(props: { view: ModelView; disabled: boolean; empty:
         accessibilityLabel={t("channels.create")}
         disabled={busy()}
         onPress={() => editing.set("")}
-        class="h-8 shrink-0 flex-row items-center justify-center gap-1 rounded-lg bg-action px-3 hover:opacity-90 active:opacity-75 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+        class="h-8 shrink-0 cursor-pointer flex-row items-center justify-center gap-1 rounded-lg bg-action px-3 hover:opacity-90 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
       >
         <Image src={addIcon} class="size-4" style={{ tintColor: token("primary-foreground") }} />
         <Text class="text-[13px] font-medium text-primary-foreground">{t("channels.create")}</Text>
@@ -101,258 +181,353 @@ export function ModelActions(props: { view: ModelView; disabled: boolean; empty:
   );
 }
 
-interface ChannelGroup {
-  id: string;
-  channel?: ChannelRow;
-  models: ModelRow[];
+const rowActionClass = "h-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const rowStopClass = "h-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-destructive/40 bg-destructive/10 px-2.5 transition-colors duration-150 hover:bg-destructive/20 active:opacity-80 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const iconActionClass = "size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-border bg-card transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+
+const cols = {
+  name: "min-w-0 flex-1",
+  host: "w-[20%] min-w-[136px] shrink-0 px-2",
+  status: "w-[146px] shrink-0 px-2",
+  actions: "w-[232px] shrink-0 px-2",
+} as const;
+
+function formatContextLabel(tokens: number | null | undefined, fallbackPreset: string) {
+  if (tokens != null && Number.isFinite(tokens) && tokens > 0) {
+    if (tokens >= 999_500) {
+      const value = tokens % 1_000_000 === 0 ? String(tokens / 1_000_000) : (tokens / 1_000_000).toFixed(1).replace(/\.0$/, "");
+      return `${value}M`;
+    }
+    if (tokens >= 1_000) return `${Math.round(tokens / 1_000)}K`;
+    return String(tokens);
+  }
+  return (fallbackPreset.trim() || "200k").toUpperCase();
 }
 
-function host(channel: ChannelRow) {
-  return URL.parse(channel.baseUrl)?.host ?? "—";
+function formatTestDuration(durationMs?: number) {
+  if (durationMs == null || !Number.isSafeInteger(durationMs) || durationMs < 0) return;
+  if (durationMs >= 10_000) return `${(durationMs / 1000).toFixed(1).replace(/\.0$/, "")}s`;
+  return `${durationMs}ms`;
+}
+
+function TestBadge(props: { id: string; outcome: ModelTestOutcome; onDetails: (receipt: ModelTestReceipt) => void }) {
+  const label = () => {
+    switch (props.outcome.status) {
+      case "queued": return t("models.batchQueued");
+      case "testing": return t("models.batchRunning");
+      case "ok": return formatTestDuration(props.outcome.durationMs) ?? t("models.batchPassed");
+      case "failed": return t("models.batchFailed");
+      case "cancelled": return t("models.batchCancelled");
+    }
+  };
+  const tone = () => {
+    switch (props.outcome.status) {
+      case "ok": return "border-primary/30 bg-accent text-primary";
+      case "failed": return "border-destructive/30 bg-destructive/10 text-destructive";
+      default: return "border-border bg-muted/60 text-muted-foreground";
+    }
+  };
+  const textTone = () => props.outcome.status === "ok" ? "text-primary"
+    : props.outcome.status === "failed" ? "text-destructive" : "text-muted-foreground";
+  const issue = () => props.outcome.status === "failed"
+    ? (props.outcome.issue ? t(props.outcome.issue) : props.outcome.receipt?.detail ?? undefined)
+    : undefined;
+  const receipt = () => props.outcome.receipt;
+  return (
+    <If when={receipt()} else={
+      <View
+        testID={`models-test-status-${props.id}`}
+        accessibilityDescription={issue()}
+        tooltip={issue() ? (
+          <Tooltip class="max-w-[280px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
+            <Text class="text-xs text-destructive">{issue()}</Text>
+          </Tooltip>
+        ) : undefined}
+        class={`h-6 max-w-[96px] shrink-0 items-center justify-center rounded-full border px-2 ${tone()}`}
+      >
+        <Text class={`max-w-full truncate text-[11px] font-medium tabular-nums ${textTone()}`}>
+          {label()}
+        </Text>
+      </View>
+    }>
+      {value => (
+        <Button
+          testID={`models-test-status-${props.id}`}
+          hasPopup
+          accessibilityLabel={label()}
+          accessibilityDescription={t("modelTest.title")}
+          tooltip={issue() ? (
+            <Tooltip class="max-w-[280px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
+              <Text class="text-xs text-destructive">{issue()}</Text>
+            </Tooltip>
+          ) : undefined}
+          onPress={() => props.onDetails(value())}
+          class={`h-6 max-w-[96px] shrink-0 cursor-pointer items-center justify-center rounded-full border px-2 transition-colors duration-150 hover:opacity-80 focus-visible:ring-2 focus-visible:ring-primary ${tone()}`}
+        >
+          <Text class={`max-w-full truncate text-[11px] font-medium tabular-nums ${textTone()}`}>
+            {label()}
+          </Text>
+        </Button>
+      )}
+    </If>
+  );
 }
 
 function ChannelTable(props: {
   groups: ChannelGroup[];
   query: string;
   collapsed: Set<string>;
+  defaultContextWindow: string;
   editDisabled: boolean;
+  dialogLocked: boolean;
+  testing: ModelTesting;
   edit: (id: string) => void;
   toggle: (id: string) => void;
   switching: (id: string) => boolean;
   setDefault: (id: string) => void;
-  clearDefault: () => void;
-  test: (model: ModelRow) => void;
-  onHistory: (id: string) => void;
-  price: (target: PricingTarget) => void;
-  editLimits: (target: LimitsTarget) => void;
+  onTestDetails: (receipt: ModelTestReceipt) => void;
+  editSettings: (target: ModelSettingsTarget) => void;
 }) {
   const expanded = (group: ChannelGroup) => !!props.query || !props.collapsed.has(group.id);
   return (
-    <Table testID="channels-table" accessibilityLabel={t("channels.table")} class="w-full">
-      <TableHeader>
-        <TableRow testID="channels-header" class="h-[34px] items-center border-b border-border bg-muted">
-          <TableHead class="min-w-0 flex-1 px-3">
-            <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.title")}</Text>
-          </TableHead>
-          <TableHead class="w-[22%] shrink-0 px-2">
-            <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.serviceHost")}</Text>
-          </TableHead>
-          <TableHead class="w-[19%] shrink-0 px-2">
-            <Text class="truncate text-xs font-medium text-muted-foreground">{t("models.protocol")}</Text>
-          </TableHead>
-          <TableHead class="w-[13%] shrink-0 px-2">
-            <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.modelCountHeader")}</Text>
-          </TableHead>
-          <TableHead class="w-[64px] shrink-0 px-2">
-            <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.operations")}</Text>
-          </TableHead>
-        </TableRow>
-      </TableHeader>
-      <TableBody>
-        <Each of={props.groups} key={group => group.id}>
-          {group => {
-            const channel = () => group().channel;
-            const name = () => channel()?.name ?? t("channels.unassigned");
-            const isExpanded = () => expanded(group());
-            const serviceHost = () => channel() ? host(channel()!) : "—";
-            const brand = () => channel()?.protocol === "anthropic" ? claudeIcon
-              : channel() && channel()!.protocol !== "gemini" ? openAiIcon : providerIcon;
-            return (
-              <TableBody testID={`channels-group-${group().id}`}>
-                <TableRow testID={`channels-row-${group().id}`} class="h-[46px] items-center border-b border-border hover:bg-muted/50">
-                  <TableCell class="min-w-0 flex-1 flex-row items-center gap-2 px-3">
-                    <Button
-                      testID={`channels-toggle-${group().id}`}
-                      accessibilityLabel={t("channels.toggleNamed", { name: name() })}
-                      expanded={isExpanded()}
-                      disabled={!!props.query}
-                      onPress={() => props.toggle(group().id)}
-                      class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-muted disabled:opacity-70 focus-visible:ring-2 focus-visible:ring-primary"
-                    >
-                      <Image src={isExpanded() ? downIcon : rightIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
-                    </Button>
-                    <View class="size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background">
-                      <Image src={brand()} class={channel()?.protocol === "anthropic" ? "size-4" : "size-[15px]"}
-                        style={channel()?.protocol === "anthropic" ? undefined : { tintColor: token("foreground") }} />
-                    </View>
-                    <Text class="min-w-0 flex-1 truncate text-[13px] font-semibold text-foreground" tooltip={
-                      <Tooltip class="max-w-[360px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
-                        <Text class="text-[13px] font-medium text-foreground">{name()}</Text>
-                        <Text class="text-xs text-muted-foreground">{serviceHost()}</Text>
-                      </Tooltip>
-                    }>{name()}</Text>
-                  </TableCell>
-                  <TableCell class="w-[22%] min-w-0 shrink-0 px-2">
-                    <Text class="truncate font-mono text-xs text-muted-foreground">{serviceHost()}</Text>
-                  </TableCell>
-                  <TableCell class="w-[19%] min-w-0 shrink-0 items-start px-2">
-                    <If when={channel()}>
-                      {value => <Text class="max-w-full truncate rounded-md border border-border bg-card px-1.5 py-0.5 text-[11px] text-muted-foreground">{protocolLabel(value().protocol)}</Text>}
-                    </If>
-                  </TableCell>
-                  <TableCell class="w-[13%] shrink-0 px-2">
-                    <Text class="text-xs tabular-nums text-muted-foreground">{group().models.length}</Text>
-                  </TableCell>
-                  <TableCell class="w-[64px] shrink-0 flex-row items-center gap-1 px-2">
-                    <If when={channel()}>
-                      {value => (
-                        <Button
-                          testID={`channels-edit-${group().id}`}
-                          accessibilityLabel={t("channels.editNamed", { name: name() })}
-                          disabled={props.editDisabled}
-                          onPress={() => props.edit(value().id)}
-                          class="size-7 items-center justify-center rounded-md hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-                        >
-                          <Image src={editIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
-                        </Button>
-                      )}
-                    </If>
-                  </TableCell>
-                </TableRow>
-                <If when={isExpanded()}>
-                  <TableRow class="border-b border-border bg-background/30">
-                    <TableCell class="w-full px-2 pb-2 pl-9 pt-1.5">
-                      <View class="overflow-hidden rounded-lg border border-border bg-card">
-                        <Table testID={`models-table-${group().id}`} accessibilityLabel={t("models.table", { name: name() })} class="w-full">
-                          <TableHeader>
-                            <TableRow testID={`models-header-${group().id}`} class="h-[31px] items-center border-b border-border bg-muted/70">
-                              <TableHead class="min-w-0 flex-1 px-2.5">
-                                <Text class="truncate text-[11px] font-medium text-muted-foreground">{t("models.name")}</Text>
-                              </TableHead>
-                              <TableHead class="w-[24%] shrink-0 px-2">
-                                <Text class="truncate text-[11px] font-medium text-muted-foreground">{t("models.model")}</Text>
-                              </TableHead>
-                              <TableHead class="w-[368px] shrink-0 px-2">
-                                <Text class="truncate text-[11px] font-medium text-muted-foreground">{t("models.actions")}</Text>
-                              </TableHead>
-                            </TableRow>
-                          </TableHeader>
-                          <TableBody>
-                            <If when={group().models.length > 0} else={
-                              <TableRow class="h-[38px] items-center">
-                                <TableCell testID={`channels-empty-${group().id}`} class="px-2.5">
-                                  <Text class="text-xs text-muted-foreground">{t("channels.noEnabledModels")}</Text>
-                                </TableCell>
-                              </TableRow>
-                            }>
-                              <Each of={group().models} key={row => row.id}>
-                                {row => (
-                                  <ModelLine row={row()} channel={channel()} price={props.price} editLimits={props.editLimits} onHistory={props.onHistory} disabled={props.editDisabled} switching={props.switching(row().id)}
-                                    setDefault={() => props.setDefault(row().id)} clearDefault={props.clearDefault} test={() => props.test(row())} />
-                                )}
-                              </Each>
-                            </If>
-                          </TableBody>
-                        </Table>
+    <View selectable class="overflow-hidden rounded-[14px] border border-border bg-card">
+      <Table testID="channels-table" accessibilityLabel={t("channels.table")} class="w-full">
+        <TableHeader style={{ userSelect: "none" }}>
+          <TableRow testID="channels-header" class="h-[34px] items-center border-b border-border bg-muted/70">
+            <TableHead class={`${cols.name} px-3`}>
+              <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.nameOrModel")}</Text>
+            </TableHead>
+            <TableHead class={cols.host}>
+              <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.hostOrModelId")}</Text>
+            </TableHead>
+            <TableHead class={cols.status}>
+              <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.protocolOrDefault")}</Text>
+            </TableHead>
+            <TableHead class={cols.actions}>
+              <Text class="truncate text-xs font-medium text-muted-foreground">{t("channels.operations")}</Text>
+            </TableHead>
+          </TableRow>
+        </TableHeader>
+        <TableBody>
+          <Each of={props.groups} key={group => group.id}>
+            {group => {
+              const channel = () => group().channel;
+              const name = () => channel()?.name ?? t("channels.unassigned");
+              const isExpanded = () => expanded(group());
+              const serviceHost = () => channel() ? host(channel()!) : "—";
+              const brand = () => channel()?.protocol === "anthropic" ? claudeIcon
+                : channel() && channel()!.protocol !== "gemini" ? openAiIcon : providerIcon;
+              return (
+                <TableBody testID={`channels-group-${group().id}`}>
+                  <TableRow testID={`channels-row-${group().id}`} class="h-[46px] items-center border-b border-border bg-muted/35 hover:bg-muted/60">
+                    <TableCell class={`${cols.name} flex-row items-center gap-2 px-3`}>
+                      <Button
+                        testID={`channels-toggle-${group().id}`}
+                        accessibilityLabel={t("channels.toggleNamed", { name: name() })}
+                        expanded={isExpanded()}
+                        disabled={!!props.query}
+                        onPress={() => props.toggle(group().id)}
+                        style={{ userSelect: "none" }}
+                        class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-70 focus-visible:ring-2 focus-visible:ring-primary"
+                      >
+                        <Image src={isExpanded() ? downIcon : rightIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
+                      </Button>
+                      <View class="size-7 shrink-0 items-center justify-center rounded-md border border-border bg-background">
+                        <Image src={brand()} class={channel()?.protocol === "anthropic" ? "size-4" : "size-[15px]"}
+                          style={channel()?.protocol === "anthropic" ? undefined : { tintColor: token("foreground") }} />
                       </View>
+                      <Text class="min-w-0 shrink truncate text-[13px] font-semibold text-foreground" tooltip={
+                        <Tooltip class="max-w-[360px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
+                          <Text class="text-[13px] font-medium text-foreground">{name()}</Text>
+                          <Text class="text-xs text-muted-foreground">{serviceHost()}</Text>
+                        </Tooltip>
+                      }>{name()}</Text>
+                      <Text class="shrink-0 rounded-full border border-border bg-background/80 px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
+                        {group().models.length}
+                      </Text>
+                    </TableCell>
+                    <TableCell class={`${cols.host} min-w-0`}>
+                      <Text class="truncate font-mono text-xs text-muted-foreground">{serviceHost()}</Text>
+                    </TableCell>
+                    <TableCell class={`${cols.status} min-w-0 items-start`}>
+                      <If when={channel()}>
+                        {value => (
+                          <Text class="max-w-full truncate rounded-md border border-border bg-card px-1.5 py-0.5 text-[11px] font-medium text-muted-foreground">
+                            {protocolLabel(value().protocol)}
+                          </Text>
+                        )}
+                      </If>
+                    </TableCell>
+                    <TableCell style={{ userSelect: "none" }} class={`${cols.actions} flex-row items-center`}>
+                      <If when={channel()}>
+                        {value => (
+                          <Button
+                            testID={`channels-edit-${group().id}`}
+                            accessibilityLabel={t("channels.editNamed", { name: name() })}
+                            disabled={props.editDisabled}
+                            onPress={() => props.edit(value().id)}
+                            class="h-7 shrink-0 cursor-pointer flex-row items-center justify-center gap-1 rounded-[7px] border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                          >
+                            <Image src={editIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
+                            <Text class="text-xs font-medium text-foreground">{t("channels.editAction")}</Text>
+                          </Button>
+                        )}
+                      </If>
                     </TableCell>
                   </TableRow>
-                </If>
-              </TableBody>
-            );
-          }}
-        </Each>
-      </TableBody>
-    </Table>
+                  <If when={isExpanded()}>
+                    <TableBody testID={`models-table-${group().id}`} accessibilityLabel={t("models.table", { name: name() })}>
+                      <If when={group().models.length > 0} else={
+                        <TableRow class="h-[40px] items-center border-b border-border">
+                          <TableCell testID={`channels-empty-${group().id}`} class="pl-11 pr-3">
+                            <Text class="text-xs text-muted-foreground">{t("channels.noEnabledModels")}</Text>
+                          </TableCell>
+                        </TableRow>
+                      }>
+                        <Each of={group().models} key={row => row.id}>
+                          {row => {
+                            const outcome = () => {
+                              const current = props.testing.results().get(row().id);
+                              return current?.testVersion === row().testVersion ? current : undefined;
+                            };
+                            return (
+                              <ModelLine row={row()} channel={channel()} defaultContextWindow={props.defaultContextWindow}
+                                testing={props.testing} outcome={outcome()}
+                                editSettings={props.editSettings} onTestDetails={props.onTestDetails}
+                                disabled={props.editDisabled} dialogLocked={props.dialogLocked} switching={props.switching(row().id)}
+                                setDefault={() => props.setDefault(row().id)} test={() => props.testing.startSingle(row())} />
+                            );
+                          }}
+                        </Each>
+                      </If>
+                    </TableBody>
+                  </If>
+                </TableBody>
+              );
+            }}
+          </Each>
+        </TableBody>
+      </Table>
+    </View>
   );
 }
 
 function ModelLine(props: {
   row: ModelRow;
   channel?: ChannelRow;
+  defaultContextWindow: string;
+  testing: ModelTesting;
+  outcome?: ModelTestOutcome;
   disabled: boolean;
+  dialogLocked: boolean;
   switching: boolean;
   setDefault: () => void;
-  clearDefault: () => void;
   test: () => void;
-  onHistory: (id: string) => void;
-  price: (target: PricingTarget) => void;
-  editLimits: (target: LimitsTarget) => void;
+  onTestDetails: (receipt: ModelTestReceipt) => void;
+  editSettings: (target: ModelSettingsTarget) => void;
 }) {
   const showId = () => props.row.model !== props.row.name;
-  const historyLabel = () => [t("models.history"), props.channel?.name ?? t("channels.unassigned"), props.row.name, props.row.id].join(" · ");
   const modelName = () => [props.channel?.name, props.row.name, ...(showId() ? [props.row.model] : [])].join(" · ");
-  const clearLabel = () => t("models.clearDefault", { name: modelName() });
+  const hasExplicitContext = () => props.row.contextWindowTokens != null && Number.isFinite(props.row.contextWindowTokens) && props.row.contextWindowTokens > 0;
+  const contextLabel = () => formatContextLabel(props.row.contextWindowTokens, props.defaultContextWindow);
+  const isRowRunning = () => props.testing.isRunning(props.row.id);
+  const isRowStopping = () => props.testing.isStopping(props.row.id);
+  const noKey = () => props.channel?.hasEnabledGrant === false;
+  const testDisabled = () => props.dialogLocked || !props.testing.canTest(props.row.id) || !props.row.testVersion || !props.row.origin || noKey();
   return (
-    <TableRow testID={`models-row-${props.row.id}`} class={`h-[40px] items-center border-b border-border last:border-b-0 ${
-      props.row.isDefault ? "bg-accent/60" : "hover:bg-muted/50"
+    <TableRow testID={`models-row-${props.row.id}`} class={`h-[44px] items-center border-b border-border ${
+      props.row.isDefault ? "bg-accent/55" : "hover:bg-foreground/[0.04]"
     }`}>
-      <TableCell class="min-w-0 flex-1 flex-row items-center gap-2 px-2.5">
+      <TableCell class={`${cols.name} flex-row items-center gap-2 pl-10 pr-3`}>
         <If when={props.row.protocol === "anthropic"} else={
           <Image src={props.row.protocol === "gemini" ? providerIcon : openAiIcon} class="size-4 shrink-0" style={{ tintColor: token("foreground") }} />
         }>
           <Image src={claudeIcon} class="size-4 shrink-0" />
         </If>
-        <Button testID={`models-history-${props.row.id}`} accessibilityLabel={historyLabel()} onPress={() => props.onHistory(props.row.id)}
-          class="h-7 min-w-0 flex-1 flex-row items-center gap-1 rounded-md hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary"
+        <Text
+          class="min-w-0 shrink truncate text-[13px] font-medium text-foreground"
           tooltip={
             <Tooltip class="max-w-[360px] gap-1 rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
               <Text class="text-[13px] font-medium text-foreground">{props.row.name}</Text>
               <If when={showId()}><Text class="font-mono text-xs text-muted-foreground">{props.row.model}</Text></If>
               <If when={props.row.protocol === "gemini"}><Text class="text-xs text-muted-foreground">{t("models.geminiLimit")}</Text></If>
-              <Text class="text-xs text-primary">{t("models.history")} · {props.row.id}</Text>
             </Tooltip>
-          }>
-          <Text class="min-w-0 shrink truncate text-[13px] font-medium text-primary">{props.row.name}</Text>
-          <Image src={rightIcon} class="size-3.5 shrink-0" style={{ tintColor: token("primary") }} />
-        </Button>
+          }
+        >{props.row.name}</Text>
+        <Text
+          testID={`models-context-${props.row.id}`}
+          accessibilityLabel={t(hasExplicitContext() ? "models.contextBadge" : "models.contextDefaultBadge", { value: contextLabel() })}
+          class={`shrink-0 rounded border px-1.5 py-0.5 font-mono text-[10px] tabular-nums ${
+            hasExplicitContext()
+              ? "border-foreground/[0.14] bg-muted/70 font-medium text-foreground/85"
+              : "border-border bg-transparent text-muted-foreground"
+          }`}
+        >{contextLabel()}</Text>
       </TableCell>
-      <TableCell class="w-[24%] min-w-0 shrink-0 px-2">
-        <Text class="truncate font-mono text-xs text-muted-foreground">{showId() ? props.row.model : "—"}</Text>
+      <TableCell class={`${cols.host} min-w-0`}>
+        <Text class="truncate font-mono text-xs text-muted-foreground">{props.row.model}</Text>
       </TableCell>
-      <TableCell class="w-[368px] shrink-0 flex-row items-center gap-1 px-2">
-        <If when={props.channel}>
-          <Button
-            testID={`models-pricing-${props.row.id}`}
-            accessibilityLabel={t("pricing.edit", { name: modelName() })}
-            disabled={props.disabled}
-            onPress={() => props.price({ id: props.row.id, name: modelName() })}
-            class="h-[26px] w-[60px] shrink-0 items-center justify-center rounded-[7px] border border-border bg-card px-2 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            <Text class="text-xs font-medium text-foreground">{t("pricing.action")}</Text>
-          </Button>
-          <Button
-            testID={`models-limits-${props.row.id}`}
-            accessibilityLabel={t("limits.edit", { name: modelName() })}
-            disabled={props.disabled || !props.row.testVersion}
-            onPress={() => props.editLimits({ id: props.row.id, name: modelName(), version: props.row.testVersion })}
-            class="h-[26px] w-[60px] shrink-0 items-center justify-center rounded-[7px] border border-border bg-card px-2 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-          >
-            <Text class="text-xs font-medium text-foreground">{t("limits.action")}</Text>
-          </Button>
-        </If>
-        <Button
-          testID={`models-test-${props.row.id}`}
-          accessibilityLabel={t("models.test", { name: props.row.name })}
-          disabled={props.disabled}
-          onPress={props.test}
-          class="h-[26px] w-[68px] shrink-0 items-center justify-center rounded-[7px] border border-border bg-card px-2 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-        >
-          <Text class="text-xs font-medium text-foreground">{t("settings.test")}</Text>
-        </Button>
+      <TableCell style={{ userSelect: "none" }} class={`${cols.status} flex-row items-center`}>
         <If when={props.row.isDefault} else={
           <Button
             testID={`models-set-default-${props.row.id}`}
             disabled={props.disabled}
             onPress={props.setDefault}
-            class="h-[26px] min-w-0 flex-1 items-center justify-center rounded-[7px] px-1.5 hover:bg-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            class="h-7 cursor-pointer items-center justify-center rounded-[7px] px-2 transition-colors duration-150 hover:bg-accent active:opacity-80 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
           >
             <Text class="truncate text-xs font-medium text-primary">{props.switching ? t("models.saving") : t("models.setDefault")}</Text>
           </Button>
         }>
-          <View testID={`models-default-${props.row.id}`} class="min-w-0 flex-1 flex-row items-center justify-center gap-1">
+          <View testID={`models-default-${props.row.id}`} class="flex-row items-center gap-1">
             <Image src={checkIcon} class="size-3.5 shrink-0" style={{ tintColor: token("primary") }} />
             <Text class="min-w-0 shrink truncate text-xs font-semibold text-primary">{t("models.defaultModel")}</Text>
-            <Button testID={`models-clear-default-${props.row.id}`} disabled={props.disabled} onPress={props.clearDefault}
-              accessibilityLabel={clearLabel()} tooltip={
-                <Tooltip class="max-w-[360px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
-                  <Text class="text-xs text-foreground">{clearLabel()}</Text>
-                </Tooltip>
-              }
-              class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-              <Image src={closeIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
-            </Button>
           </View>
+        </If>
+      </TableCell>
+      <TableCell style={{ userSelect: "none" }} class={`${cols.actions} flex-row items-center gap-1.5`}>
+        <If when={props.channel} else={<View class="size-7 shrink-0" />}>
+          <Button
+            testID={`models-settings-${props.row.id}`}
+            accessibilityLabel={t("models.settingsNamed", { name: modelName() })}
+            tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{t("models.settingsAction")}</Text></Tooltip>}
+            disabled={props.disabled || !props.row.testVersion}
+            onPress={() => props.editSettings({ id: props.row.id, name: modelName(), version: props.row.testVersion })}
+            class={iconActionClass}
+          >
+            <Image src={settingsIcon} class="size-3.5" style={{ tintColor: token("foreground") }} />
+          </Button>
+        </If>
+        <If when={isRowRunning()} else={
+          <Button
+            testID={`models-test-${props.row.id}`}
+            accessibilityLabel={t("models.test", { name: props.row.name })}
+            accessibilityDescription={noKey() ? t("channels.noKey") : undefined}
+            tooltip={noKey() ? (
+              <Tooltip class="max-w-[280px] rounded-md border border-border bg-card px-2.5 py-2 shadow-sm">
+                <Text class="text-xs text-destructive">{t("channels.noKey")}</Text>
+              </Tooltip>
+            ) : undefined}
+            disabled={testDisabled()}
+            onPress={props.test}
+            class={rowActionClass}
+          >
+            <Text class="text-xs font-medium text-foreground">{t("settings.test")}</Text>
+          </Button>
+        }>
+          <Button
+            testID={`models-stop-${props.row.id}`}
+            accessibilityLabel={t("settings.stop")}
+            disabled={isRowStopping()}
+            onPress={() => props.testing.stopOne(props.row.id)}
+            class={rowStopClass}
+          >
+            <Text class="text-xs font-medium text-destructive">
+              {isRowStopping() ? t("settings.stopping") : t("settings.stop")}
+            </Text>
+          </Button>
+        </If>
+        <If when={props.outcome}>
+          {outcome => <TestBadge id={props.row.id} outcome={outcome()} onDetails={props.onTestDetails} />}
         </If>
       </TableCell>
     </TableRow>
@@ -362,60 +537,28 @@ function ModelLine(props: {
 export function Models(props: {
   channels: ChannelRow[];
   models: ModelRow[];
-  onHistory: (id: string) => void;
-  onTestHistory: (id: string) => void;
+  defaultContextWindow: string;
   onTestDetails: (receipt: ModelTestReceipt) => void;
   view: ModelView;
   testing: ModelTesting;
   pricing: PricingActions;
   limits: LimitsActions;
+  channelApiKey: Gateway["channelApiKey"];
   discoverChannel: Gateway["discoverChannel"];
   saveChannel: SaveChannel;
   setDefault: (id: string) => Promise<boolean>;
-  clearDefault: () => Promise<boolean>;
-  setModelsEnabled: SaveModelBatch;
-  reorderModels: (previous: string[], ordered: string[], dialogOpen: () => boolean) => Promise<boolean>;
 }) {
-  const { editing, ordering, batching, search, collapsed, confirming, limitsTarget } = props.view;
-  const pricingTarget = signal<PricingTarget>();
+  const { editing, search, collapsed, settingsTarget } = props.view;
   const switching = signal<string | null>(null);
   const activeChannel = computed(() => editing() === null ? undefined : props.channels.find(item => item.id === editing()) ?? undefined);
-  const groups = computed<ChannelGroup[]>(() => {
-    const byChannel = new Map<string, ChannelGroup>();
-    for (const channel of props.channels) byChannel.set(channel.id, { id: channel.id, channel, models: [] });
-    for (const row of props.models) {
-      let group = byChannel.get(row.channelId);
-      if (!group && row.channelId === "") {
-        group = { id: "unassigned", models: [] };
-        byChannel.set("", group);
-      }
-      group?.models.push(row);
-    }
-    const result = [...byChannel.values()];
-    return result.some(group => !group.channel) ? result : result.filter(group => group.models.length || group.channel);
-  });
-  const filteredGroups = computed(() => {
-    const query = search().trim().toLowerCase();
-    return groups().flatMap(group => {
-      const channel = group.channel;
-      const channelMatched = !query || !!channel && [channel.name, channel.protocol, protocolLabel(channel.protocol), host(channel)]
-        .some(value => value.toLowerCase().includes(query));
-      const models = channelMatched ? group.models : group.models.filter(row =>
-        [row.name, row.model, row.protocol, protocolLabel(row.protocol)].some(value => value.toLowerCase().includes(query)),
-      );
-      return models.length || channelMatched && channel ? [{ ...group, models }] : [];
-    });
-  });
-  const preview = modelConfirmation(confirming, () => props.models);
-  const target = computed(() => preview() ?? testedModel(props.models, props.testing.current()));
-  const locked = () => props.testing.blocked() || confirming() !== null || switching() !== null || !!pricingTarget() || !!limitsTarget() || ordering() || batching();
+  const groups = computed(() => filterChannelGroups(props.channels, props.models, ""));
+  const filteredGroups = computed(() => filterChannelGroups(props.channels, props.models, search()));
+  const dialogLocked = () => editing() !== null || switching() !== null || !!settingsTarget();
+  const locked = () => props.testing.blocked() || dialogLocked();
 
   cleanup(() => {
     editing.set(null);
-    limitsTarget.set(undefined);
-    ordering.set(false);
-    batching.set(false);
-    confirming.set(null);
+    settingsTarget.set(undefined);
   });
 
   function toggleChannel(id: string) {
@@ -441,24 +584,16 @@ export function Models(props: {
   return (
     <>
       <View class="min-h-0 flex-1 gap-2.5">
-        <If when={props.testing.firstUse() && !target() && !search().trim() && groups().length > 0}>
-          <Text role="text" testID="setup-choose" accessibilityLiveRegion="polite" class="shrink-0 text-[13px] text-muted-foreground">
-            {modelSetup(props).step === "key" ? t("setup.keyHint") : props.models.length ? t("setup.choose") : t("setup.enableHint")}
-          </Text>
-        </If>
-        <DetachedTest scope="models" models={props.models} testing={props.testing} />
-        <If when={target()}>
-          {model => (
-            <View class="shrink-0 rounded-[14px] border border-border bg-card px-[18px] py-2.5">
-              <ModelTest scope="models" model={model()} channel={props.channels.find(row => row.id === model().channelId)}
-                testing={props.testing} confirming={!!preview()} onHistory={props.onTestHistory} onDetails={props.onTestDetails}
-                setConfirming={() => confirming.set(null)} />
-            </View>
-          )}
+        <If when={props.testing.firstUse() && !search().trim() && groups().length > 0}>
+          <View selectable class="shrink-0">
+            <Text role="text" testID="setup-choose" accessibilityLiveRegion="polite" class="text-[13px] text-muted-foreground">
+              {modelSetup(props).step === "key" ? t("setup.keyHint") : props.models.length ? t("setup.choose") : t("setup.enableHint")}
+            </Text>
+          </View>
         </If>
         <Scroll class="min-h-0 flex-1" contentClass="pb-4">
           <If when={filteredGroups().length > 0} else={
-            <View class="items-center gap-2 rounded-[14px] border border-border bg-card px-5 py-9">
+            <View selectable class="items-center gap-2 rounded-[14px] border border-border bg-card px-5 py-9">
               <If when={props.models.length > 0 || props.channels.length > 0} else={
                 <Text testID="models-empty" class="text-sm text-muted-foreground">{t("models.empty")}</Text>
               }>
@@ -466,36 +601,29 @@ export function Models(props: {
                   <Text testID="models-empty" class="text-sm text-muted-foreground">{t("models.empty")}</Text>
                 }>
                   <Text testID="models-no-results" class="text-sm text-muted-foreground">{t("models.noResults")}</Text>
-                  <Button testID="models-reset" onPress={() => search.set("")} class="h-7 justify-center rounded-lg px-3 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
+                  <Button testID="models-reset" style={{ userSelect: "none" }} onPress={() => search.set("")} class="h-7 cursor-pointer justify-center rounded-lg px-3 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
                     <Text class="text-[13px] font-medium text-primary">{t("models.reset")}</Text>
                   </Button>
                 </If>
               </If>
             </View>
           }>
-            <View class="overflow-hidden rounded-[14px] border border-border bg-card">
-              <ChannelTable groups={filteredGroups()} query={search().trim()} collapsed={collapsed()} editDisabled={locked()} onHistory={props.onHistory}
-                edit={editing.set} toggle={toggleChannel} switching={id => switching() === id}
-                setDefault={id => void setDefault(id)} clearDefault={() => void props.clearDefault()} test={confirming.set} price={pricingTarget.set} editLimits={limitsTarget.set} />
-            </View>
+            <ChannelTable groups={filteredGroups()} query={search().trim()} collapsed={collapsed()}
+              defaultContextWindow={props.defaultContextWindow} editDisabled={locked()} dialogLocked={dialogLocked()}
+              testing={props.testing}
+              edit={editing.set} toggle={toggleChannel} switching={id => switching() === id}
+              setDefault={id => void setDefault(id)} onTestDetails={props.onTestDetails}
+              editSettings={settingsTarget.set} />
           </If>
         </Scroll>
       </View>
-      <If when={ordering()}>
-        <ModelOrder models={props.models} channels={props.channels} blocked={props.testing.blocked()} save={props.reorderModels} close={() => ordering.set(false)} />
-      </If>
-      <If when={batching()}>
-        <ModelBatch channels={props.channels} blocked={props.testing.blocked()} save={props.setModelsEnabled} close={() => batching.set(false)} />
-      </If>
-      <If when={pricingTarget()}>
-        {target => <ModelPricingForm target={target()} pricing={props.pricing} close={() => pricingTarget.set(undefined)} />}
-      </If>
-      <If when={limitsTarget()}>
-        {target => <ModelLimitsForm target={target()} limits={props.limits} close={() => limitsTarget.set(undefined)}
+      <If when={settingsTarget()}>
+        {target => <ModelSettingsForm target={target()} limits={props.limits} pricing={props.pricing} close={() => settingsTarget.set(undefined)}
+          blocked={props.testing.blocked()}
           stale={!props.models.some(row => row.id === target().id && row.testVersion === target().version)} />}
       </If>
       <If when={editing() !== null}>
-        <ChannelForm channel={activeChannel()} discover={props.discoverChannel} save={props.saveChannel} close={saved => {
+        <ChannelForm channel={activeChannel()} loadApiKey={props.channelApiKey} discover={props.discoverChannel} save={props.saveChannel} close={saved => {
           if (saved) {
             search.set("");
             if (editing()) collapsed.update(previous => {

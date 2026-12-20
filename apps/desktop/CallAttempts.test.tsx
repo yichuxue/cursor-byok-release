@@ -24,7 +24,6 @@ test("the local timeline keeps six recorded timestamps at millisecond precision 
   for (const [locale, title, eventLabel, textLabel] of [
     ["zh-CN", "时间线（本地时间）", "首个事件", "首段文本"],
     ["en-US", "Timeline (local time)", "First event", "First text"],
-    ["pt-BR", "Linha do tempo (hora local)", "Primeiro evento", "Primeiro texto"],
   ]) {
     const app = await attemptTimeline({
       createdAtMs: start, startedAtMs: start + 5, responseAtMs: start + 40,

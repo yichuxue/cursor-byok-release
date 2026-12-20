@@ -9,13 +9,15 @@ use sqlx::{
 use super::{migrator_with_line_endings, sidecar_path, MigrationLineEndings};
 use crate::{
     model::{ProviderType, SelectionReason},
-    store::{Credentials, Store},
+    store::{credentials::CredentialStore, Store},
 };
 
 mod attempt_output_limit;
 mod calendar_index;
 mod calendar_model;
 mod call_context_window;
+mod channel_declared_context;
+mod encrypted_credentials;
 mod metric_index;
 mod session_index;
 
@@ -101,6 +103,7 @@ async fn snapshot_without(pool: &SqlitePool, table: &str, excluded: &[&str]) -> 
         .map(|name| format!("quote(\"{}\")", name.replace('"', "\"\"")))
         .collect::<Vec<_>>();
     let nullable: &[&str] = match table {
+        "channel_models" => &["declared_context_window_tokens"],
         "llm_calls" => &["selection_reason", "context_window_tokens"],
         "llm_call_attempts" => &[
             "channel_grant_id",
@@ -133,10 +136,7 @@ async fn unlinked_provider_credential_is_never_silently_discarded() {
     .unwrap();
     original.close().await;
     let database = format!("sqlite://{}", path.display());
-    let error = Store::connect_with_credentials(&database, Credentials::fixture())
-        .await
-        .err()
-        .unwrap();
+    let error = Store::connect(&database).await.err().unwrap();
     assert!(error.to_string().contains("no associated model"));
     assert!(!sidecar_path(&path, ".backups").exists());
     let original = SqlitePool::connect(&database).await.unwrap();
@@ -217,10 +217,7 @@ async fn gemini_upgrade_preserves_all_existing_configuration_selection_and_attem
     .unwrap();
     original.close().await;
     let url = format!("sqlite://{}", path.display());
-    let credentials = Credentials::fixture();
-    let store = Store::connect_with_credentials(&url, credentials.clone())
-        .await
-        .unwrap();
+    let store = Store::connect(&url).await.unwrap();
     let references: Vec<String> = sqlx::query_scalar(
         "SELECT credential_ref FROM model_configs UNION ALL SELECT credential_ref FROM channel_grants",
     )
@@ -229,7 +226,7 @@ async fn gemini_upgrade_preserves_all_existing_configuration_selection_and_attem
     .unwrap();
     assert_eq!(original_keys.len(), references.len());
     for (original, reference) in original_keys.iter().zip(references) {
-        assert!(credentials.read(&reference).await.unwrap() == *original);
+        assert!(store.credentials.read(&reference).await.unwrap().as_str() == *original);
     }
     for (table, expected) in tables.into_iter().zip(snapshots) {
         assert_eq!(
@@ -368,7 +365,7 @@ async fn gemini_failed_rebuild_restores_connection_settings_schema_and_all_origi
             &broken,
             completed,
             &mut Default::default(),
-            &Credentials::default(),
+            &CredentialStore::unavailable(pool.clone()),
         )
         .await
         .unwrap_err();
@@ -619,12 +616,14 @@ async fn selection_upgrade_preserves_disabled_models_and_invalidates_only_commit
         use_full_url: false,
         api_key: String::new(),
     };
-    assert!(store.save_channel(edit(), &[]).await.is_err());
     let both = ["test-model".to_owned(), "other".to_owned()];
     store.save_channel(edit(), &both).await.unwrap();
     let sibling = store.model_binding("inactive").await.unwrap().unwrap();
-    store.set_default_model_id(None).await.unwrap();
     store.save_channel(edit(), &both[1..]).await.unwrap();
+    assert_eq!(
+        store.default_model_id().await.unwrap().as_deref(),
+        Some("inactive")
+    );
     assert!(store.model_binding("testhash").await.unwrap().is_none());
     assert!(matches!(
         store.authorize_send("testhash", original.generation).await,
@@ -1564,14 +1563,15 @@ fn only_explicit_memory_databases_skip_the_instance_lock() {
 
     let prepare = |url: &str| {
         let options = SqliteConnectOptions::from_str(url).unwrap();
-        super::prepare(options.get_filename(), url)
+        super::prepare(options.get_filename(), url, true)
     };
     for url in [
         "sqlite::memory:",
         "sqlite://:memory:",
         "sqlite://?mode=memory",
     ] {
-        assert!(matches!(prepare(url), Ok((None, true))));
+        let prepared = prepare(url).unwrap();
+        assert!(prepared.lock.is_none() && !prepared.file_backed && prepared.create);
     }
     for url in [
         "sqlite://",

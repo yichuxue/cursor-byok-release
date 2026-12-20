@@ -6,7 +6,7 @@ fn validate_message(key: &str, text: &str) -> Result<(), String> {
     let text = text.trim();
     if (key.contains('.') && text == key)
         || text.split_once('.').is_some_and(|(locale, reference)| {
-            reference == key && matches!(locale, "en" | "en-US" | "zh" | "zh-CN" | "pt" | "pt-BR")
+            reference == key && matches!(locale, "en" | "en-US" | "zh" | "zh-CN")
         })
     {
         return Err(format!("unresolved translation reference at {key}"));
@@ -86,7 +86,6 @@ fn desktop_catalogs_have_the_same_keys_and_parameters() -> Result<(), String> {
     check(&[
         ("zh", include_str!("../../../locales/zh.yml")),
         ("en", include_str!("../../../locales/en.yml")),
-        ("pt", include_str!("../../../locales/pt.yml")),
     ])
 }
 
@@ -94,7 +93,7 @@ fn desktop_catalogs_have_the_same_keys_and_parameters() -> Result<(), String> {
 fn allows_reordered_parameters_and_multiline_translations() -> Result<(), String> {
     check(&[
         ("en", "usage:\n  calls: |\n    %{status}: %{count}\n"),
-        ("pt", "usage: {calls: '%{count} chamadas: %{status}'}"),
+        ("zh", "usage: {calls: '%{count} 次调用：%{status}'}"),
     ])
 }
 
@@ -119,16 +118,16 @@ fn rejects_identical_malformed_placeholders_in_every_catalog() {
         "%{count} %{other",
     ] {
         let source = format!("usage: {{calls: '{invalid}'}}");
-        let error = check(&[("zh", &source), ("en", &source), ("pt", &source)]).unwrap_err();
+        let error = check(&[("zh", &source), ("en", &source)]).unwrap_err();
         assert!(error.contains("placeholder at usage.calls"), "{error}");
     }
 }
 
 #[test]
 fn rejects_untranslated_keys_and_locale_fallback_text() {
-    for value in ["usage.calls", "zh.usage.calls", "pt-BR.usage.calls"] {
+    for value in ["usage.calls", "zh.usage.calls", "en-US.usage.calls"] {
         let source = format!("usage: {{calls: ' {value} '}}");
-        let error = check(&[("pt", &source)]).unwrap_err();
+        let error = check(&[("en", &source)]).unwrap_err();
         assert!(error.contains("reference at usage.calls"), "{error}");
     }
 }
@@ -139,10 +138,10 @@ fn rejects_missing_extra_or_misparameterized_keys() {
     for (source, key) in [
         ("usage: {tokens: Tokens}", "usage.calls"),
         ("usage: {calls: '%{count}', tokens: Tokens}", "usage.tokens"),
-        ("usage: {calls: Chamadas}", "usage.calls"),
+        ("usage: {calls: 调用}", "usage.calls"),
         ("usage: {calls: '%{total}'}", "usage.calls"),
     ] {
-        let error = check(&[reference, ("pt", source)]).unwrap_err();
+        let error = check(&[reference, ("zh", source)]).unwrap_err();
         assert!(error.contains(key), "{error}");
     }
 }

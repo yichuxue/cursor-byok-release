@@ -19,7 +19,6 @@ test("the localized tabs and session action fit the minimum window and selecting
   for (const [locale, callLabel, sessionLabel, select, hint] of [
     ["zh-CN", "调用 ID", "会话 ID", "全选", "选中一个 ID 后，使用系统的“复制”命令。"],
     ["en-US", "Call ID", "Session ID", "Select all", "Select an ID, then use your system’s Copy command."],
-    ["pt-BR", "ID da chamada", "ID da sessão", "Selecionar tudo", "Selecione um ID e use o comando Copiar do sistema."],
   ]) {
     const app = await identifiers(id, session, "cursor_editor", locale);
     for (const selector of ["call-tab-details", "call-tab-attempts", "call-tab-identifiers", "call-id", "call-session-id", "call-id-select", "call-session-id-select", "call-session-history", "call-id-hint"]) {

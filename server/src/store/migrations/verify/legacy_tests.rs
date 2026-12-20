@@ -3,7 +3,7 @@ use std::{borrow::Cow, path::Path};
 use sqlx::{migrate::Migrator, sqlite::SqliteConnectOptions, Connection, SqliteConnection};
 
 use super::super::ALL_MIGRATIONS;
-use crate::store::{Credentials, Store};
+use crate::store::Store;
 
 async fn original(path: &Path) -> SqliteConnection {
     let mut connection = SqliteConnection::connect_with(
@@ -48,12 +48,9 @@ async fn preserves_original_base_relative_and_absolute_destinations() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("legacy.db");
     original(&path).await.close().await.unwrap();
-    let store = Store::connect_with_credentials(
-        &format!("sqlite://{}", path.display()),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let store = Store::connect(&format!("sqlite://{}", path.display()))
+        .await
+        .unwrap();
     for (id, expected, full) in [
         ("standard", "https://provider.invalid/v1///", false),
         (
@@ -91,10 +88,7 @@ async fn rolls_back_a_changed_destination_even_when_channel_and_model_agree() {
         .unwrap();
         connection.close().await.unwrap();
         let url = format!("sqlite://{}", path.display());
-        let error = Store::connect_with_credentials(&url, Credentials::fixture())
-            .await
-            .err()
-            .unwrap();
+        let error = Store::connect(&url).await.err().unwrap();
         assert!(error.to_string().contains("provider conversion"), "{error}");
         let mut original = SqliteConnection::connect(&url).await.unwrap();
         let restored: bool = sqlx::query_scalar(

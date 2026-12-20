@@ -737,7 +737,43 @@ async fn bidi_handler(
     }
 
     // Route discovery for a new RunInference request_id.
-    let inference_decode = decode_append(&payload);
+    let result = discover_bidi_route(
+        proxy,
+        &inference_service,
+        token,
+        &request_id,
+        append_seqno,
+        &payload,
+        method,
+        uri,
+        version,
+        headers,
+        body,
+    )
+    .await;
+    if append_seqno == 0 {
+        if let Err(error) = &result {
+            inference_service.fail_handshake(&request_id, token, error);
+        }
+    }
+    result
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn discover_bidi_route(
+    proxy: CursorProxy,
+    inference_service: &InferenceService,
+    token: crate::cursor::services::official_catalog::TokenKey,
+    request_id: &str,
+    append_seqno: i64,
+    payload: &[u8],
+    method: Method,
+    uri: Uri,
+    version: Version,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Result<Response<Body>> {
+    let inference_decode = decode_append(payload);
     if let Ok(message) = &inference_decode {
         let starts_inference = matches!(
             message.message.as_ref(),
@@ -747,7 +783,7 @@ async fn bidi_handler(
         );
         if starts_inference {
             let route = inference_service
-                .begin(&request_id, append_seqno, &payload, message, &headers)
+                .begin(request_id, append_seqno, payload, message, &headers)
                 .await?;
             match route {
                 InferenceRoute::Local(_) => return Ok(accepted()),
@@ -770,7 +806,7 @@ async fn bidi_handler(
 
     // Legacy AgentClientMessage (RunSSE mode): reject local BYOK models and mark unsupported_mode,
     // or forward confirmed official models upstream.
-    if let Ok(legacy) = agent::AgentClientMessage::decode(payload.as_slice()) {
+    if let Ok(legacy) = agent::AgentClientMessage::decode(payload) {
         if let Some(model_id) = legacy_agent_model_id(&legacy) {
             let is_local = inference_service.is_local_model(model_id, &headers).await?;
             if is_local {
@@ -790,7 +826,7 @@ async fn bidi_handler(
                     "Cursor Run model is not available locally or confirmed by the current official catalog; refresh the model list and select a model".into(),
                 ));
             }
-            inference_service.mark_upstream(&request_id, token)?;
+            inference_service.mark_upstream(request_id, token)?;
             return proxy::forward(
                 Extension(proxy),
                 rebuild_request(method, uri, version, headers, body),
@@ -800,7 +836,7 @@ async fn bidi_handler(
     }
 
     // Tier 2: prost failed to decode a modified RunRequest, inspect model_id via raw TLV scan.
-    if let Some(sniffed) = upstream_wire::sniff_client_run_start(&payload) {
+    if let Some(sniffed) = upstream_wire::sniff_client_run_start(payload) {
         if local_only {
             return Err(crate::Error::Protocol(
                 "Local Cursor requests require a decodable RunRequest".into(),
@@ -825,7 +861,7 @@ async fn bidi_handler(
                 model_id = %sniffed.model_id,
                 "client RunRequest prost decode failed; TLV sniffer failing open to Cursor upstream"
             );
-            inference_service.mark_upstream(&request_id, token)?;
+            inference_service.mark_upstream(request_id, token)?;
             return proxy::forward(
                 Extension(proxy),
                 rebuild_request(method, uri, version, headers, body),

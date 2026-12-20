@@ -2,7 +2,7 @@ use std::{borrow::Cow, path::Path};
 
 use sqlx::{migrate::Migrator, sqlite::SqlitePoolOptions, SqlitePool};
 
-use super::{migrator_with_line_endings, run, Credentials, MigrationLineEndings};
+use super::{migrator_with_line_endings, run, CredentialStore, MigrationLineEndings};
 
 async fn migrate_to(pool: &SqlitePool, version: i64) {
     let history = migrator_with_line_endings(MigrationLineEndings::Lf);
@@ -65,9 +65,15 @@ async fn protocol(pool: &SqlitePool, model: &str) -> String {
 async fn repairs_only_misclassified_responses_after_1001() {
     let pool = legacy_channels().await;
     assert_eq!(protocol(&pool, "first").await, "openai-chat");
-    run(&pool, Path::new(":memory:"), false, &Credentials::default())
-        .await
-        .unwrap();
+    run(
+        &pool,
+        Path::new(":memory:"),
+        false,
+        true,
+        &CredentialStore::unavailable(pool.clone()),
+    )
+    .await
+    .unwrap();
     for model in ["first", "second", "full"] {
         assert_eq!(protocol(&pool, model).await, "openai-responses");
     }
@@ -101,7 +107,13 @@ async fn preserves_edited_or_ambiguous_channels_after_1001() {
             .fetch_one(&pool)
             .await
             .unwrap();
-        run(&pool, Path::new(":memory:"), false, &Credentials::fixture())
+        run(
+            &pool,
+            Path::new(":memory:"),
+            false,
+            true,
+            &CredentialStore::ephemeral(pool.clone()),
+        )
             .await
             .unwrap();
         assert_eq!(protocol(&pool, "first").await, expected);
@@ -131,9 +143,15 @@ async fn leaves_a_new_channel_unchanged_even_when_its_settings_match_a_legacy_mo
         .execute(&pool)
         .await
         .unwrap();
-    run(&pool, Path::new(":memory:"), false, &Credentials::default())
-        .await
-        .unwrap();
+    run(
+        &pool,
+        Path::new(":memory:"),
+        false,
+        true,
+        &CredentialStore::unavailable(pool.clone()),
+    )
+    .await
+    .unwrap();
     assert_eq!(protocol(&pool, "full").await, "openai-chat");
     assert_eq!(protocol(&pool, "first").await, "openai-responses");
 }

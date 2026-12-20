@@ -41,6 +41,7 @@ pub(crate) fn cursor(
     conversation_id: &str,
     provider_call_index: u64,
     selection_reason: SelectionReason,
+    client_user_agent: Option<String>,
     request: ModelRequest,
 ) -> ModelInvocation {
     let source = match window {
@@ -54,6 +55,7 @@ pub(crate) fn cursor(
         conversation_id: conversation_id.into(),
         provider_call_index,
         selection_reason: Some(selection_reason),
+        client_user_agent,
         request,
     }
 }
@@ -76,6 +78,7 @@ pub(crate) fn model_test(request: ModelRequest) -> ModelInvocation {
         call_id,
         provider_call_index: 0,
         selection_reason: Some(SelectionReason::TestTarget),
+        client_user_agent: None,
         request,
     }
 }

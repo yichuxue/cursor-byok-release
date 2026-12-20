@@ -38,6 +38,7 @@ pub struct CatalogModel {
     pub display_name: String,
     pub model_id: String,
     pub provider_type: ProviderType,
+    pub context_window_tokens: Option<u64>,
     pub is_default: bool,
     pub origin: Option<String>,
     pub test_version: String,

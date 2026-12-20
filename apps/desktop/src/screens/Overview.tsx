@@ -4,12 +4,13 @@ import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import numberFont from "../../assets/fonts/HFKos-R.ttf";
 import infoIcon from "../../assets/mdi/information-outline.svg";
+import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 import { type CallStatus } from "./Calls";
 import { count, statusLabel } from "./CallFormat";
 import { metricLabel, type MetricKey } from "./CallMetric";
 import { modelSetup } from "./ChannelAccess";
 import { Heatmap, Trend } from "./Charts";
-import { type ModelTesting, SetupHint } from "./ModelTest";
+import type { ModelTesting } from "./Models";
 import { type DatedScope, type RangeFilter, rangeBounds } from "./Range";
 import { compact, estimatedCost, promptUsage, rate, subtotal, totalUsage } from "./UsageFormat";
 
@@ -63,29 +64,29 @@ function Metrics(props: { usage: Usage; onCalls: (status: CallStatus, metric?: M
   });
   return (
     <View testID="overview-metrics" class="shrink-0 flex-row border-b border-border">
-      <Button testID="overview-metric-tokens" accessibilityLabel={openLabel("tokens", props.usage.measuredCalls)}
+      <Button testID="overview-metric-tokens" style={{ userSelect: "none" }} accessibilityLabel={openLabel("tokens", props.usage.measuredCalls)}
         accessibilityDescription={totalUsage(props.usage, count)} onPress={() => props.onCalls("all", "tokens")}
-        class="min-w-0 flex-1 hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
+        class="min-w-0 flex-1 cursor-pointer hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
         <Metric valueId="overview-total" label={t("usage.tokens")} hint={t("usage.tokenHint")} value={totalUsage(props.usage)}
           badge={t("usage.generated", { value: subtotal(props.usage.outputTokens, props.usage.outputCalls, calls()) })}
           detail={t("usage.prompt", { value: promptUsage(props.usage) })} />
       </Button>
-      <Button testID="overview-metric-cache_hit" accessibilityLabel={openLabel("cache_hit", props.usage.cacheHitCalls)}
+      <Button testID="overview-metric-cache_hit" style={{ userSelect: "none" }} accessibilityLabel={openLabel("cache_hit", props.usage.cacheHitCalls)}
         accessibilityDescription={hits().value} onPress={() => props.onCalls("all", "cache_hit")}
-        class="min-w-0 flex-1 border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
+        class="min-w-0 flex-1 cursor-pointer border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
         <Metric label={t("usage.hitRate")} hint={t("usage.hitHint", { known: count(props.usage.cacheHitCalls), total: count(calls()) })}
           value={hits().value} badge={hits().badge} highlight={props.usage.cacheHitRate != null}
           detail={t("usage.read", { value: subtotal(props.usage.cachedTokens, props.usage.cacheReadCalls, calls()) })} />
       </Button>
-      <Button testID="overview-view-calls" accessibilityLabel={t("usage.viewAll")} onPress={() => props.onCalls("all")}
-        class="min-w-0 flex-1 border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
+      <Button testID="overview-view-calls" style={{ userSelect: "none" }} accessibilityLabel={t("usage.viewAll")} onPress={() => props.onCalls("all")}
+        class="min-w-0 flex-1 cursor-pointer border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
         <Metric label={t("usage.requests")} hint={`${others()}\n${t("usage.callHint")}`} value={compact(calls())}
           badge={decided() ? t("usage.successRate", { value: rate(props.usage.successful, decided()) }) : ""}
           detail={t("usage.results", { success: compact(props.usage.successful), failed: compact(props.usage.failed) })} />
       </Button>
-      <Button testID="overview-metric-cost" accessibilityLabel={openLabel("cost", calls() - props.usage.unknownCostCalls)}
+      <Button testID="overview-metric-cost" style={{ userSelect: "none" }} accessibilityLabel={openLabel("cost", calls() - props.usage.unknownCostCalls)}
         accessibilityDescription={cost(props.usage.cost)} onPress={() => props.onCalls("all", "cost")}
-        class="min-w-0 flex-1 border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
+        class="min-w-0 flex-1 cursor-pointer border-l border-border hover:bg-muted/50 focus-visible:ring-2 focus-visible:ring-primary">
         <Metric label={t("usage.cost")} hint={t("usage.costHint")} value={cost(props.usage.cost)}
           badge={t("usage.cacheCost", { value: cost(props.usage.cacheCost) })}
           detail={costDetail()} />
@@ -108,10 +109,10 @@ function CallLinks(props: { usage: Usage; onCalls: (status: CallStatus) => void 
         <Text class="px-1 text-xs text-muted-foreground">{t("usage.history")}</Text>
         <Each of={breakdown().filter(item => item.value > 0)}>
           {item => (
-            <Button testID={`overview-calls-${item().status}`} onPress={() => props.onCalls(item().status)}
-              accessibilityLabel={t("usage.openStatus", { status: statusLabel(item().status, "group"), count: count(item().value) })}
-              class="h-6 flex-row items-center gap-1.5 rounded-md px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
-              <Text class="text-xs text-muted-foreground">{statusLabel(item().status, "group")}</Text>
+            <Button testID={`overview-calls-${item().status}`} style={{ userSelect: "none" }} onPress={() => props.onCalls(item().status)}
+              accessibilityLabel={t("usage.openStatus", { status: statusLabel(item().status), count: count(item().value) })}
+              class="h-6 cursor-pointer flex-row items-center gap-1.5 rounded-md px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
+              <Text class="text-xs text-muted-foreground">{statusLabel(item().status)}</Text>
               <Text class={`text-xs font-semibold tabular-nums ${item().status === "error" ? "text-destructive" : "text-primary"}`}>{compact(item().value)}</Text>
             </Button>
           )}
@@ -134,8 +135,8 @@ function FirstUse(props: { data: Snapshot; disabled: boolean; start: () => void 
     <View testID="overview-setup" class="min-h-0 flex-1 items-center justify-center gap-3 px-5">
       <Text role="header" class="text-center text-base font-semibold text-foreground">{t(`setup.${step()}`)}</Text>
       <Text class="max-w-[520px] text-center text-[13px] text-muted-foreground">{t(`setup.${step()}Hint`)}</Text>
-      <Button testID="overview-setup-action" disabled={props.disabled} onPress={props.start}
-        class="h-8 justify-center rounded-lg bg-action px-3 hover:opacity-90 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+      <Button testID="overview-setup-action" style={{ userSelect: "none" }} disabled={props.disabled} onPress={props.start}
+        class="h-8 cursor-pointer justify-center rounded-lg bg-action px-3 hover:opacity-90 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
         <Text class="text-[13px] font-semibold text-primary-foreground">{action()}</Text>
       </Button>
       <Text class="max-w-[520px] text-center text-xs text-muted-foreground">{t("setup.scope")}</Text>
@@ -200,9 +201,26 @@ export function Overview(props: {
     const timer = setTimeout(result.refetch, 250);
     return () => clearTimeout(timer);
   });
+  const toast = useToast();
   const current = () => result()?.filter === props.range ? result() : undefined;
   effect(() => props.onScope(result.state() === "errored" ? undefined : current()?.scope));
-  cleanup(() => props.onScope(undefined));
+  effect(() => {
+    if (result.state() === "errored") {
+      toast.show({
+        id: "overview-load",
+        testID: "overview-error",
+        tone: "error",
+        message: () => t("usage.failed"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    } else {
+      toast.clear("overview-load");
+    }
+  });
+  cleanup(() => {
+    props.onScope(undefined);
+    toast.clear("overview-load");
+  });
   function openCalls(status: CallStatus, metric?: MetricKey) {
     const data = current();
     if (data) props.onCalls(status, data.scope, { metric });
@@ -216,7 +234,7 @@ export function Overview(props: {
         }>
           {data => (
             <>
-              <View class="min-h-0 flex-1 overflow-hidden rounded-[14px] border border-border bg-card">
+              <View selectable class="min-h-0 flex-1 overflow-hidden rounded-[14px] border border-border bg-card">
                 <Metrics usage={data().usage} onCalls={openCalls} />
                 <If when={props.testing.firstUse()} else={
                   <>
@@ -229,24 +247,13 @@ export function Overview(props: {
                 </If>
               </View>
               <If when={!props.testing.firstUse()}>
-                <If when={props.testing.nextStep()} else={<Heatmap usage={data().usage} />}>
-                  {message => (
-                    <View class="shrink-0 flex-row items-center gap-3 rounded-[14px] border border-border bg-card px-3.5 py-2.5">
-                      <View class="min-w-0 flex-1"><SetupHint message={message()} /></View>
-                      <Button testID="setup-dismiss" onPress={props.testing.dismiss}
-                        class="h-7 shrink-0 justify-center rounded-lg px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
-                        <Text class="text-xs font-medium text-primary">{t("models.dismiss")}</Text>
-                      </Button>
-                    </View>
-                  )}
-                </If>
+                <View selectable class="shrink-0"><Heatmap usage={data().usage} /></View>
               </If>
             </>
           )}
         </If>
       }>
         <View class="flex-1 items-center justify-center gap-2">
-          <Text role="alert" class="text-sm text-destructive">{t("usage.failed")}</Text>
           <Button testID="overview-retry" onPress={result.refetch} class="rounded-lg border border-border bg-card px-3 py-1.5 hover:bg-muted">
             <Text class="text-xs text-foreground">{t("nav.retry")}</Text>
           </Button>

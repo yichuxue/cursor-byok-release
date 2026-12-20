@@ -1,6 +1,4 @@
-#[cfg(unix)]
-use std::os::unix::fs::DirBuilderExt;
-use std::{collections::HashSet, convert::Infallible, fs::DirBuilder, sync::Arc, time::Duration};
+use std::{collections::HashSet, convert::Infallible, sync::Arc, time::Duration};
 
 use axum::{
     body::Body,
@@ -27,7 +25,7 @@ use crate::{
     model::{ChannelInput, ChannelSummary, ProviderType, SelectionReason, SendState},
     network::NetworkClients,
     provider::ProviderRouter,
-    store::{Credentials, ExternalApiSettings, ProxyMode, ProxySettingsInput, Store},
+    store::{ExternalApiSettings, ProxyMode, ProxySettingsInput, Store},
 };
 
 const PRIMARY_KEY: &str = "fixture-channel-one";
@@ -106,15 +104,8 @@ impl Fixture {
     async fn new() -> Self {
         let directory = tempfile::tempdir().unwrap();
         let root = directory.path();
-        let mount = root.join("credentials");
-        let mut builder = DirBuilder::new();
-        #[cfg(unix)]
-        builder.mode(0o700);
-        builder.recursive(true).create(&mount).unwrap();
         let database = format!("sqlite://{}", root.join("calls.db").display());
-        let store = Store::connect_with_credentials(&database, Credentials::provision(mount))
-            .await
-            .unwrap();
+        let store = Store::connect(&database).await.unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let origin = format!("http://{}", listener.local_addr().unwrap());
         let (sender, deliveries) = mpsc::channel(8);
@@ -199,7 +190,12 @@ impl Fixture {
             api_key: key.into(),
         };
         self.control
-            .save_channel_draft(input, &["alpha".into()], &self.primary.revision)
+            .save_channel_draft(
+                input,
+                &["alpha".into()],
+                &self.primary.revision,
+                &std::collections::BTreeMap::new(),
+            )
             .await
             .unwrap();
         self.primary = self

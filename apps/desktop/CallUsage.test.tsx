@@ -38,7 +38,6 @@ test("usage and details label the recorded total without assuming who calculated
   for (const [locale, title, label, explanation] of [
     ["zh-CN", "用量", "记录总量", "网关根据输入和输出计算"],
     ["en-US", "Usage", "Recorded total", "calculated by the gateway"],
-    ["pt-BR", "Uso", "Total registrado", "calculado pelo gateway"],
   ]) {
     const app = await desktop("metricSamples", locale);
     await app.press("overview-metric-cache_hit");
@@ -65,11 +64,10 @@ test("usage and details label the recorded total without assuming who calculated
   }
 });
 
-test("usage shows the call's saved rates even without an output count or send attempts in all three languages", async () => {
+test("usage shows the call's saved rates even without an output count or send attempts in both languages", async () => {
   for (const [locale, title, reason] of [
     ["zh-CN", "调用时单价 · USD / 百万 Token", "缺少有效的输出 Token 数，无法估价。"],
     ["en-US", "Rates at call time · USD per million tokens", "A valid output token count is needed to estimate the cost."],
-    ["pt-BR", "Preços na chamada · USD por milhão de tokens", "Para estimar o custo, é preciso saber quantos tokens de saída foram usados."],
   ]) {
     const app = await open("./src/fixtures/Desktop.tsx", {
       platform: "macos", locale, width: 820, height: 558, clock: {}, network: {},

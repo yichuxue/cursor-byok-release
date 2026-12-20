@@ -244,7 +244,12 @@ async fn check(end: End) {
                 api_key: uuid::Uuid::new_v4().simple().to_string(),
             };
             store
-                .save_channel_draft(replaced, &["test".into()], &saved_channel.revision)
+                .save_channel_draft(
+                    replaced,
+                    &["test".into()],
+                    &saved_channel.revision,
+                    &std::collections::BTreeMap::new(),
+                )
                 .await
                 .unwrap();
             None

@@ -15,11 +15,10 @@ async function calls(rows: Record<string, unknown>[], locale = "en-US") {
   return app;
 }
 
-test("the recorded gateway context window and the sent output limit stay separate in all three minimum windows", async () => {
+test("the recorded gateway context window and the sent output limit stay separate in both languages at minimum size", async () => {
   for (const [locale, label, context, output] of [
     ["zh-CN", "网关上下文窗口（Token）", "131,072", "8,192"],
     ["en-US", "Gateway context window (tokens)", "131,072", "8,192"],
-    ["pt-BR", "Janela de contexto do gateway (tokens)", "131.072", "8.192"],
   ]) {
     const app = await calls([{ id: "one", contextWindowTokens: 131072 }, { id: "legacy" }], locale);
     const reads = app.storage()["fixture.callReads"];

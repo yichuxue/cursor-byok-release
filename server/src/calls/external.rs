@@ -30,6 +30,7 @@ pub(crate) fn projected(
         conversation_id: id.clone(),
         provider_call_index: 0,
         selection_reason: Some(SelectionReason::PublicName),
+        client_user_agent: None,
         request,
     };
     (id, Execution::new(provider, invocation, cancellation, None))

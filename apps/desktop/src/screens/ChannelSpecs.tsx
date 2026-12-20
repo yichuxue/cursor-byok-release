@@ -2,6 +2,7 @@ import type { DiscoveredModel } from "cursor-byok/native";
 import { Scroll, Text, View } from "nsh";
 import { Button, Dialog } from "nsh/base";
 import { t } from "nsh/i18n";
+import { ToastViewport } from "../ui/Toast";
 import { count } from "./CallFormat";
 
 export function hasSpecs(model: DiscoveredModel) {
@@ -35,10 +36,11 @@ export function ChannelSpecs(props: { model: DiscoveredModel; close: () => void 
       </Scroll>
       <View class="shrink-0 flex-row justify-end border-t border-border px-[18px] py-3">
         <Button testID="channels-specs-close" accessibilityLabel={t("channels.close")} onPress={props.close}
-          class="h-8 justify-center rounded-lg border border-border px-3 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+          class="h-8 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
           <Text class="text-[13px] font-medium text-foreground">{t("channels.close")}</Text>
         </Button>
       </View>
+      <ToastViewport inDialog />
     </Dialog>
   );
 }

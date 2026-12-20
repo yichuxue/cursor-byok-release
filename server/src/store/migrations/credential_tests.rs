@@ -2,13 +2,16 @@ use std::{borrow::Cow, fs, path::Path};
 
 use sqlx::{
     migrate::Migrator,
-    sqlite::{SqliteConnectOptions, SqliteJournalMode},
+    sqlite::{SqliteConnectOptions, SqliteJournalMode, SqlitePoolOptions},
     Connection, SqliteConnection,
 };
 
 use super::{sidecar_path, ALL_MIGRATIONS};
 use crate::{
-    store::{Credentials, Store},
+    store::{
+        credentials::{keyfile::KEY_FILE_NAME, CredentialStore},
+        Credentials, Store,
+    },
     Error,
 };
 
@@ -96,15 +99,10 @@ async fn assert_rollback(root: &Path, expected: &[(&str, &str)]) {
     }
 }
 
-#[cfg(unix)]
 #[tokio::test]
-async fn private_mount_shares_only_matching_members_and_reopen_does_not_reprovision() {
-    use std::os::unix::fs::DirBuilderExt;
-
+async fn encrypted_sqlite_shares_only_matching_members_and_reopen_does_not_reprovision() {
     let directory = tempfile::tempdir().unwrap();
     let root = directory.path();
-    let mount = root.join("private");
-    fs::DirBuilder::new().mode(0o700).create(&mount).unwrap();
     let mut connection = legacy(root).await;
     sqlx::raw_sql(
         "INSERT INTO model_channels(channel_id, name, protocol, base_url, api_key, created_at_ms, updated_at_ms)
@@ -127,15 +125,21 @@ async fn private_mount_shares_only_matching_members_and_reopen_does_not_reprovis
     insert_setting(&mut connection, "default_model", r#""third""#).await;
     connection.close().await.unwrap();
     let database = url(root);
-    let initial = Store::connect_with_credentials(&database, Credentials::provision(mount.clone()))
-        .await
-        .unwrap();
+    let initial = Store::connect(&database).await.unwrap();
     initial.close().await;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(root.join(KEY_FILE_NAME))
+            .unwrap()
+            .permissions()
+            .mode()
+            & 0o7777;
+        assert_eq!(mode, 0o600);
+    }
     let mut first_read = None;
     for _restart in 0..2 {
-        let store = Store::connect_with_credentials(&database, Credentials::mount(mount.clone()))
-            .await
-            .unwrap();
+        let store = Store::connect(&database).await.unwrap();
         let references: Vec<(String, String, String)> = sqlx::query_as(
             "SELECT model_hash, model.credential_ref, source.credential_ref
              FROM model_configs AS model JOIN channel_models USING(model_hash)
@@ -158,11 +162,11 @@ async fn private_mount_shares_only_matching_members_and_reopen_does_not_reprovis
             } else {
                 "same-sample"
             };
-            assert!(store.credentials.read(model_ref).await.unwrap() == expected);
-            assert!(store.credentials.read(channel_ref).await.unwrap() == "same-sample");
+            assert!(store.credentials.read(model_ref).await.unwrap().as_str() == expected);
+            assert!(store.credentials.read(channel_ref).await.unwrap().as_str() == "same-sample");
         }
         assert_eq!(distinct.len(), 4);
-        assert_eq!(fs::read_dir(&mount).unwrap().count(), 4);
+        assert_eq!(store.credentials.count().await, 4);
         assert_eq!(
             store.default_model_id().await.unwrap().as_deref(),
             Some("third")
@@ -205,7 +209,7 @@ async fn empty_credentials_upgrade_without_authorization_or_available_backend() 
     )
     .await;
     connection.close().await.unwrap();
-    let store = Store::connect_with_credentials(&url(directory.path()), Credentials::default())
+    let store = Store::connect_with_credentials(&url(directory.path()), Credentials::unavailable())
         .await
         .unwrap();
     let empty: bool = sqlx::query_scalar(
@@ -261,10 +265,7 @@ async fn duplicate_or_conflicting_setting_fields_preserve_the_exact_original_jso
         insert_setting(&mut connection, name, raw).await;
         connection.close().await.unwrap();
         let database = url(directory.path());
-        let error = Store::connect_with_credentials(&database, Credentials::fixture())
-            .await
-            .err()
-            .unwrap();
+        let error = Store::connect(&database).await.err().unwrap();
         assert!(matches!(error, Error::CredentialsUnavailable), "{error}");
         assert_rollback(directory.path(), &[(name, raw)]).await;
     }
@@ -288,7 +289,7 @@ async fn unavailable_protection_rolls_back_then_retry_upgrades_and_marks_interru
     connection.close().await.unwrap();
     let database = url(root);
     assert!(matches!(
-        Store::connect_with_credentials(&database, Credentials::default()).await,
+        Store::connect_with_credentials(&database, Credentials::unavailable()).await,
         Err(Error::CredentialsUnavailable)
     ));
     assert_rollback(root, &[("external_api", external)]).await;
@@ -301,17 +302,14 @@ async fn unavailable_protection_rolls_back_then_retry_upgrades_and_marks_interru
     .unwrap();
     assert!(untouched);
     connection.close().await.unwrap();
-    let credentials = Credentials::fixture();
-    let upgraded = Store::connect_with_credentials(&database, credentials.clone())
-        .await
-        .unwrap();
+    let upgraded = Store::connect(&database).await.unwrap();
     assert!(upgraded.external_api_settings().await.unwrap().api_key == "temporary-sample");
     assert_eq!(
         upgraded.cursor_trace("live").await.unwrap().unwrap().status,
         "interrupted"
     );
     upgraded.close().await;
-    let unavailable = Store::connect_with_credentials(&database, Credentials::fixture())
+    let unavailable = Store::connect_with_credentials(&database, Credentials::unavailable())
         .await
         .unwrap();
     assert!(matches!(
@@ -319,9 +317,7 @@ async fn unavailable_protection_rolls_back_then_retry_upgrades_and_marks_interru
         Err(Error::CredentialsUnavailable)
     ));
     unavailable.close().await;
-    let recovered = Store::connect_with_credentials(&database, credentials)
-        .await
-        .unwrap();
+    let recovered = Store::connect(&database).await.unwrap();
     assert!(recovered.external_api_settings().await.unwrap().api_key == "temporary-sample");
     recovered.close().await;
 }
@@ -338,7 +334,12 @@ async fn staged_grants_reject_missing_extra_or_unintentionally_shared_references
     .execute(&mut connection)
     .await
     .unwrap();
-    let credentials = Credentials::fixture();
+    let pool = SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect("sqlite::memory:")
+        .await
+        .unwrap();
+    let credentials = CredentialStore::ephemeral(pool.clone());
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await.unwrap();
     let backup = super::backup::create(&mut transaction, 1015)
         .await
@@ -405,10 +406,7 @@ async fn post_migration_reference_or_metadata_damage_rolls_back_every_original_s
         .await
         .unwrap();
         connection.close().await.unwrap();
-        let error = Store::connect_with_credentials(&url(directory.path()), Credentials::fixture())
-            .await
-            .err()
-            .unwrap();
+        let error = Store::connect(&url(directory.path())).await.err().unwrap();
         if wrong_metadata {
             assert!(error.to_string().contains("changed a protected setting"));
         } else {
@@ -527,8 +525,7 @@ async fn v1000_real_v203_outbound_proxy_shapes_upgrade_cleanly_to_latest() {
         insert_setting(&mut connection, "outbound_proxy", raw).await;
         connection.close().await.unwrap();
 
-        let credentials = Credentials::fixture();
-        let store = Store::connect_with_credentials(&url(directory.path()), credentials)
+        let store = Store::connect(&url(directory.path()))
             .await
             .unwrap_or_else(|err| panic!("case {label} failed upgrade: {err}"));
 
@@ -583,16 +580,24 @@ async fn rolled_back_credential_migration_deletes_all_newly_created_credentials(
     .await;
     connection.close().await.unwrap();
 
-    let credentials = Credentials::fixture();
-    assert_eq!(credentials.fixture_count(), 0);
-    let error = Store::connect_with_credentials(&url(directory.path()), credentials.clone())
-        .await
-        .err()
-        .unwrap();
+    let error = Store::connect(&url(directory.path())).await.err().unwrap();
     assert!(error.to_string().contains("rolled back"), "{error}");
-    assert_eq!(
-        credentials.fixture_count(),
-        0,
-        "rollback must delete every credential staged before failure"
+    assert!(
+        !directory.path().join(KEY_FILE_NAME).exists(),
+        "rollback must remove newly created keyfile"
     );
+    let mut reopened = SqliteConnection::connect(&url(directory.path()))
+        .await
+        .unwrap();
+    let credentials_table_exists: i64 = sqlx::query_scalar(
+        "SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = 'credentials')",
+    )
+    .fetch_one(&mut reopened)
+    .await
+    .unwrap();
+    assert_eq!(
+        credentials_table_exists, 0,
+        "rollback must revert staged encrypted credentials atomically"
+    );
+    reopened.close().await.unwrap();
 }

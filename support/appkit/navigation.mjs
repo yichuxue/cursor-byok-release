@@ -9,7 +9,7 @@ const probes = [
     'onLayout={event => { if (props.call.id === "one") dataLayout("calls", event); }}'],
   ["screens/Models", "dataLayout", 'testID={`models-default-${props.row.id}`}',
     'onLayout={event => { if (props.row.id === "alpha") dataLayout("models", event); }}'],
-  ["screens/ModelTest", "dataLayout", 'testID="settings-test"',
+  ["screens/Settings", "dataLayout", 'testID="cursor-proxy-card"',
     'onLayout={event => dataLayout("settings", event)}'],
 ];
 

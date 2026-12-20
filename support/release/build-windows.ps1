@@ -1,5 +1,5 @@
-﻿# Builds the Windows NSH release executable for the version declared in
-# apps/desktop/nsh.json. Signing stays on the Mac; this script never
+﻿# Builds the Windows NSH release bundle for the version declared in
+# apps/desktop/nsh.json. Signing stays separate; this script never
 # reads the updater key.
 #
 #   powershell -NoProfile -ExecutionPolicy Bypass -File support\release\build-windows.ps1
@@ -13,8 +13,8 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "desktop version in apps\desktop\nsh.json must be stable SemVer, got '$Version'"
 }
 
-$Ico = Join-Path $Desktop "icons\icon.ico"
-if (-not (Test-Path -LiteralPath $Ico)) { throw "missing application icon: $Ico" }
+$Icon = Join-Path $Desktop "icons\linux-512x512.png"
+if (-not (Test-Path -LiteralPath $Icon)) { throw "missing application icon: $Icon" }
 
 $OutDir = Join-Path $Root "target\release\bundle\windows"
 if (Test-Path -LiteralPath $OutDir) { Remove-Item -Recurse -Force -LiteralPath $OutDir }
@@ -22,7 +22,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Push-Location $Desktop
 try {
-    & nsh package --target windows --arch x64 --icon "icons\icon.ico" --out $OutDir
+    & nsh package --target windows --icon "icons\linux-512x512.png" --out $OutDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally {
@@ -32,9 +32,20 @@ finally {
 $Packaged = Get-ChildItem -Path $OutDir -Filter "*.exe" -Recurse | Select-Object -First 1
 if (-not $Packaged) { throw "missing packaged Windows executable under $OutDir" }
 
-$Exe = Join-Path $Root "target\release\cursor-byok-desktop.exe"
-New-Item -ItemType Directory -Force -Path (Split-Path -Parent $Exe) | Out-Null
-Copy-Item -Force -LiteralPath $Packaged.FullName -Destination $Exe
+$AppSourceDir = $Packaged.Directory.FullName
+$StageAppDir = Join-Path $Root "target\release\windows-app"
+if (Test-Path -LiteralPath $StageAppDir) { Remove-Item -Recurse -Force -LiteralPath $StageAppDir }
+New-Item -ItemType Directory -Force -Path $StageAppDir | Out-Null
+Copy-Item -Recurse -Force -Path (Join-Path $AppSourceDir "*") -Destination $StageAppDir
+
+$Exe = Join-Path $StageAppDir "cursor-byok-desktop.exe"
+$CopiedExe = Join-Path $StageAppDir $Packaged.Name
+if ($CopiedExe -ne $Exe) {
+    Move-Item -Force -LiteralPath $CopiedExe -Destination $Exe
+}
+if (-not (Test-Path -LiteralPath (Join-Path $StageAppDir "nsh"))) {
+    throw "missing packaged NSH runtime bundle directory under $StageAppDir"
+}
 
 $file = Get-Item -LiteralPath $Exe
 $hash = (Get-FileHash -LiteralPath $Exe -Algorithm SHA256).Hash

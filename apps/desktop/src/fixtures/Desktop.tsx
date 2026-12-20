@@ -1,13 +1,40 @@
-import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQuery, CallRow, CallScope, ChannelDraft, ChannelRow, CommitDraft, CursorProxyState, DiagnosticDialog, DiagnosticResult, ExternalApiState, ModelLimits, ModelPricing, ModelPricingSnapshot, ModelTestMetrics, Snapshot, StoragePreview, StoragePreviewQuery, Usage } from "cursor-byok/native";
+import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQuery, CallRow, CallScope, ChannelDraft, ChannelRow, CursorProxyState, ExternalApiState, ModelContextHint, ModelLimits, ModelPricing, ModelPricingSnapshot, ModelTestMetrics, Snapshot, Usage } from "cursor-byok/native";
 import { fontScale, host, OffscreenCanvas, Storage } from "nsh";
 import { trimCallSearch } from "../screens/CallFormat";
 import { startDesktop } from "../shell/Application";
+
+if (host.params.trackIntervals) {
+  const realSetInterval = globalThis.setInterval;
+  const realClearInterval = globalThis.clearInterval;
+  const active = new Set<number>();
+  let ticks = 0;
+  const record = () => {
+    void Storage.setItem("fixture.activeIntervals", String(active.size));
+    void Storage.setItem("fixture.intervalTicks", String(ticks));
+  };
+  record();
+  globalThis.setInterval = ((callback: (...args: unknown[]) => void, delay?: number, ...args: unknown[]) => {
+    const id = realSetInterval(() => {
+      ticks++;
+      record();
+      callback(...args);
+    }, delay);
+    active.add(id);
+    record();
+    return id;
+  }) as typeof setInterval;
+  globalThis.clearInterval = ((id?: number) => {
+    if (id !== undefined) active.delete(id);
+    realClearInterval(id);
+    record();
+  }) as typeof clearInterval;
+}
 
 let channels: Omit<ChannelRow, "revision" | "hasEnabledGrant">[] = [
   { id: "north", name: "North", protocol: "openai-chat", baseUrl: "https://north.invalid", useFullUrl: false, models: [{ id: "alpha", model: "alpha-1", selected: true }], defaultModel: "alpha-1" },
   { id: "south", name: "South", protocol: "anthropic", baseUrl: "https://south.invalid", useFullUrl: false, models: [{ id: "beta", model: "beta-2", selected: true }], defaultModel: "" },
 ];
-type FixtureModel = Omit<Snapshot["models"][number], "origin" | "testVersion" | "supportsAgent">;
+type FixtureModel = Omit<Snapshot["models"][number], "origin" | "testVersion" | "contextWindowTokens">;
 let models: FixtureModel[] = [
   { id: "alpha", channelId: "north", name: "Alpha", model: "alpha-1", protocol: "openai-chat", isDefault: true },
   { id: "beta", channelId: "south", name: "Beta", model: "beta-2", protocol: "anthropic", isDefault: false },
@@ -15,48 +42,29 @@ let models: FixtureModel[] = [
 const discoveries: string[] = [];
 let testChange = "";
 const tests: string[] = [];
-const testKinds: string[] = [];
 const channelWrites: string[] = [];
 const channelRevisions = new Map<string, number>();
-const channelKeys = new Set<string>(["north", "south"]);
-const orderWrites: { previous: string[]; ordered: string[] }[] = [];
-const batchWrites: { ids: string[]; enabled: boolean }[] = [];
-let defaultClears = 0;
+const channelKeys = new Map<string, string>([["north", "fixture-north-key"], ["south", "fixture-south-key"]]);
 const modelPrices = new Map<string, ModelPricing>();
 const priceReads: string[] = [];
 const priceWrites: string[] = [];
 const savedLimits = new Map<string, ModelLimits>();
+const declaredLimits = new Map<string, string>();
 const limitsReads: { id: string; version: string }[] = [];
 const limitsWrites: { id: string; version: string }[] = [];
 let globalPrices: ModelPricing | undefined;
 let globalPriceReads = 0;
 let globalPriceWrites = 0;
-let recordingReads = 0;
-let recordingWrites = 0;
-let commitDraft: CommitDraft = { modelId: "", prompt: "", locale: "en-US", diffLimit: 40000 };
-let commitReads = 0;
-let commitWrites = 0;
 const attemptReads: string[] = [];
 let attemptsFailed = false;
 let testInProgress = false;
-let stopTest: (() => void) | undefined;
+const activeTests = new Map<string, () => void>();
 let stopExport: (() => void) | undefined;
 let exportFailed = false;
 let cancelExportFailed = false;
-let stopDiagnostics: (() => void) | undefined;
-let diagnosticsFailed = false;
-let cancelDiagnosticsFailed = false;
-let backupReads = 0;
-let stopStorage: (() => void) | undefined;
-let storageFailed = false;
-let cancelStorageFailed = false;
-let previewNumber = 0;
-let pendingCleanup: { id: string; scope: string; preview: number } | undefined;
-let summariesCleared = false;
-const cleanupRequests: number[] = [];
 type FixtureCall = CallRow & { modelId?: string };
 let aggregateSamples = false;
-let lastTest: FixtureCall | undefined;
+const testCalls: FixtureCall[] = [];
 const windowCalls: FixtureCall[] = [];
 const recent = Date.now() - 60_000;
 const history: FixtureCall[] = [
@@ -84,9 +92,9 @@ const initialCursor = {
   editorUnsupportedMode: false,
 };
 let cursor = { ...initialCursor };
+let defaultContextWindow = "200k";
 let caState = "ready";
 let caInstallCommand: string | null = null;
-let proxySettingsApplied = true;
 let proxyUrl = "http://127.0.0.1:49152";
 let caInits = 0;
 const cursorWrites: boolean[] = [];
@@ -126,16 +134,24 @@ async function currentGlobalPrices(): Promise<ModelPricing> {
   return { mode: "custom", inputPerMillion: "3", outputPerMillion: "15", cacheReadPerMillion: "0.3", cacheWritePerMillion: "3.75" };
 }
 
+const pendingFailOnce = new Set<string>();
+
 async function failOnce(operation: string) {
   const key = `fixture.${operation}Error`;
-  const reason = await Storage.getItem(key);
-  if (!reason) return;
-  await Storage.removeItem(key);
-  throw new Error(reason);
+  if (pendingFailOnce.has(key)) return;
+  pendingFailOnce.add(key);
+  try {
+    const reason = await Storage.getItem(key);
+    if (!reason) return;
+    await Storage.removeItem(key);
+    throw new Error(reason);
+  } finally {
+    pendingFailOnce.delete(key);
+  }
 }
 
 function selectedCalls(scope?: CallScope | null) {
-  const rows = [...(lastTest ? [lastTest] : []), ...windowCalls, ...history];
+  const rows = [...testCalls, ...windowCalls, ...history];
   if (!scope) return rows;
   const { startMs, endMs, modelIds } = scope;
   const matchesModel = (call: FixtureCall) => !modelIds.length || (call.modelId != null && modelIds.includes(call.modelId));
@@ -291,16 +307,23 @@ function applySelection(ids: string[], enabled: boolean) {
   });
 }
 
+function reconcileDefault() {
+  const enabled = enabledModels();
+  if (!enabled.some(row => row.isDefault)) {
+    const nextDefault = enabled.find(row => !row.channelId || channelKeys.has(row.channelId)) ?? enabled[0];
+    models = models.map(row => ({ ...row, isDefault: !!nextDefault && row.id === nextDefault.id }));
+  }
+}
+
+function effectiveLimits(id: string): ModelLimits {
+  const manual = savedLimits.get(id);
+  if (manual) return manual;
+  return { contextWindowTokens: declaredLimits.get(id) ?? "", maxOutputTokens: "" };
+}
+
 host.on("changeChannel", ({ id, silent }: { id: string; silent?: boolean }) => {
   advanceRevision(id);
   if (!silent) notify();
-});
-
-host.on("setChannelKey", ({ id, hasKey }: { id: string; hasKey: boolean }) => {
-  if (hasKey) channelKeys.add(id);
-  else channelKeys.delete(id);
-  advanceRevision(id);
-  notify();
 });
 
 host.on("notifyChange", notify);
@@ -358,7 +381,9 @@ function testTarget(row: FixtureModel) {
   const changed = row.id === "alpha" ? testChange : "";
   const origin = changed === "unknown" ? "" : new URL(channel?.baseUrl ?? "https://unassigned.invalid").origin;
   const revision = channelRevisions.get(row.channelId) ?? 0;
-  return { ...row, origin, supportsAgent: row.protocol !== "gemini", testVersion: `${row.id}:${row.protocol}:${origin}:${revision}` };
+  const savedWindow = effectiveLimits(row.id).contextWindowTokens;
+  const contextWindowTokens = savedWindow ? Number(savedWindow) : null;
+  return { ...row, origin, contextWindowTokens, testVersion: `${row.id}:${row.protocol}:${origin}:${revision}` };
 }
 
 function limitsTarget(id: string, version: string) {
@@ -377,7 +402,7 @@ function currentCursorProxy(): CursorProxyState {
   const active = cursor.cursorEnabled && caState === "ready";
   return {
     caState,
-    settingsApplied: active && proxySettingsApplied,
+    settingsApplied: active,
     proxyUrl: active ? proxyUrl : null,
     caInstallCommand: caState === "ready" ? null : caInstallCommand,
   };
@@ -393,6 +418,7 @@ const gateway = {
       throw new Error("internal database details");
     }
     started = true;
+    reconcileDefault();
   },
   onChange(listener: () => void, cursorState: (state: string) => void) {
     const subscription = { listener, cursorState };
@@ -410,6 +436,7 @@ const gateway = {
     if (reads === 1 && await Storage.getItem("fixture.snapshotFailure")) throw new Error("internal snapshot details");
     const data: Snapshot = {
       ...cursor,
+      defaultContextWindow,
       cursorProxy: currentCursorProxy(),
       externalApi: { ...externalApi },
       channels: channels.map(channel => ({
@@ -419,8 +446,8 @@ const gateway = {
         defaultModel: models.find(row => row.channelId === channel.id && row.isDefault)?.model ?? "",
       })),
       models: enabledModels().map(testTarget),
-      callCount: history.length ? (summariesCleared ? 1231 : 1234) : windowCalls.length + Number(!!lastTest),
-      traceCount: history.length ? (summariesCleared ? 45 : 47) : 0,
+      callCount: history.length ? 1234 : windowCalls.length + testCalls.length,
+      traceCount: history.length ? 47 : 0,
     };
     if ((live && reads === 2) || Number(await Storage.getItem("fixture.slowSnapshot")) === reads) {
       await new Promise<void>(resolve => setTimeout(resolve, 600));
@@ -429,10 +456,9 @@ const gateway = {
   },
   async initializeCa() {
     await Storage.setItem("fixture.caInits", String(++caInits));
-    if (await Storage.getItem("fixture.slowCaInit")) await new Promise<void>(resolve => setTimeout(resolve, 750));
     await failOnce("caInit");
-    caState = await Storage.getItem("fixture.caAfterInit") ?? "untrusted";
-    caInstallCommand = caState === "ready" ? null : (await Storage.getItem("fixture.caInstallCommand") ?? defaultCaCommand);
+    caState = "untrusted";
+    caInstallCommand = defaultCaCommand;
     notify();
   },
   async callPage(query: CallQuery): Promise<CallPage> {
@@ -448,7 +474,7 @@ const gateway = {
     if (query.page === 2 && await Storage.getItem("fixture.slowPage")) {
       await new Promise<void>(resolve => setTimeout(resolve, 500));
     }
-    return { page, total: matches.length, calls: matches.slice(start, start + query.pageSize) };
+    return { page, total: matches.length, calls: matches.slice(start, start + query.pageSize).map(call => ({ ...call })) };
   },
   async exportCalls(query: CallQuery, dialog: CallExportDialog): Promise<CallExportResult> {
     await Storage.setItem("fixture.exportQuery", JSON.stringify(query));
@@ -493,133 +519,6 @@ const gateway = {
     }
     await Storage.setItem("fixture.cancelExport", "done");
     stopExport?.();
-  },
-  async saveDiagnostics(dialog: DiagnosticDialog): Promise<DiagnosticResult> {
-    await Storage.setItem("fixture.diagnosticDialog", JSON.stringify(dialog));
-    if (!diagnosticsFailed && await Storage.getItem("fixture.diagnosticFailure")) {
-      diagnosticsFailed = true;
-      throw new Error("PRIVATE_DIAGNOSTIC_ERROR");
-    }
-    let cancelled = !!await Storage.getItem("fixture.diagnosticDialogCancel");
-    if (await Storage.getItem("fixture.slowDiagnostics")) {
-      cancelled = await new Promise<boolean>(resolve => {
-        const timer = setTimeout(() => resolve(false), 1500);
-        stopDiagnostics = () => { clearTimeout(timer); resolve(true); };
-      });
-    }
-    stopDiagnostics = undefined;
-    if (await Storage.getItem("fixture.diagnosticFailureAfterCancel")) throw new Error("PRIVATE_DIAGNOSTIC_ERROR");
-    if (!cancelled) await Storage.setItem("fixture.diagnosticSaved", "done");
-    return { cancelled, fileName: "cursor-byok-diagnostics.json" };
-  },
-  async cancelDiagnostics() {
-    if (!cancelDiagnosticsFailed && await Storage.getItem("fixture.delayedDiagnosticCancelFailure")) {
-      cancelDiagnosticsFailed = true;
-      stopDiagnostics?.();
-      await new Promise<void>(resolve => setTimeout(resolve, 800));
-      throw new Error("PRIVATE_DIAGNOSTIC_CANCEL_ERROR");
-    }
-    if (!cancelDiagnosticsFailed && await Storage.getItem("fixture.cancelDiagnosticsFailure")) {
-      cancelDiagnosticsFailed = true;
-      throw new Error("PRIVATE_DIAGNOSTIC_CANCEL_ERROR");
-    }
-    await Storage.setItem("fixture.cancelDiagnostics", "done");
-    stopDiagnostics?.();
-  },
-  async upgradeBackups() {
-    const read = ++backupReads;
-    await Storage.setItem("fixture.backupReads", String(read));
-    if (Number(await Storage.getItem("fixture.slowBackupRead")) === read) {
-      await new Promise<void>(resolve => setTimeout(resolve, 1000));
-    }
-    const result = await Storage.getItem(`fixture.backups.${read}`);
-    if (result === "limit") throw new Error("upgrade backup limit exceeded");
-    if (result === "failure") throw new Error("PRIVATE_BACKUP_PATH");
-    return JSON.parse(result ?? "[]");
-  },
-  async detailedLogging() {
-    const first = ++recordingReads === 1;
-    await Storage.setItem("fixture.recordingReads", String(recordingReads));
-    if (first && await Storage.getItem("fixture.recordingReadFailure")) throw new Error("PRIVATE_RECORDING_ERROR");
-    return await Storage.getItem("fixture.detailedLogging") === "yes";
-  },
-  async disableDetailedLogging() {
-    const first = ++recordingWrites === 1;
-    await Storage.setItem("fixture.recordingWrites", String(recordingWrites));
-    const delay = await Storage.getItem("fixture.slowRecording");
-    if (delay === "hold") {
-      await new Promise<void>(resolve => {
-        const stop = host.on("releaseRecording", () => {
-          stop();
-          resolve();
-        });
-      });
-    } else if (delay) {
-      await new Promise<void>(resolve => setTimeout(resolve, 750));
-    }
-    if (first && await Storage.getItem("fixture.recordingWriteFailure")) throw new Error("PRIVATE_RECORDING_ERROR");
-    await Storage.setItem("fixture.detailedLogging", "no");
-  },
-  async storagePreview(query: StoragePreviewQuery): Promise<StoragePreview | null> {
-    pendingCleanup = undefined;
-    previewNumber++;
-    await Storage.setItem("fixture.storageQuery", JSON.stringify(query));
-    if (!storageFailed && await Storage.getItem("fixture.storageFailure")) {
-      storageFailed = true;
-      throw new Error("PRIVATE_STORAGE_ERROR");
-    }
-    let cancelled = false;
-    if (await Storage.getItem("fixture.slowStorage")) {
-      cancelled = await new Promise<boolean>(resolve => {
-        const timer = setTimeout(() => resolve(false), 1500);
-        stopStorage = () => { clearTimeout(timer); resolve(true); };
-      });
-    }
-    stopStorage = undefined;
-    if (await Storage.getItem("fixture.storageFailureAfterCancel")) throw new Error("PRIVATE_STORAGE_ERROR");
-    if (cancelled) return null;
-    const mode = await Storage.getItem("fixture.cleanupPreview");
-    const matching = query.beforeMs == null || (mode && mode !== "empty") ? 1 : 0;
-    const active = query.beforeMs == null && !mode;
-    const summaries = query.scope === "all" ? matching : 0;
-    if (mode && mode !== "missing") pendingCleanup = { id: `cleanup-${previewNumber}`, scope: query.scope, preview: previewNumber };
-    return {
-      scope: query.scope, beforeMs: mode === "mismatch" ? (query.beforeMs ?? 0) + 1 : query.beforeMs,
-      previewOnly: true, cleanupId: mode === "blank" ? "  " : pendingCleanup?.id,
-      matchedCalls: 3 * matching, matchedTraces: 2 * matching,
-      activeCalls: Number(active || mode === "active"), activeAttempts: Number(active || mode === "activeAttempt"),
-      activeTraces: Number(active || mode === "activeTrace"),
-      affected: { calls: 3 * summaries, attempts: 2 * summaries, requests: 2 * matching, responseChunks: 4 * matching,
-        traces: 2 * summaries, artifacts: 3 * matching, blobs: matching },
-      logicalContentBytes: mode === "zeroBytes" ? 0 : 8192 * matching, retainedSharedBlobs: matching,
-    };
-  },
-  async cancelStoragePreview() {
-    if (!cancelStorageFailed && await Storage.getItem("fixture.delayedStorageCancelFailure")) {
-      cancelStorageFailed = true;
-      stopStorage?.();
-      await new Promise<void>(resolve => setTimeout(resolve, 800));
-      throw new Error("PRIVATE_STORAGE_CANCEL_ERROR");
-    }
-    if (!cancelStorageFailed && await Storage.getItem("fixture.cancelStorageFailure")) {
-      cancelStorageFailed = true;
-      throw new Error("PRIVATE_STORAGE_CANCEL_ERROR");
-    }
-    await Storage.setItem("fixture.cancelStorage", "done");
-    stopStorage?.();
-  },
-  async clearStatistics(cleanupId: string) {
-    const pending = pendingCleanup;
-    pendingCleanup = undefined;
-    cleanupRequests.push(pending?.id === cleanupId ? pending.preview : -1);
-    await Storage.setItem("fixture.cleanupRequests", JSON.stringify(cleanupRequests));
-    const result = await Storage.getItem("fixture.cleanupResult");
-    if (result === "slow") await new Promise<void>(resolve => setTimeout(resolve, 1000));
-    if (result === "failed") throw new Error("PRIVATE_CLEANUP_ERROR");
-    if (!pending || pending.id !== cleanupId || result === "stale") return false;
-    if (pending.scope === "all") summariesCleared = true;
-    notify();
-    return true;
   },
   async callAttempts(id: string): Promise<CallAttempt[]> {
     attemptReads.push(id);
@@ -706,6 +605,11 @@ const gateway = {
     if (await Storage.getItem("fixture.overviewCancelFailure")) throw new Error("fixture overview cancellation failed");
     pendingOverview.get(requestId)?.();
   },
+  async channelApiKey(id: string): Promise<string | null> {
+    if (await Storage.getItem("fixture.slowKeyRead")) await new Promise<void>(resolve => setTimeout(resolve, 400));
+    if (await Storage.getItem("fixture.keyError") === "credentials unavailable") throw new Error("credentials unavailable");
+    return channelKeys.get(id) ?? null;
+  },
   async discoverChannel(draft: ChannelDraft) {
     const { id, revision, baseUrl, useFullUrl, protocol } = draft;
     const index = discoveries.push(id) - 1;
@@ -721,7 +625,7 @@ const gateway = {
     if (response === "error") throw new Error("fixture discovery failure");
     return response ?? Array.from(new Set([...known, "gamma-3", "delta-4"]), id => ({ id }));
   },
-  async saveChannel(draft: ChannelDraft, selected: string[]) {
+  async saveChannel(draft: ChannelDraft, selected: string[], declaredContexts: ModelContextHint[] = []) {
     const { id, name, baseUrl, protocol, useFullUrl } = draft;
     channelWrites.push(id);
     await Storage.setItem("fixture.channelWrites", JSON.stringify(channelWrites));
@@ -731,7 +635,7 @@ const gateway = {
     const current = channels.find(channel => channel.id === id);
     const channelId = id || `channel-${channels.length + 1}`;
     validateDraft(draft, "save");
-    if (draft.apiKey.trim()) channelKeys.add(channelId);
+    if (draft.apiKey.trim()) channelKeys.set(channelId, draft.apiKey.trim());
     const known = new Map(current?.models.map(item => [item.model, item.id]));
     const next = {
       id: channelId, name: name || new URL(baseUrl).host, baseUrl, protocol, useFullUrl, defaultModel: "",
@@ -745,37 +649,38 @@ const gateway = {
       if (known.has(model)) continue;
       models.push({ id: `${channelId}-${model}`, channelId, name: model, model, protocol, isDefault: false });
     }
+    const protocolChanged = !!current && current.protocol !== protocol;
+    if (protocolChanged) {
+      for (const entry of next.models) declaredLimits.delete(entry.id);
+    }
+    const contexts = new Map<string, number>();
+    for (const hint of declaredContexts) {
+      const modelId = hint.model.trim();
+      const tokens = hint.contextWindowTokens;
+      if (!modelId || !Number.isSafeInteger(tokens) || tokens < 1 || tokens > 2_147_483_647) continue;
+      contexts.set(modelId, tokens);
+    }
+    for (const entry of next.models) {
+      if (!entry.selected) continue;
+      const tokens = contexts.get(entry.model);
+      if (tokens != null) declaredLimits.set(entry.id, String(tokens));
+    }
+    reconcileDefault();
     advanceRevision(channelId);
     notify();
+  },
+  async setDefaultContextWindow(preset: string) {
+    if (await Storage.getItem("fixture.slowDefaultContext")) await new Promise<void>(resolve => setTimeout(resolve, 750));
+    await failOnce("defaultContext");
+    if (await Storage.getItem("fixture.defaultContextFailure")) throw new Error("fixture default context failure");
+    const normalized = preset.trim().toLowerCase();
+    if (!["200k", "356k", "500k", "800k", "1m"].includes(normalized)) throw new Error("invalid default context window");
+    defaultContextWindow = normalized;
+    await Storage.setItem("fixture.defaultContextWindow", normalized);
   },
   async setDefault(id: string) {
     if (await Storage.getItem("fixture.modelWriteFailure")) throw new Error("fixture default failure");
     models = models.map(model => ({ ...model, isDefault: model.id === id }));
-  },
-  async clearDefault() {
-    await Storage.setItem("fixture.defaultClears", String(++defaultClears));
-    if (defaultClears === 1 && await Storage.getItem("fixture.clearFailure")) throw new Error("PRIVATE_DEFAULT_ERROR");
-    if (await Storage.getItem("fixture.slowClear")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    models = models.map(model => ({ ...model, isDefault: false }));
-  },
-  async setModelsEnabled(ids: string[], enabled: boolean) {
-    batchWrites.push({ ids, enabled });
-    await Storage.setItem("fixture.batchWrites", JSON.stringify(batchWrites));
-    if (batchWrites.length === 1 && await Storage.getItem("fixture.batchFailure")) throw new Error("PRIVATE_BATCH_ERROR");
-    if (await Storage.getItem("fixture.slowBatch")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    if (!enabled && models.some(row => row.isDefault && ids.includes(row.id))) throw new Error("DEFAULT_MODEL");
-    applySelection(ids, enabled);
-  },
-  async reorderModels(previous: string[], ordered: string[]) {
-    orderWrites.push({ previous, ordered });
-    await Storage.setItem("fixture.orderWrites", JSON.stringify(orderWrites));
-    if (orderWrites.length === 1 && await Storage.getItem("fixture.orderFailure")) throw new Error("PRIVATE_ORDER_ERROR");
-    if (await Storage.getItem("fixture.slowOrder")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    const enabled = new Map(enabledModels().map(row => [row.id, row]));
-    if (JSON.stringify([...enabled.keys()]) !== JSON.stringify(previous) || ordered.length !== enabled.size
-      || new Set(ordered).size !== enabled.size || ordered.some(id => !enabled.has(id))) throw new Error("INVALID_ORDER");
-    let position = 0;
-    models = models.map(row => enabled.has(row.id) ? enabled.get(ordered[position++])! : row);
   },
   async globalPricing() {
     const first = ++globalPriceReads === 1;
@@ -815,7 +720,7 @@ const gateway = {
     if (await Storage.getItem("fixture.slowLimitsRead") === id) await new Promise<void>(resolve => setTimeout(resolve, 750));
     await failOnce("limitsLoad");
     limitsTarget(id, version);
-    return { contextWindowTokens: "", maxOutputTokens: "", ...savedLimits.get(id) };
+    return { ...effectiveLimits(id) };
   },
   async setModelLimits(id: string, version: string, limits: ModelLimits): Promise<void> {
     limitsWrites.push({ id, version });
@@ -826,24 +731,13 @@ const gateway = {
     const maxOutputTokens = limitTokens(limits.maxOutputTokens);
     if (contextWindowTokens && Number(maxOutputTokens) > Number(contextWindowTokens)) throw new Error("model limits conflict");
     const row = limitsTarget(id, version);
-    const previous = savedLimits.get(id);
-    if ((previous?.contextWindowTokens ?? "") !== contextWindowTokens || (previous?.maxOutputTokens ?? "") !== maxOutputTokens) {
-      savedLimits.set(id, { contextWindowTokens, maxOutputTokens });
+    const previous = effectiveLimits(id);
+    savedLimits.set(id, { contextWindowTokens, maxOutputTokens });
+    if (previous.contextWindowTokens !== contextWindowTokens || previous.maxOutputTokens !== maxOutputTokens) {
       advanceRevision(row.channelId);
       notify();
     }
     await Storage.setItem("fixture.limitsSaved", JSON.stringify({ id, contextWindowTokens, maxOutputTokens }));
-  },
-  async commitSettings() {
-    if (++commitReads === 1 && await Storage.getItem("fixture.commitReadFailure")) throw new Error("PRIVATE_COMMIT_ERROR");
-    return { ...commitDraft };
-  },
-  async setCommitSettings(draft: CommitDraft) {
-    await Storage.setItem("fixture.commitWrites", String(++commitWrites));
-    if (await Storage.getItem("fixture.slowCommitWrite")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    if (commitWrites === 1 && await Storage.getItem("fixture.commitWriteFailure")) throw new Error("PRIVATE_COMMIT_ERROR");
-    commitDraft = { ...draft };
-    await Storage.setItem("fixture.commitSaved", JSON.stringify(commitDraft));
   },
   async configureExternalApi(enabled: boolean, port: number, apiKey: string) {
     externalConfigs.push({ enabled, port, hasKey: apiKey.length > 0 });
@@ -914,65 +808,73 @@ const gateway = {
     if (enabled && caState !== "ready") throw new Error("ca trust required");
     cursor = { ...initialCursor, cursorEnabled: enabled };
   },
-  async testModel({ id, testVersion }: Snapshot["models"][number], requireDefault: boolean, kind: string) {
-    if (kind !== "text" && kind !== "tool" && kind !== "image") throw new Error("invalid model test kind");
-    if (testInProgress) throw new Error("test in progress");
+  async testModel({ id, testVersion }: Snapshot["models"][number]) {
+    if (testInProgress || activeTests.has(id)) throw new Error("test in progress");
     const selected = enabledModels().map(testTarget).find(model => model.id === id);
-    if (!selected?.origin || selected.testVersion !== testVersion || requireDefault && !selected.isDefault) {
+    if (!selected?.origin || selected.testVersion !== testVersion) {
       throw new Error("model test target changed");
     }
     if (selected.channelId && !channelKeys.has(selected.channelId)) throw new Error("model test failed");
-    tests.push(id);
-    testKinds.push(kind);
-    lastTest = {
-      id: kind === "text" ? `test-${tests.length}` : `model-test-${kind}-${tests.length}`,
-      conversationId: "", model: selected.model, protocol: selected.protocol, selectionReason: "test_target",
-      modelId: id, route: "model_test", status: "running", sendState: "send_started", createdMs: Date.now() - 1, durationMs: -1, inputTokens: -1, outputTokens: -1, estimatedCostUsd: -1,
-    };
-    await Storage.setItem("fixture.tests", JSON.stringify(tests));
-    await Storage.setItem("fixture.testKinds", JSON.stringify(testKinds));
+    let cancelled = false;
+    activeTests.set(id, () => { cancelled = true; });
     try {
-      await failOnce("test");
-    } catch (error) {
-      lastTest = { ...lastTest, status: "error", sendState: "failed_before_send" };
-      notify();
-      return { callId: lastTest.id, status: "failed", issue: error instanceof Error ? error.message : "model test failed" };
-    }
-    notify();
-    if (await Storage.getItem("fixture.failed")) {
-      lastTest = { ...lastTest, status: "error", sendState: "response_received", httpStatus: 503 };
-      notify();
-      return { callId: lastTest.id, status: "failed", issue: "model test failed" };
-    }
-    const passed = await Storage.getItem("fixture.slow") ? await new Promise<boolean>(resolve => {
-      const timer = setTimeout(() => resolve(true), 2000);
-      stopTest = () => {
-        clearTimeout(timer);
-        resolve(false);
+      tests.push(id);
+      const current: FixtureCall = {
+        id: `test-${tests.length}`,
+        conversationId: "", model: selected.model, protocol: selected.protocol, selectionReason: "test_target",
+        modelId: id, route: "model_test", status: "running", sendState: "send_started", createdMs: Date.now() - 1, durationMs: -1, inputTokens: -1, outputTokens: -1, estimatedCostUsd: -1,
       };
-    }) : true;
-    stopTest = undefined;
-    lastTest = { ...lastTest, status: passed ? "completed" : "cancelled", sendState: passed ? "response_received" : "send_started" };
-    notify();
-    if (!passed) return { callId: lastTest.id, status: "cancelled" };
-    const metrics: Partial<ModelTestMetrics> = JSON.parse(await Storage.getItem("fixture.testMetrics") ?? "{}");
-    return {
-      callId: lastTest.id, status: "ok",
-      metrics: {
-        firstValidResponseMs: await Storage.getItem("fixture.missingFirstEvent") ? null : 80,
-        durationMs: 1250, outputTokens: "120", tokensPerSecond: 96,
-        tokensEstimated: !!await Storage.getItem("fixture.estimatedTest"),
-        ...metrics,
-      },
-    };
+      testCalls.unshift(current);
+      await Storage.setItem("fixture.tests", JSON.stringify(tests));
+      try {
+        await failOnce("test");
+      } catch (error) {
+        Object.assign(current, { status: "error", sendState: "failed_before_send" });
+        notify();
+        return { callId: current.id, status: "failed", issue: error instanceof Error ? error.message : "model test failed" };
+      }
+      notify();
+      if (await Storage.getItem("fixture.failed")) {
+        Object.assign(current, { status: "error", sendState: "response_received", httpStatus: 503 });
+        notify();
+        return { callId: current.id, status: "failed", issue: "model test failed" };
+      }
+      const passed = cancelled ? false : await Storage.getItem("fixture.slow") ? await new Promise<boolean>(resolve => {
+        const timer = setTimeout(() => resolve(true), 2000);
+        activeTests.set(id, () => {
+          clearTimeout(timer);
+          resolve(false);
+        });
+      }) : true;
+      Object.assign(current, { status: passed ? "completed" : "cancelled", sendState: passed ? "response_received" : "send_started" });
+      notify();
+      if (!passed) return { callId: current.id, status: "cancelled" };
+      const metrics: Partial<ModelTestMetrics> = JSON.parse(await Storage.getItem("fixture.testMetrics") ?? "{}");
+      return {
+        callId: current.id, status: "ok",
+        metrics: {
+          firstValidResponseMs: await Storage.getItem("fixture.missingFirstEvent") ? null : 80,
+          durationMs: 1250, outputTokens: "120", tokensPerSecond: 96,
+          tokensEstimated: !!await Storage.getItem("fixture.estimatedTest"),
+          ...metrics,
+        },
+      };
+    } finally {
+      activeTests.delete(id);
+    }
   },
-  async cancelTest() {
-    stopTest?.();
+  async cancelTest(modelId?: string | null) {
+    const slowCancel = await Storage.getItem("fixture.slowCancelTest");
+    if (slowCancel) await new Promise<void>(resolve => setTimeout(resolve, Number(slowCancel) || 400));
+    await failOnce("cancelTest");
+    if (modelId) {
+      activeTests.get(modelId)?.();
+      return;
+    }
+    for (const stop of [...activeTests.values()]) stop();
   },
   async shutdown() {
     externalApi = { ...externalApi, running: false, stopping: false, listeningPort: null };
-    stopDiagnostics?.();
-    stopStorage?.();
     if (await Storage.getItem("fixture.slowShutdown")) await new Promise<void>(resolve => setTimeout(resolve, 1000));
     await Storage.setItem("fixture.shutdown", "done");
   },
@@ -986,19 +888,15 @@ void Promise.all([
   Storage.getItem("fixture.unassigned"), Storage.getItem("fixture.official"), Storage.getItem("fixture.identifiers"),
   Storage.getItem("fixture.orderCatalog"), Storage.getItem("fixture.orderChanged"), Storage.getItem("fixture.requestParameters"),
   Storage.getItem("fixture.selectionReason"), Storage.getItem("fixture.gitCommits"),
-  Storage.getItem("fixture.commitDraft"),
   Storage.getItem("fixture.missingKey"), Storage.getItem("fixture.alphaHistory"), Storage.getItem("fixture.metricSamples"),
   Storage.getItem("fixture.metricPartial"), Storage.getItem("fixture.calls"),
-  Storage.getItem("fixture.caState"), Storage.getItem("fixture.caInstallCommand"), Storage.getItem("fixture.proxySettingsApplied"),
+  Storage.getItem("fixture.caState"),
   Storage.getItem("fixture.externalApi"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, draft, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialCaCommand, settingsApplied, initialExternal]) => {
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal]) => {
   if (initialCaState) {
     caState = initialCaState;
-    caInstallCommand = initialCaCommand ?? (initialCaState === "untrusted" ? defaultCaCommand : null);
-  } else if (initialCaCommand) {
-    caInstallCommand = initialCaCommand;
+    caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
   }
-  if (settingsApplied === "no") proxySettingsApplied = false;
   if (initialExternal) externalApi = { ...defaultExternalApi, ...JSON.parse(initialExternal) };
   if (metricSamples === "yes" || metricPartial === "yes") prepareMetricSamples(metricPartial === "yes");
   if (calls) {
@@ -1008,7 +906,6 @@ void Promise.all([
   if (missingKey) {
     for (const id of missingKey.split(",")) channelKeys.delete(id.trim());
   }
-  if (draft) commitDraft = JSON.parse(draft);
   if (gitCommits) {
     windowCalls.push(
       { ...history[0], id: "commit-message-current", conversationId: "", route: "git_commit", selectionReason: "commit_setting" },
@@ -1088,29 +985,20 @@ void Promise.all([
   }
   if (orderChanged) setTimeout(() => { models = [...models].reverse(); notify(); }, 500);
   void Promise.all([
-    Storage.getItem("fixture.testChanged"), Storage.getItem("fixture.batchChanged"), Storage.getItem("fixture.missedChange"),
-  ]).then(([test, batch, missed]) => {
-    const change = batch ? "default" : test;
+    Storage.getItem("fixture.testChanged"), Storage.getItem("fixture.missedChange"),
+  ]).then(([change, missed]) => {
     if (!change) return;
     function changeTarget(change: string) {
       testChange = change;
       if (change === "default") models = models.map(row => ({ ...row, isDefault: row.id === "beta" }));
       if (change === "origin") channels[0] = { ...channels[0], baseUrl: "http://other.invalid:8080/private" };
-      if (change === "path") channels[0] = { ...channels[0], baseUrl: "https://north.invalid/private" };
-      if (change === "name") channels[0] = { ...channels[0], name: "Renamed" };
-      if (change === "fullUrl") channels[0] = { ...channels[0], useFullUrl: true };
       if (change === "protocol") {
         channels[0] = { ...channels[0], protocol: "openai-responses" };
         models[0] = { ...models[0], protocol: channels[0].protocol };
       }
-      if (["origin", "protocol", "path", "fullUrl"].includes(change)) channelKeys.add("north");
-      if (change === "channelRemoved") {
-        channels = channels.filter(channel => channel.id !== "north");
-        channelKeys.delete("north");
-      }
-      if (["origin", "protocol", "path", "fullUrl", "name", "version"].includes(change)) advanceRevision("north");
-      if (change === "removed" || change === "selectionRoundTrip") applySelection(["alpha"], false);
-      if (change === "selectionRoundTrip") applySelection(["alpha"], true);
+      if (["origin", "protocol"].includes(change)) channelKeys.set("north", "fixture-north-key");
+      if (["origin", "protocol", "version"].includes(change)) advanceRevision("north");
+      if (change === "removed") applySelection(["alpha"], false);
       if (!missed) notify();
     }
     if (host.params.deferModelChange) host.on("changeModel", () => changeTarget(change));

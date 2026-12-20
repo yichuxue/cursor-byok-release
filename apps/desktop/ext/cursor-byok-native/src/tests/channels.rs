@@ -7,11 +7,10 @@ use axum::{
 use serde_json::json;
 use tokio::{net::TcpListener, sync::mpsc};
 
-use super::{
-    CREDENTIALS_DIR, RESPONSE, calls::completed_test, desktop, draft, edit, provider,
-    recorded_calls,
+use super::{RESPONSE, calls::completed_test, desktop, draft, edit, provider, recorded_calls};
+use crate::{
+    ChannelDraft, DiscoveredModel, ModelContextHint, ModelLimits, Snapshot, runtime::Runtime,
 };
-use crate::{ChannelDraft, DiscoveredModel, ModelLimits, Snapshot, runtime::Runtime};
 
 fn undeclared(id: &str) -> DiscoveredModel {
     DiscoveredModel {
@@ -156,11 +155,8 @@ async fn stale_drafts_do_not_follow_key_updates_or_model_selections() -> Result<
     assert_eq!(requests.try_recv(), Ok(()));
     runtime.save_channel(create(), selected_ids(models)).await?;
     let mut saved = runtime.snapshot().await?.channels.remove(0);
-    let files = || {
-        std::fs::read_dir(directory.path().join(CREDENTIALS_DIR))
-            .unwrap()
-            .count()
-    };
+    let key_bytes = std::fs::read(directory.path().join("credential.key")).unwrap();
+    assert_eq!(key_bytes.len(), 32);
     for replace_key in [true, false] {
         if replace_key {
             runtime
@@ -174,7 +170,7 @@ async fn stale_drafts_do_not_follow_key_updates_or_model_selections() -> Result<
                 .await?;
         } else {
             runtime
-                .set_models_enabled(std::slice::from_ref(&saved.models[1].id), false)
+                .save_channel(edit(&saved), vec!["alpha".into()])
                 .await?;
         }
         let current = runtime.snapshot().await?.channels.remove(0);
@@ -182,7 +178,6 @@ async fn stale_drafts_do_not_follow_key_updates_or_model_selections() -> Result<
         assert_eq!(current.base_url, saved.base_url);
         assert_eq!(current.protocol, saved.protocol);
         assert!(current.has_enabled_grant);
-        let before = files();
         reject_draft(&runtime, || edit(&saved)).await;
         for destination in [&url, &other] {
             reject_draft(&runtime, || ChannelDraft {
@@ -193,7 +188,10 @@ async fn stale_drafts_do_not_follow_key_updates_or_model_selections() -> Result<
             .await;
         }
         assert!(requests.is_empty() && redirected.is_empty());
-        assert_eq!(files(), before);
+        assert_eq!(
+            std::fs::read(directory.path().join("credential.key")).unwrap(),
+            key_bytes
+        );
         let unchanged = runtime.snapshot().await?.channels.remove(0);
         assert_eq!(unchanged.revision, current.revision);
         assert_eq!(unchanged.models, current.models);
@@ -216,14 +214,29 @@ async fn stale_drafts_do_not_follow_key_updates_or_model_selections() -> Result<
 #[tokio::test]
 async fn unavailable_credentials_record_only_a_pre_send_model_test() -> Result<(), String> {
     let directory = tempfile::tempdir().unwrap();
-    let runtime = desktop(&directory).await;
     let (url, mut requests) = counted_destination().await;
-    runtime
-        .save_channel(draft(&url, "Local"), vec!["alpha".into()])
-        .await?;
-    let root = directory.path().join(CREDENTIALS_DIR);
-    let offline = directory.path().join("offline");
-    std::fs::rename(&root, &offline).unwrap();
+    {
+        let runtime = desktop(&directory).await;
+        runtime
+            .save_channel(draft(&url, "Local"), vec!["alpha".into()])
+            .await?;
+        runtime.shutdown().await;
+    }
+    let db_bytes = std::fs::read(directory.path().join("cursor-byok.db")).unwrap();
+    assert!(
+        !db_bytes
+            .windows(b"fixture-only".len())
+            .any(|w| w == b"fixture-only"),
+        "database must not store plaintext API keys"
+    );
+    let runtime = std::sync::Arc::new(
+        Runtime::new(
+            crate::DataDirectory::Local(directory.path().to_path_buf()),
+            "2.0.3".into(),
+        )
+        .with_credentials(cursor_server::store::Credentials::unavailable()),
+    );
+    runtime.start().await?;
     let saved = runtime.snapshot().await?;
     let model = &saved.models[0];
     assert_eq!(
@@ -238,7 +251,7 @@ async fn unavailable_credentials_record_only_a_pre_send_model_test() -> Result<(
     );
     assert_eq!(runtime.snapshot().await?.channels.len(), 1);
     assert!(recorded_calls(&runtime).await.is_empty());
-    let failed = runtime.test_model(model, false).await?;
+    let failed = runtime.test_model(model).await?;
     assert_eq!(failed.status, "failed");
     assert!(!failed.call_id.is_empty());
     assert!(failed.metrics.is_none());
@@ -256,11 +269,12 @@ async fn unavailable_credentials_record_only_a_pre_send_model_test() -> Result<(
     assert_eq!(attempts[0].error_kind.as_deref(), Some("configuration"));
     assert_eq!(attempts[0].started_at_ms, None);
     assert_eq!(attempts[0].http_status, None);
-    assert!(!root.exists());
     assert!(requests.is_empty());
+    runtime.shutdown().await;
 
-    std::fs::rename(offline, root).unwrap();
-    let recovered = completed_test(runtime.test_model(model, false).await?);
+    let runtime = desktop(&directory).await;
+    let saved = runtime.snapshot().await?;
+    let recovered = completed_test(runtime.test_model(&saved.models[0]).await?);
     assert!(recovered != failed.call_id);
     assert_eq!(requests.try_recv(), Ok(()));
     assert!(requests.is_empty());
@@ -297,7 +311,7 @@ async fn test_confirmation_cannot_follow_a_changed_or_reenabled_target() -> Resu
         (&south, "private-two", "openai-chat"),
         (&south, "private-two", "openai-responses"),
     ] {
-        let queued = runtime.test_model(&confirmed, false);
+        let queued = runtime.test_model(&confirmed);
         let update = ChannelDraft {
             id: snapshot.channels[0].id.clone(),
             revision: snapshot.channels[0].revision.clone(),
@@ -317,13 +331,15 @@ async fn test_confirmation_cannot_follow_a_changed_or_reenabled_target() -> Resu
         assert!(queued.await.is_err());
         confirmed = current;
     }
-    let ids = std::slice::from_ref(&confirmed.id);
-    runtime.set_models_enabled(ids, false).await?;
-    runtime.set_models_enabled(ids, true).await?;
+    runtime
+        .save_channel(edit(&snapshot.channels[0]), Vec::new())
+        .await?;
+    let disabled = runtime.snapshot().await?.channels.remove(0);
+    runtime.save_channel(edit(&disabled), models).await?;
     let restored = runtime.snapshot().await?.models.remove(0);
     assert_eq!(restored.id, confirmed.id);
     assert_ne!(restored.test_version, confirmed.test_version);
-    assert!(runtime.test_model(&confirmed, false).await.is_err());
+    assert!(runtime.test_model(&confirmed).await.is_err());
     assert!(requests_north.is_empty() && requests_south.is_empty());
     assert!(recorded_calls(&runtime).await.is_empty());
     runtime.shutdown().await;
@@ -331,7 +347,8 @@ async fn test_confirmation_cannot_follow_a_changed_or_reenabled_target() -> Resu
 }
 
 #[tokio::test]
-async fn explicit_test_survives_reordering_but_rejects_borrowed_versions() -> Result<(), String> {
+async fn explicit_test_rejects_borrowed_versions_and_runs_for_non_default_models()
+-> Result<(), String> {
     let directory = tempfile::tempdir().unwrap();
     let runtime = desktop(&directory).await;
     let (url, mut requests) = counted_destination().await;
@@ -339,33 +356,21 @@ async fn explicit_test_survives_reordering_but_rejects_borrowed_versions() -> Re
         .save_channel(draft(&url, "Local"), vec!["alpha".into(), "beta".into()])
         .await?;
     let snapshot = runtime.snapshot().await?;
-    let first = snapshot.models[0].id.clone();
     let second = snapshot.models[1].id.clone();
-    runtime.set_default(first.clone()).await?;
-    let previous = runtime.snapshot().await?.models.remove(0);
-    assert!(previous.is_default);
-    let default_test = runtime.test_model(&previous, true);
-    runtime.set_default(second.clone()).await?;
-    assert!(default_test.await.is_err());
+    runtime.set_default(second).await?;
 
     let mut models = runtime.snapshot().await?.models;
     let explicit = models.remove(0);
     let mut forged = models.remove(0);
     assert!(!explicit.is_default);
+    assert!(forged.is_default);
     assert_ne!(explicit.test_version, forged.test_version);
     forged.test_version.clone_from(&explicit.test_version);
-    assert!(runtime.test_model(&forged, false).await.is_err());
+    assert!(runtime.test_model(&forged).await.is_err());
     assert!(requests.is_empty());
     assert!(recorded_calls(&runtime).await.is_empty());
 
-    let approved = runtime.test_model(&explicit, false);
-    runtime
-        .reorder_models(vec![first.clone(), second.clone()], vec![second, first])
-        .await?;
-    let refreshed = runtime.snapshot().await?;
-    assert_eq!(refreshed.models[1].id, explicit.id);
-    assert_eq!(refreshed.models[1].test_version, explicit.test_version);
-    let call_id = completed_test(approved.await?);
+    let call_id = completed_test(runtime.test_model(&explicit).await?);
     assert_eq!(requests.try_recv(), Ok(()));
     assert!(requests.is_empty());
     let calls = recorded_calls(&runtime).await;
@@ -379,7 +384,7 @@ async fn explicit_test_survives_reordering_but_rejects_borrowed_versions() -> Re
 }
 
 #[tokio::test]
-async fn catalog_order_and_explicit_default_are_independent_across_restart() -> Result<(), String> {
+async fn explicit_default_validates_id_and_persists_across_restart() -> Result<(), String> {
     fn ids(snapshot: &Snapshot) -> Vec<String> {
         snapshot.models.iter().map(|row| row.id.clone()).collect()
     }
@@ -393,63 +398,271 @@ async fn catalog_order_and_explicit_default_are_independent_across_restart() -> 
     runtime
         .save_channel(draft(&url, "South"), vec!["alpha".into()])
         .await?;
-    let previous = ids(&runtime.snapshot().await?);
-    assert_eq!(previous.len(), 3);
-    let mut ordered = previous.clone();
-    ordered.reverse();
-    let selected = previous[0].clone();
+    let initial = ids(&runtime.snapshot().await?);
+    assert_eq!(initial.len(), 3);
+    let selected = initial[2].clone();
     runtime.set_default(selected.clone()).await?;
-    runtime
-        .reorder_models(previous.clone(), ordered.clone())
-        .await?;
-    let mut next = ordered.clone();
-    next.rotate_left(1);
-    for (before, after) in [
-        (previous, next.clone()),
-        (ordered.clone(), vec![selected.clone(); 3]),
-        (ordered.clone(), vec!["untrusted-id".into()]),
-    ] {
-        assert_eq!(
-            runtime.reorder_models(before, after).await.unwrap_err(),
-            "model reorder failed"
-        );
-    }
     assert_eq!(
         runtime.set_default("  ".into()).await.unwrap_err(),
         "missing model"
     );
+    assert_eq!(
+        runtime.set_default("unknown-id".into()).await.unwrap_err(),
+        "default model unavailable"
+    );
     let saved = runtime.snapshot().await?;
-    assert_eq!(ids(&saved), ordered);
     for row in &saved.models {
         assert_eq!(row.is_default, row.id == selected);
     }
-    runtime.clear_default().await?;
-    runtime.reorder_models(ordered, next.clone()).await?;
-    let cleared = runtime.snapshot().await?;
-    assert_eq!(ids(&cleared), next);
-    assert!(cleared.models.iter().all(|row| !row.is_default));
-    assert!(
-        cleared
-            .channels
-            .iter()
-            .all(|row| row.default_model.is_empty())
-    );
     runtime.shutdown().await;
-    assert!(runtime.clear_default().await.is_err());
-    assert!(
-        runtime
-            .reorder_models(next.clone(), next.clone())
-            .await
-            .is_err()
+    assert_eq!(
+        runtime.set_default(selected.clone()).await.unwrap_err(),
+        "gateway closed"
     );
 
     let reopened = desktop(&directory).await;
     let restored = reopened.snapshot().await?;
-    assert_eq!(ids(&restored), next);
-    assert!(restored.models.iter().all(|row| !row.is_default));
+    assert_eq!(ids(&restored), initial);
+    for row in &restored.models {
+        assert_eq!(row.is_default, row.id == selected);
+    }
     assert!(recorded_calls(&reopened).await.is_empty());
     assert!(requests.is_empty());
     reopened.shutdown().await;
+    Ok(())
+}
+
+#[tokio::test]
+async fn save_channel_with_contexts_handles_providers_validation_duplicates_and_protocol_switch()
+-> Result<(), String> {
+    fn hint(model: &str, context_window_tokens: i64) -> ModelContextHint {
+        ModelContextHint {
+            model: model.into(),
+            context_window_tokens,
+        }
+    }
+
+    let directory = tempfile::tempdir().unwrap();
+    let runtime = desktop(&directory).await;
+    let url = serve(Router::new().route(
+        "/v1/models",
+        get(|| async {
+            Json(json!({
+                "data": [{
+                    "id": "claude-sonnet",
+                    "max_input_tokens": 200_000,
+                    "max_tokens": 8192
+                }]
+            }))
+        }),
+    ))
+    .await;
+
+    // Anthropic max_input_tokens discovery + save populates context window without max_output_tokens.
+    let anthropic = || ChannelDraft {
+        protocol: "anthropic".into(),
+        ..draft(&url, "Anthropic")
+    };
+    let discovered = runtime.discover_channel(anthropic()).await?;
+    assert_eq!(
+        discovered,
+        [DiscoveredModel {
+            id: "claude-sonnet".into(),
+            context_window_tokens: None,
+            max_input_tokens: Some(200_000),
+            max_output_tokens: Some(8192),
+            image_input: None,
+        }]
+    );
+    let hints: Vec<_> = discovered
+        .iter()
+        .filter_map(|model| {
+            let tokens = model.context_window_tokens.or(model.max_input_tokens)?;
+            Some(hint(&model.id, tokens))
+        })
+        .collect();
+    runtime
+        .save_channel_with_contexts(anthropic(), selected_ids(discovered), hints)
+        .await?;
+    let claude = runtime.snapshot().await?.models.remove(0);
+    assert_eq!(claude.context_window_tokens, Some(200_000));
+    assert_eq!(
+        runtime
+            .model_limits(&claude.id, &claude.test_version)
+            .await?,
+        ModelLimits {
+            context_window_tokens: "200000".into(),
+            max_output_tokens: String::new(),
+        }
+    );
+
+    // Gemini inputTokenLimit discovery + save populates context window without max_output_tokens.
+    let (gemini_url, _gemini_requests) = super::gemini::provider().await;
+    let gemini = || ChannelDraft {
+        protocol: "gemini".into(),
+        ..draft(&gemini_url, "Gemini")
+    };
+    let gemini_discovered = runtime.discover_channel(gemini()).await?;
+    let gemini_hints: Vec<_> = gemini_discovered
+        .iter()
+        .filter_map(|model| {
+            let tokens = model.context_window_tokens.or(model.max_input_tokens)?;
+            Some(hint(&model.id, tokens))
+        })
+        .collect();
+    runtime
+        .save_channel_with_contexts(gemini(), selected_ids(gemini_discovered), gemini_hints)
+        .await?;
+    let gemini_model = runtime
+        .snapshot()
+        .await?
+        .models
+        .into_iter()
+        .find(|row| row.model == "gemini-text")
+        .unwrap();
+    assert_eq!(gemini_model.context_window_tokens, Some(1_048_576));
+    assert_eq!(
+        runtime
+            .model_limits(&gemini_model.id, &gemini_model.test_version)
+            .await?,
+        ModelLimits {
+            context_window_tokens: "1048576".into(),
+            max_output_tokens: String::new(),
+        }
+    );
+
+    // Validation: invalid values, whitespace-padded keys, duplicate keys (first valid kept),
+    // max i32 boundary, and unselected models ignored.
+    let validation_models = vec![
+        "zero".into(),
+        "negative".into(),
+        "overflow".into(),
+        "padded".into(),
+        "duplicate".into(),
+        "max-bound".into(),
+    ];
+    runtime
+        .save_channel_with_contexts(
+            draft(&url, "Validation"),
+            validation_models,
+            vec![
+                hint("", 131_072),
+                hint("   ", 131_072),
+                hint("unselected", 131_072),
+                hint("zero", 0),
+                hint("negative", -1),
+                hint("negative", i64::MIN),
+                hint("overflow", i64::from(i32::MAX) + 1),
+                hint("overflow", i64::MAX),
+                hint("  padded  ", 131_072),
+                hint("duplicate", 262_144),
+                hint("duplicate", 65_536),
+                hint("duplicate", 0),
+                hint(" duplicate ", -10),
+                hint("max-bound", i64::from(i32::MAX)),
+            ],
+        )
+        .await?;
+    let snapshot = runtime.snapshot().await?;
+    let window_of = |model_name: &str| {
+        snapshot
+            .models
+            .iter()
+            .find(|row| row.model == model_name)
+            .unwrap()
+            .context_window_tokens
+    };
+    assert_eq!(window_of("zero"), None);
+    assert_eq!(window_of("negative"), None);
+    assert_eq!(window_of("overflow"), None);
+    assert_eq!(window_of("padded"), Some(131_072));
+    assert_eq!(window_of("duplicate"), Some(262_144));
+    assert_eq!(window_of("max-bound"), Some(i32::MAX));
+    assert!(!snapshot.models.iter().any(|row| row.model == "unselected"));
+
+    // Switching protocol (openai-chat -> anthropic) cleanly replaces declared context without
+    // triggering "model limits conflict".
+    runtime
+        .save_channel_with_contexts(
+            draft(&url, "Switch"),
+            vec!["shared".into()],
+            vec![hint("shared", 131_072)],
+        )
+        .await?;
+    let before_switch = runtime.snapshot().await?;
+    let switch_channel = before_switch
+        .channels
+        .iter()
+        .find(|row| row.name == "Switch")
+        .unwrap();
+    let switch_model = before_switch
+        .models
+        .iter()
+        .find(|row| row.channel_id == switch_channel.id)
+        .unwrap();
+    assert_eq!(switch_model.context_window_tokens, Some(131_072));
+    runtime
+        .save_channel_with_contexts(
+            ChannelDraft {
+                protocol: "anthropic".into(),
+                api_key: "fixture-switch-key".into(),
+                ..edit(switch_channel)
+            },
+            vec!["shared".into()],
+            vec![hint("shared", 200_000)],
+        )
+        .await?;
+    let after_switch = runtime.snapshot().await?;
+    let switched_channel = after_switch
+        .channels
+        .iter()
+        .find(|row| row.id == switch_channel.id)
+        .unwrap();
+    let switched_model = after_switch
+        .models
+        .iter()
+        .find(|row| row.channel_id == switch_channel.id)
+        .unwrap();
+    assert_eq!(switched_model.protocol, "anthropic");
+    assert_eq!(switched_model.context_window_tokens, Some(200_000));
+    assert_eq!(
+        runtime
+            .model_limits(&switched_model.id, &switched_model.test_version)
+            .await?,
+        ModelLimits {
+            context_window_tokens: "200000".into(),
+            max_output_tokens: String::new(),
+        }
+    );
+
+    // Switching protocol again without hints clears the previous declared context cleanly.
+    runtime
+        .save_channel_with_contexts(
+            ChannelDraft {
+                protocol: "openai-chat".into(),
+                api_key: "fixture-switch-back".into(),
+                ..edit(switched_channel)
+            },
+            vec!["shared".into()],
+            Vec::new(),
+        )
+        .await?;
+    let cleared_model = runtime
+        .snapshot()
+        .await?
+        .models
+        .into_iter()
+        .find(|row| row.channel_id == switch_channel.id)
+        .unwrap();
+    assert_eq!(cleared_model.protocol, "openai-chat");
+    assert_eq!(cleared_model.context_window_tokens, None);
+    assert_eq!(
+        runtime
+            .model_limits(&cleared_model.id, &cleared_model.test_version)
+            .await?,
+        ModelLimits::default()
+    );
+    runtime.shutdown().await;
     Ok(())
 }
 

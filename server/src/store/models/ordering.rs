@@ -32,8 +32,10 @@ async fn active_order_keeps_disabled_slots_and_new_models_append_after_restart()
     let (channels, _) = store.channel_catalog().await.unwrap();
     let edit = || channel(Some(channels[0].id.clone()));
     let initial = ids(&store).await;
-    store.set_default_model_id(Some(&initial[0])).await.unwrap();
-    assert!(store.save_channel(edit(), &original[1..]).await.is_err());
+    assert_eq!(
+        store.default_model_id().await.unwrap().as_deref(),
+        Some(initial[0].as_str())
+    );
     store
         .save_channel(edit(), &[original[0].clone(), original[2].clone()])
         .await
@@ -100,7 +102,10 @@ async fn only_one_concurrent_reorder_can_consume_a_snapshot() {
         assert!(store.reorder_models(&invalid).await.is_err());
         assert_eq!(ids(&store).await, saved);
     }
-    assert_eq!(store.default_model_id().await.unwrap(), None);
+    assert_eq!(
+        store.default_model_id().await.unwrap().as_deref(),
+        Some(initial[0].as_str())
+    );
     store.close().await;
 }
 

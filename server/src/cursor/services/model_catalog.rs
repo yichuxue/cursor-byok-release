@@ -14,7 +14,7 @@ use crate::{
     api::cursor::proxy::{self, CursorProxy},
     cursor::protocol::{connect, proto::agent::v1 as agent},
     model::{format_token_count, parse_token_count, resolve_default_model_id, ModelConfig},
-    store::Store,
+    store::{Store, DEFAULT_CONTEXT_PRESETS, DEFAULT_CONTEXT_WINDOW},
     Error, Result,
 };
 
@@ -262,13 +262,6 @@ struct DefaultModelNudgeDataResponse {
 
 const CLI_LOCAL_MODEL_API_KEY: &str = "cursor-byok-local";
 
-const CONTEXTS: [(&str, &str); 5] = [
-    ("200k", "200K"),
-    ("356k", "356K"),
-    ("500k", "500K"),
-    ("800k", "800K"),
-    ("1m", "1M"),
-];
 const EFFORTS: [(&str, &str); 7] = [
     ("default", "Default"),
     ("none", "Off"),
@@ -278,10 +271,9 @@ const EFFORTS: [(&str, &str); 7] = [
     ("xhigh", "Extra High"),
     ("max", "Max"),
 ];
-const DEFAULT_CONTEXT: &str = "200k";
 
 fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> {
-    let mut contexts = CONTEXTS
+    let mut contexts = DEFAULT_CONTEXT_PRESETS
         .into_iter()
         .map(|(value, display_name)| (value.to_owned(), display_name.to_owned()))
         .collect::<Vec<_>>();
@@ -295,6 +287,26 @@ fn context_options(context_window_tokens: Option<u64>) -> Vec<(String, String)> 
         }
     }
     contexts
+}
+
+fn default_context_for_model(context_window_tokens: Option<u64>, global_default: &str) -> String {
+    if let Some(tokens) = context_window_tokens {
+        if let Some((preset, _)) = DEFAULT_CONTEXT_PRESETS
+            .into_iter()
+            .find(|(value, _)| parse_token_count(value) == Some(tokens))
+        {
+            return preset.to_owned();
+        }
+        return tokens.to_string();
+    }
+    if DEFAULT_CONTEXT_PRESETS
+        .into_iter()
+        .any(|(value, _)| value == global_default)
+    {
+        global_default.to_owned()
+    } else {
+        DEFAULT_CONTEXT_WINDOW.to_owned()
+    }
 }
 
 pub async fn available_models(
@@ -317,8 +329,10 @@ pub async fn available_models(
         return proxy::forward(Extension(proxy), request).await;
     }
     let models = store.models().await?;
+    let default_context = store.default_context_window().await?;
     tracing::info!(
         model_count = models.len(),
+        default_context = %default_context,
         "appending BYOK models to Cursor AvailableModels"
     );
     let composer_model_config = if local_auth {
@@ -333,7 +347,10 @@ pub async fn available_models(
             .iter()
             .map(|model| model.model_hash.clone())
             .collect(),
-        models: models.iter().map(available_model).collect(),
+        models: models
+            .iter()
+            .map(|model| available_model(model, &default_context))
+            .collect(),
         composer_model_config,
     }
     .encode_to_vec();
@@ -358,7 +375,7 @@ pub async fn available_models(
         ),
         Err(error) => {
             tracing::warn!(%error, "Cursor AvailableModels upstream unavailable");
-            fallback_available_models(&catalog, token, local, has_real_cursor_auth)
+            fallback_available_models(&catalog, token, &byok_hashes, local, has_real_cursor_auth)
         }
     }
 }
@@ -510,7 +527,7 @@ fn merge_available_models(
             status = %upstream.status,
             "Cursor AvailableModels upstream rejected request"
         );
-        return fallback_available_models(catalog, token, extra, has_real_cursor_auth);
+        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
     }
     let (framed, payload) = match unary_payload(&upstream.body) {
         Ok(value) => value,
@@ -524,13 +541,15 @@ fn merge_available_models(
     };
     if !super::official_catalog::has_official_models(&payload) {
         tracing::warn!("Cursor AvailableModels returned no official models");
-        return fallback_available_models(catalog, token, extra, has_real_cursor_auth);
+        return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
     }
     catalog.remember_available_models_payload(token, &payload);
     if let Ok(slugs) =
         super::official_catalog::slugs_from_available_models_payload(&payload, byok_hashes)
     {
-        catalog.remember_available_models(token, slugs);
+        if !slugs.is_empty() {
+            catalog.remember_available_models(token, slugs);
+        }
     }
     let body = append_catalog_bytes(framed, &payload, &extra);
     Ok(upstream.with_body(body))
@@ -539,10 +558,12 @@ fn merge_available_models(
 fn fallback_available_models(
     catalog: &super::official_catalog::OfficialCatalog,
     token: super::official_catalog::TokenKey,
+    byok_hashes: &std::collections::HashSet<String>,
     local: Vec<u8>,
     has_real_cursor_auth: bool,
 ) -> Result<Response<Body>> {
     if let Some(official) = catalog.cached_available_models_payload(token) {
+        catalog.seed_from_persisted_catalog(token, byok_hashes);
         tracing::warn!(
             official_bytes = official.len(),
             local_bytes = local.len(),
@@ -649,8 +670,15 @@ fn unary_payload(body: &Bytes) -> Result<(bool, std::borrow::Cow<'_, [u8]>)> {
     }
 }
 
-fn available_model(model: &ModelConfig) -> AvailableModel {
+fn available_model(model: &ModelConfig, global_default_context: &str) -> AvailableModel {
+    let custom_context = model
+        .context_window_tokens
+        .filter(|tokens| (1..=i32::MAX as u64).contains(tokens));
+    let default_context = default_context_for_model(custom_context, global_default_context);
     if !model.provider_type().supports_agent() {
+        let context_token_limit = custom_context
+            .or_else(|| parse_token_count(&default_context))
+            .and_then(|tokens| i32::try_from(tokens).ok());
         return AvailableModel {
             name: model.model_hash.clone(),
             default_on: true,
@@ -659,9 +687,7 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
             supports_images: Some(false),
             supports_max_mode: Some(false),
             supports_non_max_mode: Some(true),
-            context_token_limit: model
-                .context_window_tokens
-                .and_then(|tokens| i32::try_from(tokens).ok()),
+            context_token_limit,
             client_display_name: Some(model.display_name.clone()),
             server_model_name: Some(model.model_hash.clone()),
             inputbox_short_model_name: Some(model.display_name.clone()),
@@ -669,9 +695,15 @@ fn available_model(model: &ModelConfig) -> AvailableModel {
             ..Default::default()
         };
     }
-    let contexts = context_options(model.context_window_tokens);
+    let contexts = context_options(custom_context);
     let tooltip = model_tooltip(model);
-    let variants = model_variants(&model.model_hash, &model.display_name, &tooltip, &contexts);
+    let variants = model_variants(
+        &model.model_hash,
+        &model.display_name,
+        &tooltip,
+        &contexts,
+        &default_context,
+    );
     let legacy_slugs = variants
         .iter()
         .filter_map(|variant| variant.legacy_slug.clone())
@@ -793,6 +825,7 @@ fn model_variants(
     display_name: &str,
     tooltip: &TooltipData,
     contexts: &[(String, String)],
+    default_context: &str,
 ) -> Vec<ModelVariant> {
     let mut variants = Vec::with_capacity(contexts.len() * EFFORTS.len() * 2);
     for (context, context_name) in contexts {
@@ -804,6 +837,7 @@ fn model_variants(
                     tooltip,
                     context,
                     context_name,
+                    default_context,
                     effort,
                     fast,
                 ));
@@ -813,17 +847,19 @@ fn model_variants(
     variants
 }
 
+#[allow(clippy::too_many_arguments)]
 fn model_variant(
     name: &str,
     display_name: &str,
     tooltip: &TooltipData,
     context: &str,
     context_name: &str,
+    default_context: &str,
     (effort, effort_name): (&str, &str),
     fast: bool,
 ) -> ModelVariant {
     let mut suffix = Vec::with_capacity(3);
-    if context != DEFAULT_CONTEXT {
+    if context != default_context {
         suffix.push(context_name);
     }
     if effort != "default" {
@@ -840,7 +876,7 @@ fn model_variant(
             "{display_name} <span style=\"color: var(--cursor-text-tertiary);\">{suffix}</span>"
         )
     };
-    let is_default = context == DEFAULT_CONTEXT && !fast && effort == "default";
+    let is_default = context == default_context && !fast && effort == "default";
     let parameter_values = vec![
         ModelParameterValue {
             id: "context".into(),
@@ -956,7 +992,7 @@ mod tests {
         let mut config = model();
         config.model_type = ModelType::Gemini;
         config.context_window_tokens = Some(32768);
-        let catalog = available_model(&config);
+        let catalog = available_model(&config, DEFAULT_CONTEXT_WINDOW);
         assert_eq!(catalog.supports_agent, Some(false));
         assert_eq!(catalog.supports_images, Some(false));
         assert_eq!(catalog.supports_thinking, Some(false));
@@ -965,6 +1001,16 @@ mod tests {
         assert!(catalog.parameter_definitions.is_empty());
         assert!(catalog.variants.is_empty());
         assert!(catalog.legacy_slugs.is_empty());
+
+        // Without an explicit per-model limit (or with an out-of-range value), Gemini falls back to
+        // the global default context window preset.
+        for fallback_value in [None, Some(0), Some(i32::MAX as u64 + 1)] {
+            config.context_window_tokens = fallback_value;
+            let fallback = available_model(&config, "500k");
+            assert_eq!(fallback.context_token_limit, Some(500_000));
+            let invalid_global = available_model(&config, "invalid");
+            assert_eq!(invalid_global.context_token_limit, Some(200_000));
+        }
     }
 
     #[test]
@@ -972,7 +1018,7 @@ mod tests {
         let mut config = model();
         for saved in [None, Some("low"), Some("xhigh")] {
             config.reasoning_effort = saved.map(str::to_owned);
-            let catalog = available_model(&config);
+            let catalog = available_model(&config, DEFAULT_CONTEXT_WINDOW);
             let defaults = catalog
                 .variants
                 .iter()
@@ -995,6 +1041,75 @@ mod tests {
                 usable_model(&config).thinking_details.is_some(),
                 saved.is_some()
             );
+        }
+    }
+
+    #[test]
+    fn catalog_respects_global_default_context_and_per_model_override() {
+        let mut config = model();
+        let global_500k = available_model(&config, "500k");
+        let default_variant = global_500k
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .unwrap();
+        assert!(default_variant
+            .parameter_values
+            .iter()
+            .any(|param| param.id == "context" && param.value == "500k"));
+
+        config.context_window_tokens = Some(128_000);
+        let custom_model = available_model(&config, "500k");
+        let custom_default = custom_model
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .unwrap();
+        assert!(custom_default
+            .parameter_values
+            .iter()
+            .any(|param| param.id == "context" && param.value == "128000"));
+
+        config.context_window_tokens = Some(1_000_000);
+        let one_m = available_model(&config, "200k");
+        let one_m_default = one_m
+            .variants
+            .iter()
+            .find(|variant| variant.is_default_non_max_config == Some(true))
+            .unwrap();
+        assert!(one_m_default
+            .parameter_values
+            .iter()
+            .any(|param| param.id == "context" && param.value == "1m"));
+
+        // Out-of-range model context windows (0 or > i32::MAX) are filtered out and fall back to global default.
+        for invalid in [0_u64, i32::MAX as u64 + 1] {
+            config.context_window_tokens = Some(invalid);
+            let filtered = available_model(&config, "800k");
+            let context_param = filtered
+                .parameter_definitions
+                .iter()
+                .find(|param| param.id == "context")
+                .unwrap();
+            let values = &context_param
+                .parameter_type
+                .as_ref()
+                .unwrap()
+                .enum_parameter
+                .as_ref()
+                .unwrap()
+                .values;
+            assert_eq!(values.len(), DEFAULT_CONTEXT_PRESETS.len());
+            assert!(values.iter().all(|v| v.value != invalid.to_string()));
+            let default = filtered
+                .variants
+                .iter()
+                .find(|variant| variant.is_default_non_max_config == Some(true))
+                .unwrap();
+            assert!(default
+                .parameter_values
+                .iter()
+                .any(|param| param.id == "context" && param.value == "800k"));
         }
     }
 
@@ -1131,7 +1246,8 @@ mod tests {
         let restarted =
             super::super::official_catalog::OfficialCatalog::with_cache_path(Some(cache_path));
         for catalog in [&first_run, &restarted] {
-            let other_account = fallback_available_models(catalog, [2; 32], Vec::new(), true);
+            let other_account =
+                fallback_available_models(catalog, [2; 32], &Default::default(), Vec::new(), true);
             assert!(other_account.is_err());
             assert!(!catalog.is_official_slug([2u8; 32], "claude-4-sonnet"));
         }
@@ -1156,7 +1272,9 @@ mod tests {
         expected.extend_from_slice(b"new-byok");
         assert_eq!(body.as_ref(), expected.as_slice());
         assert!(first_run.is_official_slug([1u8; 32], "claude-4-sonnet"));
-        assert!(!restarted.is_official_slug([1u8; 32], "claude-4-sonnet"));
+        // Serving the persisted catalog also seeds `buckets.available` so subsequent RunSSE /
+        // Tier-2 TLV routing and BYOK task_catalog immediately recognize served official slugs.
+        assert!(restarted.is_official_slug([1u8; 32], "claude-4-sonnet"));
     }
 
     #[tokio::test]
@@ -1164,9 +1282,18 @@ mod tests {
     {
         let catalog = super::super::official_catalog::OfficialCatalog::new();
         let local = b"local-only".to_vec();
-        assert!(fallback_available_models(&catalog, [2; 32], local.clone(), true).is_err());
+        assert!(fallback_available_models(
+            &catalog,
+            [2; 32],
+            &Default::default(),
+            local.clone(),
+            true
+        )
+        .is_err());
 
-        let local_ok = fallback_available_models(&catalog, [0; 32], local, false).unwrap();
+        let local_ok =
+            fallback_available_models(&catalog, [0; 32], &Default::default(), local, false)
+                .unwrap();
         let body = axum::body::to_bytes(local_ok.into_body(), usize::MAX)
             .await
             .unwrap();

@@ -1,11 +1,10 @@
-import type { ChannelRow, ModelRow, Snapshot } from "cursor-byok/native";
+import type { ChannelRow, Snapshot } from "cursor-byok/native";
 
 type Scope = Pick<ChannelRow, "baseUrl" | "protocol" | "useFullUrl">;
 
 type ModelSetup =
-  | { step: "add" | "enable" }
-  | { step: "key"; channel?: ChannelRow }
-  | { step: "test"; model?: ModelRow };
+  | { step: "add" | "enable" | "test" }
+  | { step: "key"; channel?: ChannelRow };
 
 export function modelSetup({ channels, models }: Pick<Snapshot, "channels" | "models">): ModelSetup {
   if (!models.length) return { step: channels.length ? "enable" : "add" };
@@ -13,7 +12,7 @@ export function modelSetup({ channels, models }: Pick<Snapshot, "channels" | "mo
   const blocked = new Map(channels.filter(channel => channel.hasEnabledGrant === false).map(channel => [channel.id, channel]));
   if (target) {
     const channel = blocked.get(target.channelId);
-    return channel ? { step: "key", channel } : { step: "test", model: target };
+    return channel ? { step: "key", channel } : { step: "test" };
   }
   if (models.some(model => !blocked.has(model.channelId))) return { step: "test" };
   const first = models[0].channelId;

@@ -212,6 +212,28 @@ pub(crate) enum Attempt {
     Cancelled,
 }
 
+fn safe_provider_error_code(body: &[u8]) -> Option<String> {
+    let value = serde_json::from_slice::<Value>(body).ok()?;
+    let candidate = |raw: Option<&Value>| -> Option<String> {
+        match raw? {
+            Value::String(text) => {
+                let trimmed = text.trim();
+                (!trimmed.is_empty()).then(|| trimmed.to_owned())
+            }
+            Value::Number(number) => Some(number.to_string()),
+            _ => None,
+        }
+    };
+    let code = candidate(value.pointer("/error/code")).or_else(|| candidate(value.get("code")))?;
+    let safe = !code.is_empty()
+        && code.len() <= 32
+        && !code.to_ascii_lowercase().starts_with("sk-")
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'_' | b'-' | b'.'));
+    safe.then_some(code)
+}
+
 pub(crate) async fn send_once<F>(
     label: &str,
     expected_stream: bool,
@@ -228,7 +250,8 @@ where
         response = CallRecorder::send_request(build(), recorder) => response,
     }?;
     let status = response.status();
-    let error = if status.is_success() {
+    let redacted = recorder.is_some_and(CallRecorder::redacts_provider_errors);
+    let mut error = if status.is_success() {
         if expected_stream && is_json_response(&response) {
             Error::Provider(format!("{label} returned JSON instead of SSE"))
         } else if response_media_type(&response)
@@ -238,7 +261,7 @@ where
         } else {
             return Ok(Attempt::Response(response));
         }
-    } else if recorder.is_some_and(CallRecorder::redacts_provider_errors) {
+    } else if redacted {
         match response.error_for_status_ref() {
             Err(error) => Error::from(error),
             Ok(_) => Error::Provider("model request was not accepted".into()),
@@ -251,6 +274,20 @@ where
         _ = cancellation.cancelled() => return Ok(Attempt::Cancelled),
         bytes = bounded_response(response, recorder) => bytes,
     }?;
+    if !status.is_success() {
+        let code = (!redacted)
+            .then(|| safe_provider_error_code(&bytes))
+            .flatten();
+        tracing::warn!(
+            provider = label,
+            status = status.as_u16(),
+            code = code.as_deref().unwrap_or(""),
+            "provider returned error status"
+        );
+        if let Some(code) = code {
+            error = Error::Provider(format!("{label} {status} (code {code})"));
+        }
+    }
     if let Some(recorder) = recorder.filter(|_| status.is_success() && !bytes.is_empty()) {
         recorder.response_size(bytes.len()).await?;
         observe_error_usage(recorder, &bytes).await?;
@@ -349,6 +386,53 @@ mod tests {
         let error = request(&url, true).await.unwrap_err();
         assert!(
             matches!(error, Error::Provider(message) if message.contains("503") && !message.contains("down"))
+        );
+    }
+
+    #[tokio::test]
+    async fn non_success_json_preserves_safe_error_code_without_leaking_message() {
+        let body = br#"{"error":{"code":"1302","message":"secret detail sk-live-123"}}"#;
+        let response = format!(
+            "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{}",
+            body.len(),
+            std::str::from_utf8(body).unwrap()
+        );
+        let url = server(Box::leak(response.into_bytes().into_boxed_slice())).await;
+        let error = request(&url, true).await.unwrap_err();
+        assert!(matches!(error, Error::Provider(ref message)
+                if message == "test 429 Too Many Requests (code 1302)"
+                && !message.contains("secret")));
+        assert_eq!(
+            safe_provider_error_code(br#"{"code":1313}"#).as_deref(),
+            Some("1313")
+        );
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":"rate_limit_exceeded"}}"#).as_deref(),
+            Some("rate_limit_exceeded")
+        );
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":"sk-secret"}}"#),
+            None
+        );
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":"has spaces"}}"#),
+            None
+        );
+    }
+
+    #[test]
+    fn safe_provider_error_code_falls_back_past_null_nested_code() {
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":null},"code":1302}"#).as_deref(),
+            Some("1302")
+        );
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":""},"code":"1302"}"#).as_deref(),
+            Some("1302")
+        );
+        assert_eq!(
+            safe_provider_error_code(br#"{"error":{"code":"sk-secret"},"code":1302}"#),
+            None
         );
     }
 

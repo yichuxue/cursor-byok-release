@@ -55,7 +55,9 @@ impl CurrentLimits {
             "SELECT member.model_hash, member.channel_id, member.selection_generation,
                     channel.updated_at_ms, channel.base_url, channel.protocol,
                     config.model_id = member.model_id AS same_model, config.model_type,
-                    config.context_window_tokens, config.max_completion_tokens, config.anthropic_max_tokens,
+                    CASE WHEN config.model_hash IS NOT NULL THEN config.context_window_tokens
+                         ELSE member.declared_context_window_tokens END AS context_window_tokens,
+                    config.max_completion_tokens, config.anthropic_max_tokens,
                     CASE WHEN channel.protocol IN ('openai-chat', 'openai-responses') AND config.openai_extra_params_enabled
                          THEN config.openai_extra_params_json
                          WHEN channel.protocol = 'anthropic' AND config.anthropic_extra_params_enabled

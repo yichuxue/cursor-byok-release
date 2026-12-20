@@ -15,7 +15,7 @@ use pb::{
 use prost::Message;
 use reqwest::header::{AUTHORIZATION, HeaderMap, HeaderValue};
 
-use super::{EngineContext, expect_editor_status, launch, launch_in, open_test_confirmation, quit};
+use super::{EngineContext, expect_editor_status, launch, launch_in, quit, save_model};
 use crate::{cursor_app, runtime::Runtime};
 
 const LIMIT: Duration = Duration::from_secs(5);
@@ -253,11 +253,10 @@ async fn local_inference_tracks_unsupported_runsse_and_run_inference_until_edito
     complete(&runtime, "request-1").await;
     assert_eq!(requests.try_recv(), Ok(()));
     assert_eq!(activity(&runtime).await, (true, false, 1));
-    let report = runtime.local_diagnostic_report().await.unwrap();
-    assert_eq!(report["runtime"]["editor_inference_observed"], true);
-    assert_eq!(report["runtime"]["editor_unsupported_mode"], false);
-    assert_eq!(report["runtime"]["editor_connection"], "off");
-    assert_eq!(report["capabilities"]["client_discovery_verified"], false);
+    let snapshot = runtime.snapshot().await.unwrap();
+    assert!(snapshot.editor_inference_observed);
+    assert!(!snapshot.editor_unsupported_mode);
+    assert!(!snapshot.cursor_enabled);
 
     let (observe, updates) = cursor_app::observations();
     observe(vec![1]);
@@ -274,9 +273,10 @@ async fn local_inference_tracks_unsupported_runsse_and_run_inference_until_edito
     assert_eq!(activity(&runtime).await, (false, false, 1));
 
     runtime.set_cursor_enabled(false, None).await.unwrap();
-    let stopped = runtime.local_diagnostic_report().await.unwrap();
-    assert_eq!(stopped["runtime"]["editor_connection"], "off");
-    assert_eq!(stopped["runtime"]["editor_inference_observed"], false);
+    let stopped = runtime.snapshot().await.unwrap();
+    assert!(!stopped.cursor_enabled);
+    assert!(!stopped.editor_inference_observed);
+    assert!(!stopped.editor_unsupported_mode);
     assert!(requests.is_empty());
     runtime.shutdown().await;
 }
@@ -306,8 +306,7 @@ fn desktop_entry_records_local_cursor_inference_calls_across_window_reopen_and_r
     let slot = context.get::<OnceLock<Arc<Runtime>>>().unwrap();
     let mut app = launch_in(&directory, context)?;
     expect_editor_status(&mut app, "Off")?;
-    open_test_confirmation(&mut app, &url)?;
-    app.press("settings-cancel")?;
+    save_model(&mut app, &url)?;
     app.press("nav-overview")?;
     assert!(requests.is_empty());
 

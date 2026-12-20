@@ -5,7 +5,7 @@ const measuredRounds = 20;
 const pages = [
   ["calls", "call-status-one"],
   ["models", "models-default-alpha"],
-  ["settings", "settings-test"],
+  ["settings", "cursor-proxy-card"],
   ["overview", "overview-metrics"],
 ] as const;
 

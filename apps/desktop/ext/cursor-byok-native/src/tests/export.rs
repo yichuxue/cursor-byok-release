@@ -4,7 +4,7 @@ use serde_json::Value;
 use super::{
     call_query,
     calls::{cancelled_test, completed_test},
-    credentials, desktop, draft, provider, recorded_calls,
+    desktop, draft, provider, recorded_calls,
 };
 use crate::{CallExportResult, CallQuery, ModelPricing, calls::CallScope};
 
@@ -53,11 +53,7 @@ fn export_result_keeps_only_known_reasons_in_server_order() {
 async fn oversized_first_record_keeps_the_file_and_desktop_in_sync() -> cursor_server::Result<()> {
     let directory = tempfile::tempdir().unwrap();
     let database = directory.path().join("cursor-byok.db");
-    let store = Store::connect_with_credentials(
-        &format!("sqlite://{}", database.display()),
-        credentials(directory.path())?,
-    )
-    .await?;
+    let store = Store::connect(&format!("sqlite://{}", database.display())).await?;
     store.set_detailed_logging(true).await?;
     let oversized = "x".repeat(CallExportLimits::default().record_bytes + 1);
     assert!(
@@ -102,7 +98,7 @@ async fn export_calls_uses_the_current_filter_across_all_pages_and_preserves_nul
         .await
         .unwrap();
     let model = runtime.snapshot().await.unwrap().models.remove(0);
-    let call_id = completed_test(runtime.test_model(&model, false).await.unwrap());
+    let call_id = completed_test(runtime.test_model(&model).await.unwrap());
     assert_eq!(requests.try_recv(), Ok(()));
     let target = directory.path().join("calls.json");
     std::fs::write(&target, "synthetic existing file").unwrap();
@@ -174,7 +170,7 @@ async fn model_only_scope_matches_the_same_calls_in_history_and_export() {
     let models = runtime.snapshot().await.unwrap().models;
     let mut call_ids = Vec::new();
     for model in &models {
-        let receipt = runtime.test_model(model, false).await.unwrap();
+        let receipt = runtime.test_model(model).await.unwrap();
         call_ids.push(completed_test(receipt));
         assert_eq!(requests.try_recv(), Ok(()));
     }
@@ -234,11 +230,11 @@ async fn metric_filters_match_call_ids_in_history_and_export() -> Result<(), Str
             },
         )
         .await?;
-    let paid_id = completed_test(runtime.test_model(priced, false).await?);
-    let unknown_id = completed_test(runtime.test_model(unpriced, false).await?);
+    let paid_id = completed_test(runtime.test_model(priced).await?);
+    let unknown_id = completed_test(runtime.test_model(unpriced).await?);
     assert_eq!(completed.try_recv(), Ok(()));
     assert_eq!(completed.try_recv(), Ok(()));
-    let (result, ()) = tokio::join!(runtime.test_model(model("slow"), false), async {
+    let (result, ()) = tokio::join!(runtime.test_model(model("slow")), async {
         tokio::time::timeout(std::time::Duration::from_secs(5), stalled.recv())
             .await
             .unwrap()
@@ -414,7 +410,7 @@ async fn export_calls_cancel_does_not_cancel_a_model_test_and_shutdown_rejects_n
         .await
         .unwrap();
     let model = runtime.snapshot().await.unwrap().models.remove(0);
-    let (result, active_id) = tokio::join!(runtime.test_model(&model, false), async {
+    let (result, active_id) = tokio::join!(runtime.test_model(&model), async {
         requests.recv().await.unwrap();
         let exporting = runtime.start_export().unwrap();
         runtime.cancel_export();

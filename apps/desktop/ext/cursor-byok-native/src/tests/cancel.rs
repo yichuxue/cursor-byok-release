@@ -21,7 +21,7 @@ async fn stopping_before_the_first_poll_sends_nothing_and_allows_a_new_test() {
             .unwrap();
         let model = runtime.snapshot().await.unwrap().models.remove(0);
 
-        let pending = runtime.test_model(&model, false);
+        let pending = runtime.test_model(&model);
         runtime.cancel_test();
         let receipt = pending.await.unwrap();
         assert_eq!(receipt.status, "cancelled");
@@ -31,7 +31,7 @@ async fn stopping_before_the_first_poll_sends_nothing_and_allows_a_new_test() {
         assert!(requests.is_empty());
         assert!(recorded_calls(&runtime).await.is_empty());
 
-        let call_id = completed_test(runtime.test_model(&model, false).await.unwrap());
+        let call_id = completed_test(runtime.test_model(&model).await.unwrap());
         assert_eq!(requests.try_recv(), Ok(()));
         let calls = recorded_calls(&runtime).await;
         assert_eq!(calls.len(), 1);
@@ -68,7 +68,7 @@ async fn repeated_cancellation_stops_only_the_current_model_test() {
             .unwrap();
         let slow = runtime.snapshot().await.unwrap().models.remove(0);
 
-        let (result, call_id) = tokio::join!(runtime.test_model(&slow, false), async {
+        let (result, call_id) = tokio::join!(runtime.test_model(&slow), async {
             requests.recv().await.unwrap();
             let mut active = recorded_calls(&runtime).await;
             assert_eq!(active.len(), 1);
@@ -124,7 +124,7 @@ async fn repeated_cancellation_stops_only_the_current_model_test() {
         let models = runtime.snapshot().await.unwrap().models;
         let fast = models.into_iter().find(|row| row.model == "fast").unwrap();
         runtime.cancel_test();
-        let next_id = completed_test(runtime.test_model(&fast, false).await.unwrap());
+        let next_id = completed_test(runtime.test_model(&fast).await.unwrap());
         assert!(next_id != call_id);
         assert_eq!(next_requests.try_recv(), Ok(()));
         let calls = recorded_calls(&runtime).await;
@@ -151,4 +151,63 @@ async fn repeated_cancellation_stops_only_the_current_model_test() {
     })
     .await
     .expect("cancelling a pending test or starting the next test timed out");
+}
+
+#[tokio::test]
+async fn distinct_models_test_concurrently_with_per_model_and_global_cancellation() {
+    timeout(Duration::from_secs(10), async {
+        let directory = tempfile::tempdir().unwrap();
+        let runtime = desktop(&directory).await;
+        let (slow_url, mut slow_requests) = provider(true).await;
+        let (fast_url, mut fast_requests) = provider(false).await;
+        runtime
+            .save_channel(
+                draft(&slow_url, "Slow"),
+                vec!["slow-a".into(), "slow-b".into()],
+            )
+            .await
+            .unwrap();
+        runtime
+            .save_channel(draft(&fast_url, "Fast"), vec!["fast-c".into()])
+            .await
+            .unwrap();
+        let models = runtime.snapshot().await.unwrap().models;
+        let slow_a = models.iter().find(|row| row.model == "slow-a").unwrap();
+        let slow_b = models.iter().find(|row| row.model == "slow-b").unwrap();
+        let fast_c = models.iter().find(|row| row.model == "fast-c").unwrap();
+
+        // Start slow_a and verify fast_c runs and completes while slow_a is still in flight,
+        // while a duplicate test of slow_a is rejected.
+        let (slow_result, (fast_receipt, duplicate_err)) =
+            tokio::join!(runtime.test_model(slow_a), async {
+                slow_requests.recv().await.unwrap();
+                let duplicate = runtime.test_model(slow_a).await;
+                let fast = runtime.test_model(fast_c).await;
+                runtime.cancel_model_test(&slow_a.id);
+                (fast, duplicate)
+            });
+        assert_eq!(duplicate_err.err().as_deref(), Some("test in progress"));
+        completed_test(fast_receipt.unwrap());
+        cancelled_test(slow_result.unwrap());
+        assert_eq!(fast_requests.try_recv(), Ok(()));
+
+        // Start slow_a and slow_b concurrently; cancel_model_test cancels only slow_a,
+        // then global cancel_test cancels slow_b.
+        let (res_a, res_b, _) = tokio::join!(
+            runtime.test_model(slow_a),
+            runtime.test_model(slow_b),
+            async {
+                slow_requests.recv().await.unwrap();
+                slow_requests.recv().await.unwrap();
+                runtime.cancel_model_test(&slow_a.id);
+                runtime.cancel_test();
+            }
+        );
+        cancelled_test(res_a.unwrap());
+        cancelled_test(res_b.unwrap());
+
+        runtime.shutdown().await;
+    })
+    .await
+    .expect("concurrent model testing timed out");
 }

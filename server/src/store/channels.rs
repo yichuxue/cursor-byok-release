@@ -1,16 +1,17 @@
 mod access;
 pub(super) mod grants;
-mod selection;
+pub(super) mod selection;
 
 pub(super) use access::GrantRuntime;
 pub(crate) use access::{ChannelGrant, ModelAccess};
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::json;
 use sha2::{Digest, Sha256};
 use sqlx::{sqlite::SqliteRow, Row, Sqlite, SqliteConnection, Transaction};
 use tokio::sync::{OwnedMutexGuard, OwnedRwLockWriteGuard};
+use zeroize::Zeroize;
 
 use super::{
     models::{MODEL_CATALOG, MODEL_COLUMNS},
@@ -26,6 +27,7 @@ use crate::{
 
 const CHANNEL_MODEL: &str =
     "SELECT model_hash, model_id, sort_order, channel_models.created_at_ms, selected, selection_generation,
+    channel_models.declared_context_window_tokens,
     model_channels.channel_id, name, protocol, base_url, use_full_url, updated_at_ms, grant_id, credential_ref, generation
     FROM channel_models JOIN model_channels USING(channel_id)
     LEFT JOIN channel_grants ON channel_grants.channel_id = model_channels.channel_id AND status = 'enabled'
@@ -37,7 +39,8 @@ const CHANNELS: &str =
         (SELECT json_group_array(json_array(model_hash, model_id, selected, selection_generation) ORDER BY model_id)
          FROM channel_models AS member WHERE member.channel_id = model_channels.channel_id) AS members,
         EXISTS(SELECT 1 FROM channel_grants AS grants
-               WHERE grants.channel_id = model_channels.channel_id AND status = 'enabled') AS has_enabled_grant
+               JOIN credentials USING(credential_ref)
+               WHERE grants.channel_id = model_channels.channel_id AND grants.status = 'enabled') AS has_enabled_grant
      FROM model_channels";
 
 #[derive(sqlx::FromRow, serde::Serialize)]
@@ -204,7 +207,8 @@ impl Store {
                 .revision()?,
             None => String::new(),
         };
-        self.save_channel_draft(input, models, &revision).await
+        self.save_channel_draft(input, models, &revision, &BTreeMap::new())
+            .await
     }
 
     pub(crate) async fn save_channel_draft(
@@ -212,124 +216,131 @@ impl Store {
         mut input: ChannelInput,
         models: &[String],
         revision: &str,
+        declared_contexts: &BTreeMap<String, u64>,
     ) -> Result<()> {
         validate_draft(&input, revision)?;
         input.validate()?;
-        let mut selected: BTreeSet<_> = models.iter().map(|model| model.trim()).collect();
-        if selected.len() != models.len()
-            || selected.iter().any(|model| {
+        let selected_models: BTreeSet<_> = models.iter().map(|model| model.trim()).collect();
+        if selected_models.len() != models.len()
+            || selected_models.iter().any(|model| {
                 model.is_empty() || model.len() > 512 || model.chars().any(char::is_control)
             })
         {
             return Err(Error::Config("invalid channel model selection".into()));
         }
-        if selected.is_empty() && input.id.is_none() {
+        if selected_models.is_empty() && input.id.is_none() {
             return Err(Error::Config("select at least one model".into()));
         }
-        let replacement = if input.api_key.is_empty() {
-            None
-        } else {
-            if let Some(id) = input.id.as_deref() {
-                channel_revision(&mut *self.pool.acquire().await?, id)
-                    .await?
-                    .require_revision(revision)?;
+        let mut to_insert = selected_models.clone();
+        let (guards, mut transaction) = self.channel_transaction().await?;
+        let now = now_ms();
+        let mut cancel = None;
+        let id = match input.id.take() {
+            None => {
+                if input.api_key.is_empty() {
+                    return Err(Error::Config("missing channel key or models".into()));
+                }
+                let reference = self
+                    .credentials
+                    .save_on(&mut transaction, &input.api_key)
+                    .await;
+                input.api_key.zeroize();
+                let reference = reference?;
+                let id = uuid::Uuid::new_v4().to_string();
+                sqlx::query(
+                    "INSERT INTO model_channels(channel_id, name, protocol, base_url, use_full_url,
+                                                created_at_ms, updated_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                )
+                .bind(&id)
+                .bind(&input.name)
+                .bind(input.protocol.as_str())
+                .bind(&input.base_url)
+                .bind(input.use_full_url)
+                .bind(now)
+                .bind(now)
+                .execute(&mut *transaction)
+                .await?;
+                grants::replace(&mut transaction, &self.credentials, &id, &reference).await?;
+                id
             }
-            Some(self.credentials.save(&input.api_key).await?)
-        };
-        input.api_key.clear();
-        let result = async {
-            let (guards, mut transaction) = self.channel_transaction().await?;
-            let now = now_ms();
-            let mut cancel = None;
-            let id = match input.id.take() {
-                None => {
-                    let reference = replacement
-                        .as_deref()
-                        .ok_or_else(|| Error::Config("missing channel key or models".into()))?;
-                    let id = uuid::Uuid::new_v4().to_string();
+            Some(id) => {
+                let previous = channel_revision(&mut transaction, &id).await?;
+                previous.require_revision(revision)?;
+                let changed = !previous.matches_destination(&input);
+                if !input.api_key.is_empty() {
+                    let reference = self
+                        .credentials
+                        .save_on(&mut transaction, &input.api_key)
+                        .await;
+                    input.api_key.zeroize();
+                    let reference = reference?;
+                    grants::replace(&mut transaction, &self.credentials, &id, &reference).await?;
+                    cancel = Some(id.clone());
+                } else if changed {
+                    return Err(Error::Config(
+                        "enter a key for this address and protocol".into(),
+                    ));
+                }
+                if changed {
                     sqlx::query(
-                        "INSERT INTO model_channels(channel_id, name, protocol, base_url, use_full_url,
-                                                    created_at_ms, updated_at_ms) VALUES(?, ?, ?, ?, ?, ?, ?)",
+                        "UPDATE model_configs SET custom_headers_enabled = 0
+                         WHERE custom_headers_enabled <> 0 AND model_hash IN
+                           (SELECT model_hash FROM channel_models WHERE channel_id = ?)",
                     )
-                    .bind(&id)
-                    .bind(input.name)
-                    .bind(input.protocol.as_str())
-                    .bind(input.base_url)
-                    .bind(input.use_full_url)
-                    .bind(now)
-                    .bind(now)
-                    .execute(&mut *transaction)
-                    .await?;
-                    grants::replace(&mut transaction, &id, reference).await?;
-                    id
-                }
-                Some(id) => {
-                    let previous = channel_revision(&mut transaction, &id).await?;
-                    previous.require_revision(revision)?;
-                    let changed = !previous.matches_destination(&input);
-                    if let Some(reference) = replacement.as_deref() {
-                        grants::replace(&mut transaction, &id, reference).await?;
-                        cancel = Some(id.clone());
-                    } else if changed {
-                        return Err(Error::Config(
-                            "enter a key for this address and protocol".into(),
-                        ));
-                    }
-                    if changed {
-                        sqlx::query(
-                            "UPDATE model_configs SET custom_headers_enabled = 0
-                             WHERE custom_headers_enabled <> 0 AND model_hash IN
-                               (SELECT model_hash FROM channel_models WHERE channel_id = ?)",
-                        )
-                        .bind(&id)
-                        .execute(&mut *transaction)
-                        .await?;
-                    }
-                    let updated = sqlx::query(
-                        "UPDATE model_channels SET name = ?1, protocol = ?2,
-                            use_full_url = ?3, base_url = ?4, updated_at_ms = MAX(updated_at_ms + 1, ?5)
-                         WHERE channel_id = ?6",
-                    )
-                    .bind(input.name)
-                    .bind(input.protocol.as_str())
-                    .bind(input.use_full_url)
-                    .bind(input.base_url)
-                    .bind(now)
                     .bind(&id)
                     .execute(&mut *transaction)
                     .await?;
-                    if updated.rows_affected() != 1 {
-                        return Err(Error::Config("unknown channel".into()));
-                    }
-                    let current: Vec<(String, String, bool)> = sqlx::query_as(
-                        "SELECT model_hash, model_id, selected FROM channel_models WHERE channel_id = ?",
+                    sqlx::query(
+                        "UPDATE channel_models SET declared_context_window_tokens = NULL
+                         WHERE channel_id = ?1",
                     )
                     .bind(&id)
-                    .fetch_all(&mut *transaction)
+                    .execute(&mut *transaction)
                     .await?;
-                    let mut enable = Vec::new();
-                    let mut disable = Vec::new();
-                    for (hash, model, enabled) in current {
-                        match (enabled, selected.remove(model.as_str())) {
-                            (true, false) => disable.push(hash),
-                            (false, true) => enable.push(hash),
-                            _ => {}
-                        }
-                    }
-                    selection::apply(&mut transaction, &disable, false).await?;
-                    selection::apply(&mut transaction, &enable, true).await?;
-                    id
                 }
-            };
-            if selected.is_empty() {
-                return self.commit_channel(guards, transaction, cancel).await;
+                let updated = sqlx::query(
+                    "UPDATE model_channels SET name = ?1, protocol = ?2,
+                        use_full_url = ?3, base_url = ?4, updated_at_ms = MAX(updated_at_ms + 1, ?5)
+                     WHERE channel_id = ?6",
+                )
+                .bind(&input.name)
+                .bind(input.protocol.as_str())
+                .bind(input.use_full_url)
+                .bind(&input.base_url)
+                .bind(now)
+                .bind(&id)
+                .execute(&mut *transaction)
+                .await?;
+                if updated.rows_affected() != 1 {
+                    return Err(Error::Config("unknown channel".into()));
+                }
+                let current: Vec<(String, String, bool)> = sqlx::query_as(
+                    "SELECT model_hash, model_id, selected FROM channel_models WHERE channel_id = ?",
+                )
+                .bind(&id)
+                .fetch_all(&mut *transaction)
+                .await?;
+                let mut enable = Vec::new();
+                let mut disable = Vec::new();
+                for (hash, model, enabled) in current {
+                    match (enabled, to_insert.remove(model.as_str())) {
+                        (true, false) => disable.push(hash),
+                        (false, true) => enable.push(hash),
+                        _ => {}
+                    }
+                }
+                selection::apply(&mut transaction, &disable, false).await?;
+                selection::apply(&mut transaction, &enable, true).await?;
+                id
             }
+        };
+        if !to_insert.is_empty() {
             let mut last_position: i64 = sqlx::query_scalar(&format!(
                 "{MODEL_CATALOG} SELECT COALESCE(MAX(sort_order), 0) FROM catalog"
             ))
             .fetch_one(&mut *transaction)
             .await?;
-            for model in selected {
+            for model in to_insert {
                 last_position = last_position
                     .checked_add(1)
                     .ok_or_else(|| Error::Config("model order exhausted".into()))?;
@@ -345,15 +356,28 @@ impl Store {
                 .execute(&mut *transaction)
                 .await?;
             }
-            self.commit_channel(guards, transaction, cancel).await
         }
-        .await;
-        if result.is_err() {
-            if let Some(orphan) = &replacement {
-                self.credentials.delete_best_effort(orphan).await;
+        for (raw_model_id, &tokens) in declared_contexts {
+            let model_id = raw_model_id.trim();
+            if model_id.is_empty()
+                || !selected_models.contains(model_id)
+                || !(1..=i32::MAX as u64).contains(&tokens)
+            {
+                continue;
             }
+            sqlx::query(
+                "UPDATE channel_models
+                 SET declared_context_window_tokens = ?1
+                 WHERE channel_id = ?2 AND model_id = ?3 AND selected = 1",
+            )
+            .bind(tokens as i64)
+            .bind(&id)
+            .bind(model_id)
+            .execute(&mut *transaction)
+            .await?;
         }
-        result
+        selection::reconcile_default_model(&mut transaction, now).await?;
+        self.commit_channel(guards, transaction, cancel).await
     }
 
     pub(super) async fn binding_on(
@@ -387,6 +411,8 @@ impl Store {
         let generation = row.try_get("selection_generation")?;
         let grant = ChannelGrant::from_optional_row(&row)?;
         let mut channel = config(&row)?;
+        let declared_context_window_tokens =
+            super::models::optional_u64(&row, "declared_context_window_tokens")?;
         if let Some(legacy) = legacy {
             if legacy.base_url == channel.base_url
                 && legacy.use_full_url == channel.use_full_url
@@ -409,7 +435,11 @@ impl Store {
                 channel.anthropic_max_tokens = legacy.anthropic_max_tokens;
                 channel.anthropic_thinking_effort = legacy.anthropic_thinking_effort;
                 channel.thinking_budget_tokens = legacy.thinking_budget_tokens;
+            } else {
+                channel.context_window_tokens = declared_context_window_tokens;
             }
+        } else {
+            channel.context_window_tokens = declared_context_window_tokens;
         }
         Ok(Some(ModelBinding {
             config: channel,
@@ -552,7 +582,8 @@ mod tests {
         );
         let mut retain = channel_input(Some(channels[0].id.clone()));
         retain.api_key.clear();
-        let disable = store.save_channel_draft(retain, &[], &channels[0].revision);
+        let empty = BTreeMap::new();
+        let disable = store.save_channel_draft(retain, &[], &channels[0].revision, &empty);
         tokio::pin!(disable);
         assert!(futures_util::poll!(&mut disable).is_pending());
         let queued = store.authorize_send(hash, generation);
@@ -714,11 +745,12 @@ mod tests {
         .unwrap();
 
         // Creating a channel stores 1 key in credential store and 1 enabled row.
+        let empty = BTreeMap::new();
         store
-            .save_channel_draft(channel_input(None), &["m1".into()], "")
+            .save_channel_draft(channel_input(None), &["m1".into()], "", &empty)
             .await
             .unwrap();
-        assert_eq!(store.credentials.fixture_count(), 1);
+        assert_eq!(store.credentials.count().await, 1);
         let (channels, models) = store.channel_catalog().await.unwrap();
         assert_eq!(channels.len(), 1);
         let channel = &channels[0];
@@ -735,10 +767,10 @@ mod tests {
         rename.name = "Renamed channel".into();
         rename.api_key.clear();
         store
-            .save_channel_draft(rename, &["m1".into()], &channel.revision)
+            .save_channel_draft(rename, &["m1".into()], &channel.revision, &empty)
             .await
             .unwrap();
-        assert_eq!(store.credentials.fixture_count(), 1);
+        assert_eq!(store.credentials.count().await, 1);
         let renamed = store.model_binding(model_hash).await.unwrap().unwrap();
         assert_eq!(renamed.config.credential_ref, initial.config.credential_ref);
         assert_eq!(
@@ -771,11 +803,11 @@ mod tests {
                 api_key: String::new(),
             };
             assert!(store
-                .save_channel_draft(invalid, &["m1".into()], &current.revision)
+                .save_channel_draft(invalid, &["m1".into()], &current.revision, &empty)
                 .await
                 .is_err());
         }
-        assert_eq!(store.credentials.fixture_count(), 1);
+        assert_eq!(store.credentials.count().await, 1);
 
         // Simulate an older DB having extra non-retired grants plus an active in-flight call on this
         // channel and an unrelated peer channel.
@@ -802,7 +834,7 @@ mod tests {
         peer_input.name = "Peer channel".into();
         peer_input.api_key = "peer-key".into();
         store
-            .save_channel_draft(peer_input, &["peer-model".into()], "")
+            .save_channel_draft(peer_input, &["peer-model".into()], "", &empty)
             .await
             .unwrap();
         let (channels, models) = store.channel_catalog().await.unwrap();
@@ -834,7 +866,7 @@ mod tests {
             api_key: "replacement-key".into(),
         };
         store
-            .save_channel_draft(replaced, &["m1".into()], &current.revision)
+            .save_channel_draft(replaced, &["m1".into()], &current.revision, &empty)
             .await
             .unwrap();
         assert!(futures_util::poll!(&mut revoked).is_ready());
@@ -856,6 +888,8 @@ mod tests {
         .await
         .unwrap();
         assert_eq!((enabled, non_retired, retired), (1, 1, 3));
+        // Only the replacement key and the peer channel key remain in credentials.
+        assert_eq!(store.credentials.count().await, 2);
 
         let updated = store.model_binding(model_hash).await.unwrap().unwrap();
         assert_eq!(
@@ -885,7 +919,7 @@ mod tests {
             .unwrap();
         let (channels, _) = store.channel_catalog().await.unwrap();
         let channel = &channels[0];
-        let baseline = store.credentials.fixture_count();
+        let baseline = store.credentials.count().await;
 
         // Force grant insert failure via trigger so save_channel_draft fails after saving credential.
         sqlx::query(
@@ -899,18 +933,308 @@ mod tests {
 
         let mut edit = channel_input(Some(channel.id.clone()));
         edit.api_key = "rotated-secret".into();
+        let empty = BTreeMap::new();
         assert!(store
-            .save_channel_draft(edit, &["m1".into()], &channel.revision)
+            .save_channel_draft(edit, &["m1".into()], &channel.revision, &empty)
             .await
             .is_err());
-        assert_eq!(store.credentials.fixture_count(), baseline);
+        assert_eq!(store.credentials.count().await, baseline);
 
         assert!(store
-            .save_channel_draft(channel_input(None), &["m2".into()], "")
+            .save_channel_draft(channel_input(None), &["m2".into()], "", &empty)
             .await
             .is_err());
-        assert_eq!(store.credentials.fixture_count(), baseline);
+        assert_eq!(store.credentials.count().await, baseline);
 
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn save_channel_populates_declared_context_without_overwriting_manual_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("declared-context.db").display()
+        ))
+        .await
+        .unwrap();
+        let mut declared = BTreeMap::new();
+        declared.insert(" m1 ".into(), 128_000);
+        declared.insert("m2".into(), 1_000_000);
+        declared.insert("unselected".into(), 64_000);
+        declared.insert("m_zero".into(), 0);
+        declared.insert("m_huge".into(), i32::MAX as u64 + 1);
+        declared.insert("   ".into(), 32_000);
+        store
+            .save_channel_draft(
+                channel_input(None),
+                &[" m1 ".into(), "m2".into(), "m_zero".into(), "m_huge".into()],
+                "",
+                &declared,
+            )
+            .await
+            .unwrap();
+
+        // (a) Fresh fetch + save populates context_window_tokens everywhere without creating model_configs rows.
+        let config_rows: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM model_configs")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(config_rows, 0);
+
+        let (_, models) = store.channel_catalog().await.unwrap();
+        let m1 = models.iter().find(|model| model.model_id == "m1").unwrap();
+        let m2 = models.iter().find(|model| model.model_id == "m2").unwrap();
+        let m_zero = models
+            .iter()
+            .find(|model| model.model_id == "m_zero")
+            .unwrap();
+        let m_huge = models
+            .iter()
+            .find(|model| model.model_id == "m_huge")
+            .unwrap();
+        // (e) Whitespace-padded key matches trimmed model; out-of-range / unselected entries ignored.
+        assert_eq!(m1.context_window_tokens, Some(128_000));
+        assert_eq!(m2.context_window_tokens, Some(1_000_000));
+        assert_eq!(m_zero.context_window_tokens, None);
+        assert_eq!(m_huge.context_window_tokens, None);
+
+        let summaries = store.model_summaries().await.unwrap();
+        assert_eq!(
+            summaries
+                .iter()
+                .find(|model| model.model_hash == m1.model_hash)
+                .unwrap()
+                .context_window_tokens,
+            Some(128_000)
+        );
+        let binding = store.model_binding(&m1.model_hash).await.unwrap().unwrap();
+        assert_eq!(binding.config.context_window_tokens, Some(128_000));
+        let limits = store
+            .model_limits(&m1.model_hash, &m1.test_version)
+            .await
+            .unwrap();
+        assert_eq!(limits.context_window_tokens, Some(128_000));
+        assert_eq!(limits.max_output_tokens, None);
+
+        // (b) Switching protocol (openai-chat -> anthropic) cleanly replaces declared context and never errors.
+        let (channels, _) = store.channel_catalog().await.unwrap();
+        let mut switch_proto = channel_input(Some(channels[0].id.clone()));
+        switch_proto.protocol = ProviderType::Anthropic;
+        switch_proto.api_key = "anthropic-key".into();
+        let mut anthropic_declared = BTreeMap::new();
+        anthropic_declared.insert("m1".into(), 200_000);
+        store
+            .save_channel_draft(
+                switch_proto,
+                &["m1".into(), "m2".into()],
+                &channels[0].revision,
+                &anthropic_declared,
+            )
+            .await
+            .unwrap();
+        let (_, switched) = store.channel_catalog().await.unwrap();
+        let m1_sw = switched.iter().find(|m| m.model_id == "m1").unwrap();
+        let m2_sw = switched.iter().find(|m| m.model_id == "m2").unwrap();
+        assert_eq!(m1_sw.context_window_tokens, Some(200_000));
+        assert_eq!(m2_sw.context_window_tokens, None);
+        assert_eq!(
+            store
+                .model_binding(&m1_sw.model_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .config
+                .context_window_tokens,
+            Some(200_000)
+        );
+        assert_eq!(
+            store
+                .model_limits(&m1_sw.model_hash, &m1_sw.test_version)
+                .await
+                .unwrap(),
+            crate::store::ModelLimits {
+                context_window_tokens: Some(200_000),
+                max_output_tokens: None,
+            }
+        );
+
+        // (c) Setting max_output_tokens = 16384 with context_window_tokens = None, then saving
+        // with declared_contexts = {"m1": 8192}, must NOT poison model_limits or set_model_limits.
+        store
+            .set_model_limits(
+                &m1_sw.model_hash,
+                &m1_sw.test_version,
+                crate::store::ModelLimits {
+                    context_window_tokens: None,
+                    max_output_tokens: Some(16_384),
+                },
+            )
+            .await
+            .unwrap();
+        let (channels, _) = store.channel_catalog().await.unwrap();
+        let make_anthropic_edit = |channel: &ChannelSummary| ChannelInput {
+            id: Some(channel.id.clone()),
+            name: channel.name.clone(),
+            protocol: ProviderType::Anthropic,
+            base_url: channel.base_url.clone(),
+            use_full_url: channel.use_full_url,
+            api_key: String::new(),
+        };
+        let mut smaller_declared = BTreeMap::new();
+        smaller_declared.insert("m1".into(), 8_192);
+        smaller_declared.insert("m3".into(), 256_000);
+        store
+            .save_channel_draft(
+                make_anthropic_edit(&channels[0]),
+                &["m1".into(), "m2".into(), "m3".into()],
+                &channels[0].revision,
+                &smaller_declared,
+            )
+            .await
+            .unwrap();
+        let (_, after_small) = store.channel_catalog().await.unwrap();
+        let m1_after = after_small.iter().find(|m| m.model_id == "m1").unwrap();
+        let m3_after = after_small.iter().find(|m| m.model_id == "m3").unwrap();
+        assert_eq!(m1_after.context_window_tokens, None);
+        assert_eq!(m3_after.context_window_tokens, Some(256_000));
+        assert_eq!(
+            store
+                .model_limits(&m1_after.model_hash, &m1_after.test_version)
+                .await
+                .unwrap(),
+            crate::store::ModelLimits {
+                context_window_tokens: None,
+                max_output_tokens: Some(16_384),
+            }
+        );
+
+        // (d) Manually clearing context_window_tokens to None via set_model_limits is NOT
+        // resurrected when re-saving the channel with declared_contexts.
+        store
+            .set_model_limits(
+                &m3_after.model_hash,
+                &m3_after.test_version,
+                crate::store::ModelLimits::default(),
+            )
+            .await
+            .unwrap();
+        let (channels, after_clear) = store.channel_catalog().await.unwrap();
+        let m3_cleared = after_clear.iter().find(|m| m.model_id == "m3").unwrap();
+        assert_eq!(m3_cleared.context_window_tokens, None);
+        let mut resurrect = BTreeMap::new();
+        resurrect.insert("m3".into(), 512_000);
+        store
+            .save_channel_draft(
+                make_anthropic_edit(&channels[0]),
+                &["m1".into(), "m2".into(), "m3".into()],
+                &channels[0].revision,
+                &resurrect,
+            )
+            .await
+            .unwrap();
+        let (_, final_models) = store.channel_catalog().await.unwrap();
+        let m3_final = final_models.iter().find(|m| m.model_id == "m3").unwrap();
+        assert_eq!(m3_final.context_window_tokens, None);
+        assert_eq!(
+            store
+                .model_binding(&m3_final.model_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .config
+                .context_window_tokens,
+            None
+        );
+        assert_eq!(
+            store
+                .model_limits(&m3_final.model_hash, &m3_final.test_version)
+                .await
+                .unwrap(),
+            crate::store::ModelLimits::default()
+        );
+
+        // Ensure set_model_limits on m1 still succeeds after smaller declared_contexts save.
+        let m1_final = final_models.iter().find(|m| m.model_id == "m1").unwrap();
+        store
+            .set_model_limits(
+                &m1_final.model_hash,
+                &m1_final.test_version,
+                crate::store::ModelLimits {
+                    context_window_tokens: Some(65_536),
+                    max_output_tokens: Some(4_096),
+                },
+            )
+            .await
+            .unwrap();
+        let (_, updated_m1) = store.channel_catalog().await.unwrap();
+        let m1_checked = updated_m1.iter().find(|m| m.model_id == "m1").unwrap();
+        assert_eq!(m1_checked.context_window_tokens, Some(65_536));
+
+        // (f) Changing base_url on the same protocol clears stale declared_context_window_tokens,
+        // and switching protocol with an existing old-protocol model_configs row does not shadow
+        // the new protocol's declared context.
+        let (channels, _) = store.channel_catalog().await.unwrap();
+        let mut url_changed = make_anthropic_edit(&channels[0]);
+        url_changed.base_url = "https://other-anthropic.example/v1".into();
+        url_changed.api_key = "other-anthropic-key".into();
+        store
+            .save_channel_draft(
+                url_changed,
+                &["m1".into(), "m2".into(), "m3".into()],
+                &channels[0].revision,
+                &BTreeMap::new(),
+            )
+            .await
+            .unwrap();
+        let stale_m3: Option<i64> = sqlx::query_scalar(
+            "SELECT declared_context_window_tokens FROM channel_models WHERE model_id = 'm3'",
+        )
+        .fetch_one(store.pool())
+        .await
+        .unwrap();
+        assert_eq!(stale_m3, None);
+
+        // m1 still has a model_configs row for protocol 'anthropic' (65_536). Switching back to
+        // OpenAiChat with a newly declared context (131_072) must surface 131_072 everywhere.
+        let (channels, _) = store.channel_catalog().await.unwrap();
+        let mut back_to_openai = channel_input(Some(channels[0].id.clone()));
+        back_to_openai.api_key = "openai-again-key".into();
+        let mut openai_declared = BTreeMap::new();
+        openai_declared.insert("m1".into(), 131_072);
+        store
+            .save_channel_draft(
+                back_to_openai,
+                &["m1".into(), "m2".into(), "m3".into()],
+                &channels[0].revision,
+                &openai_declared,
+            )
+            .await
+            .unwrap();
+        let (_, switched_back) = store.channel_catalog().await.unwrap();
+        let m1_openai = switched_back.iter().find(|m| m.model_id == "m1").unwrap();
+        assert_eq!(m1_openai.context_window_tokens, Some(131_072));
+        assert_eq!(
+            store
+                .model_summaries()
+                .await
+                .unwrap()
+                .iter()
+                .find(|m| m.model_hash == m1_openai.model_hash)
+                .unwrap()
+                .context_window_tokens,
+            Some(131_072)
+        );
+        assert_eq!(
+            store
+                .model_binding(&m1_openai.model_hash)
+                .await
+                .unwrap()
+                .unwrap()
+                .config
+                .context_window_tokens,
+            Some(131_072)
+        );
         store.close().await;
     }
 }

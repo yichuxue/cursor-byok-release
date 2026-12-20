@@ -4,9 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing unpublished release tag to build
+        description: Existing unpublished release tag to build (e.g. v2.0.4)
         required: true
         type: string
+      force_publish:
+        description: Replace existing OSS artifacts for this version (--force)
+        required: false
+        default: false
+        type: boolean
   push:
     tags:
       - "v*"
@@ -27,6 +32,7 @@ jobs:
       should_publish: ${{ steps.release.outputs.should_publish }}
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
+      force_publish: ${{ inputs.force_publish == true && 'true' || 'false' }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -47,13 +53,19 @@ jobs:
             exit 1
           fi
 
-      - name: Verify updater signing key
+      - name: Verify required release secrets
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
         shell: bash
         run: |
-          if [[ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]]; then
-            echo "TAURI_SIGNING_PRIVATE_KEY is not configured" >&2
+          missing=()
+          [[ -z "${TAURI_SIGNING_PRIVATE_KEY}" ]] && missing+=(TAURI_SIGNING_PRIVATE_KEY)
+          [[ -z "${OSS_ACCESS_KEY_ID}" ]] && missing+=(OSS_ACCESS_KEY_ID)
+          [[ -z "${OSS_ACCESS_KEY_SECRET}" ]] && missing+=(OSS_ACCESS_KEY_SECRET)
+          if (( ${#missing[@]} > 0 )); then
+            echo "Missing required repository secrets: ${missing[*]}" >&2
             exit 1
           fi
 
@@ -81,13 +93,16 @@ jobs:
           GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
           RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
+          FORCE_PUBLISH: ${{ inputs.force_publish == true && 'true' || 'false' }}
         shell: bash
         run: |
-          state=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-            --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end')
-          if [[ "${state}" = "published" ]]; then
-            echo "Version ${VERSION} is already published; use a new version." >&2
-            exit 1
+          if [[ "${FORCE_PUBLISH}" != "true" ]]; then
+            state=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end')
+            if [[ "${state}" = "published" ]]; then
+              echo "Version ${VERSION} is already published; use a new version." >&2
+              exit 1
+            fi
           fi
           echo "should_publish=true" >> "${GITHUB_OUTPUT}"
 
@@ -98,7 +113,7 @@ jobs:
     with:
       ref: ${{ needs.prepare.outputs.commit }}
 
-  publish:
+  build-macos:
     name: Build (${{ matrix.platform }})
     needs: [prepare, checks]
     permissions:
@@ -175,17 +190,47 @@ jobs:
         env:
           TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
           TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          APPLE_CERT_P12_BASE64: ${{ secrets.APPLE_CERT_P12_BASE64 }}
+          APPLE_CERT_PASSWORD: ${{ secrets.APPLE_CERT_PASSWORD }}
+          APPLE_ID: ${{ secrets.APPLE_ID }}
+          APPLE_APP_SPECIFIC_PASSWORD: ${{ secrets.APPLE_APP_SPECIFIC_PASSWORD }}
+          APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
           TARGET: ${{ matrix.target }}
         run: |
           set -euo pipefail
           KEY_DIR=$(mktemp -d "${RUNNER_TEMP}/cursor-byok-keys.XXXXXX")
-          trap 'rm -rf "$KEY_DIR"' EXIT
+          cleanup() {
+            rm -rf "${KEY_DIR}" signing
+          }
+          trap cleanup EXIT
           chmod 700 "${KEY_DIR}"
           KEY_FILE="${KEY_DIR}/updater.key"
           umask 077
           printf '%s\n' "${TAURI_SIGNING_PRIVATE_KEY}" > "${KEY_FILE}"
           chmod 600 "${KEY_FILE}"
-          APPLE_SIGNING_IDENTITY="-" python -B support/release/release.py build-macos --key "${KEY_FILE}" --target "${TARGET}"
+
+          if [[ -n "${APPLE_CERT_P12_BASE64}" && -n "${APPLE_CERT_PASSWORD}" ]]; then
+            mkdir -p signing
+            KEYCHAIN_PW=$(python -c 'import secrets; print(secrets.token_hex(24))')
+            printf '%s\n' "${KEYCHAIN_PW}" > signing/keychain.password
+            P12_FILE="${KEY_DIR}/cert.p12"
+            printf '%s' "${APPLE_CERT_P12_BASE64}" | base64 --decode > "${P12_FILE}"
+            security create-keychain -p "${KEYCHAIN_PW}" signing/build.keychain-db
+            security set-keychain-settings -lut 21600 signing/build.keychain-db
+            security unlock-keychain -p "${KEYCHAIN_PW}" signing/build.keychain-db
+            security import "${P12_FILE}" -k signing/build.keychain-db -P "${APPLE_CERT_PASSWORD}" -T /usr/bin/codesign
+            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" signing/build.keychain-db >/dev/null
+            if [[ -n "${APPLE_ID}" && -n "${APPLE_APP_SPECIFIC_PASSWORD}" && -n "${APPLE_TEAM_ID}" ]]; then
+              {
+                printf 'APPLE_ID=%s\n' "${APPLE_ID}"
+                printf 'APPLE_APP_SPECIFIC_PASSWORD=%s\n' "${APPLE_APP_SPECIFIC_PASSWORD}"
+                printf 'APPLE_TEAM_ID=%s\n' "${APPLE_TEAM_ID}"
+              } > signing/notary.env
+            fi
+            python -B support/release/release.py build-macos --key "${KEY_FILE}" --target "${TARGET}"
+          else
+            APPLE_SIGNING_IDENTITY="-" python -B support/release/release.py build-macos --key "${KEY_FILE}" --target "${TARGET}"
+          fi
 
       - name: Check staged NSH files and record Cargo declarations and SHA-256
         id: evidence
@@ -212,3 +257,202 @@ jobs:
           name: release-${{ matrix.platform }}
           path: target/publish/${{ needs.prepare.outputs.version }}/*
           if-no-files-found: error
+
+  build-windows:
+    name: Build (windows-x86_64)
+    needs: [prepare, checks]
+    permissions:
+      contents: read
+    timeout-minutes: 90
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: windows-latest
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: "apps/desktop/ext/cursor-byok-native -> target"
+          prefix-key: release-registry-v2
+          cache-targets: "false"
+          cache-bin: "false"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install pinned NSH CLI
+        shell: pwsh
+        env:
+          NSH_VERSION: 0.9.0
+          NSH_SHA256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
+        run: |
+          $ErrorActionPreference = "Stop"
+          $zip = Join-Path $env:RUNNER_TEMP "nsh-windows-x86_64.zip"
+          $url = "https://github.com/longbridge/nsh/releases/download/v$($env:NSH_VERSION)/nsh-windows-x86_64.zip"
+          Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $zip
+          $actual = (Get-FileHash -Algorithm SHA256 -Path $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:NSH_SHA256) {
+            throw "NSH checksum mismatch: expected $($env:NSH_SHA256), got $actual"
+          }
+          $dest = Join-Path $env:RUNNER_TEMP "nsh-dist"
+          Expand-Archive -Path $zip -DestinationPath $dest -Force
+          $binDir = Join-Path $dest "nsh\bin"
+          if (-not (Test-Path -LiteralPath (Join-Path $binDir "nsh.exe"))) {
+            throw "missing nsh.exe under $binDir"
+          }
+          Add-Content -Path $env:GITHUB_PATH -Value $binDir
+
+      - name: Check source and prepare locked NSH native dependency graph
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $head = (git rev-parse HEAD).Trim()
+          if ($head -ne $env:EXPECTED_COMMIT) { throw "HEAD $head != expected $($env:EXPECTED_COMMIT)" }
+          $changes = (git status --porcelain --untracked-files=normal --ignore-submodules=none)
+          if ($changes) { throw "checkout is not clean" }
+          if (Test-Path -LiteralPath "target\publish") { throw "target\publish already exists" }
+          cargo tree --locked --manifest-path apps/desktop/ext/cursor-byok-native/Cargo.toml `
+            --package cursor-byok-native --target x86_64-pc-windows-msvc --edges normal,build --prefix none | Out-Null
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Ensure NSIS (makensis) is available
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $nsisDir = "C:\Program Files (x86)\NSIS"
+          if (Test-Path -LiteralPath (Join-Path $nsisDir "makensis.exe")) {
+            Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+          } elseif (-not (Get-Command makensis -ErrorAction SilentlyContinue)) {
+            choco install nsis -y --no-progress
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            if (Test-Path -LiteralPath (Join-Path $nsisDir "makensis.exe")) {
+              Add-Content -Path $env:GITHUB_PATH -Value $nsisDir
+            }
+          }
+
+      - name: Build Windows NSH desktop bundle
+        shell: pwsh
+        run: powershell -NoProfile -ExecutionPolicy Bypass -File support\release\build-windows.ps1
+
+      - name: Install Python cryptography for signing
+        run: python -m pip install cryptography==44.0.2
+
+      - name: Stage and sign Windows zip & NSIS setup installer
+        shell: pwsh
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $keyDir = Join-Path $env:RUNNER_TEMP ("cursor-byok-keys-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Force -Path $keyDir | Out-Null
+          $keyFile = Join-Path $keyDir "updater.key"
+          try {
+            [System.IO.File]::WriteAllText($keyFile, "$($env:TAURI_SIGNING_PRIVATE_KEY)`n", [System.Text.UTF8Encoding]::new($false))
+            python -B support/release/release.py build-windows `
+              --exe target\release\windows-app\cursor-byok-desktop.exe `
+              --key $keyFile
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          }
+          finally {
+            Remove-Item -Recurse -Force -LiteralPath $keyDir -ErrorAction SilentlyContinue
+          }
+
+      - name: Check staged Windows files and record Cargo declarations and SHA-256
+        id: evidence
+        shell: pwsh
+        env:
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
+        run: |
+          $ErrorActionPreference = "Stop"
+          $dir = (python -B support/release/evidence.py desktop --target x86_64-pc-windows-msvc `
+            --staged --commit $env:EXPECTED_COMMIT).Trim()
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          Add-Content -Path $env:GITHUB_OUTPUT -Value "directory=$dir"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: evidence-windows-x86_64
+          path: |
+            ${{ steps.evidence.outputs.directory }}/evidence.json
+            ${{ steps.evidence.outputs.directory }}/SHA256SUMS
+          if-no-files-found: error
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: release-windows-x86_64
+          path: target/publish/${{ needs.prepare.outputs.version }}/*
+          if-no-files-found: error
+
+  publish-oss:
+    name: Publish release to Aliyun OSS
+    needs: [prepare, build-macos, build-windows]
+    permissions:
+      contents: read
+    timeout-minutes: 30
+    if: needs.prepare.outputs.should_publish == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
+
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+        with:
+          workspaces: ". -> target"
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      - name: Install Python signing & OSS dependencies
+        run: python -m pip install cryptography==44.0.2 oss2==2.19.1
+
+      - name: Download macOS arm64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-aarch64
+          path: target/publish/${{ needs.prepare.outputs.version }}
+
+      - name: Download macOS x86_64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-x86_64
+          path: target/publish/${{ needs.prepare.outputs.version }}
+
+      - name: Download Windows x86_64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-x86_64
+          path: target/publish/${{ needs.prepare.outputs.version }}
+
+      - name: Verify staged manifests and upload plan
+        shell: bash
+        run: |
+          set -euo pipefail
+          ls -la "target/publish/${{ needs.prepare.outputs.version }}"
+          python -B support/release/release.py plan
+
+      - name: Publish artifacts & update manifests to Aliyun OSS
+        shell: bash
+        env:
+          OSS_ACCESS_KEY_ID: ${{ secrets.OSS_ACCESS_KEY_ID }}
+          OSS_ACCESS_KEY_SECRET: ${{ secrets.OSS_ACCESS_KEY_SECRET }}
+          FORCE_PUBLISH: ${{ needs.prepare.outputs.force_publish }}
+        run: |
+          set -euo pipefail
+          if [[ "${FORCE_PUBLISH}" == "true" ]]; then
+            python -B support/release/release.py publish --force
+          else
+            python -B support/release/release.py publish
+          fi

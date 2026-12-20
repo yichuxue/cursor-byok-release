@@ -21,7 +21,6 @@ function checkDetails(app: App, details: string, close: string) {
 for (const [locale, source, details, close] of [
   ["zh-CN", "Cursor 推理", "调用详情", "关闭"],
   ["en-US", "Cursor inference", "Call details", "Close"],
-  ["pt-BR", "Inferência do Cursor", "Detalhes da chamada", "Fechar"],
 ]) {
   test(`call dialog restores the selected row and filtered page after every dismissal in ${locale} at 820×558`, async () => {
     const app = await open("./src/fixtures/Desktop.tsx", {

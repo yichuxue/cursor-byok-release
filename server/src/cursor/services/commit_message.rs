@@ -188,10 +188,18 @@ async fn bound_input(
             "commit model {model_id} is not configured; select a configured model in the commit settings"
         ))
     })?;
+    let context_window = match binding
+        .config
+        .context_window_tokens
+        .filter(|tokens| (1..=i32::MAX as u64).contains(tokens))
+    {
+        Some(tokens) => Some(tokens),
+        None => crate::model::parse_token_count(&store.default_context_window().await?),
+    };
     let input = CommitInput::prepare(
         request,
         settings,
-        binding.config.context_window_tokens,
+        context_window,
         binding.config.configured_output_limit()?,
     )?;
     Ok((binding, input))
@@ -209,6 +217,7 @@ fn build_invocation(
         conversation_id: call_id,
         provider_call_index: 0,
         selection_reason: Some(SelectionReason::CommitSetting),
+        client_user_agent: None,
         request: ModelRequest {
             prompt: PromptSpec {
                 instructions: settings.effective_prompt().to_owned(),
@@ -318,5 +327,103 @@ mod tests {
     #[test]
     fn cleaning_returns_empty_for_blank_output() {
         assert_eq!(clean_generated_commit_message("  \n "), "");
+    }
+
+    #[tokio::test]
+    async fn bound_input_falls_back_to_default_context_window_for_none_and_out_of_range_limits() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("commit-context.db").display()
+        ))
+        .await
+        .unwrap();
+        store.set_default_context_window("200k").await.unwrap();
+
+        let create_input =
+            |model_id: &str, context_window_tokens: Option<u64>| crate::model::ModelConfigInput {
+                sort_order: 0,
+                display_name: model_id.into(),
+                group_name: None,
+                model_type: crate::model::ModelType::OpenAi,
+                base_url: "https://example.invalid/v1".into(),
+                use_full_url: false,
+                api_key: "test-key".into(),
+                tooltip_data: model_id.into(),
+                model_id: model_id.into(),
+                reasoning_effort: None,
+                openai_endpoint: crate::model::OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: serde_json::json!({}),
+                custom_headers_enabled: false,
+                custom_headers: serde_json::json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: serde_json::json!({}),
+                context_window_tokens,
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            };
+
+        let explicit = store
+            .create_model(&create_input("explicit-64k", Some(64_000)))
+            .await
+            .unwrap();
+        let unset = store
+            .create_model(&create_input("unset-window", None))
+            .await
+            .unwrap();
+        let request = ai::WriteGitCommitMessageRequest {
+            diffs: vec!["diff --git a/a.rs b/a.rs\n+fn main() {}\n".into()],
+            ..Default::default()
+        };
+
+        // 1. Valid per-model context window (64k -> 64_000 / 8 = 8_000) is preserved.
+        let explicit_settings = CommitSettings {
+            model_id: explicit.model_hash.clone(),
+            ..CommitSettings::default()
+        };
+        let (_, explicit_input) = bound_input(&store, &explicit_settings, &request)
+            .await
+            .unwrap();
+        assert_eq!(explicit_input.max_output_tokens, 8_000);
+
+        // 2. `None` falls back to `default_context_window` ("200k" -> 200_000 / 8 = 25_000).
+        let unset_settings = CommitSettings {
+            model_id: unset.model_hash.clone(),
+            ..CommitSettings::default()
+        };
+        let (_, unset_input) = bound_input(&store, &unset_settings, &request)
+            .await
+            .unwrap();
+        assert_eq!(unset_input.max_output_tokens, 25_000);
+
+        // 3. Out-of-range persisted `context_window_tokens` (0 or > i32::MAX) also fall back to
+        // `default_context_window` instead of failing or bypassing the fallback.
+        for invalid in [0_i64, i32::MAX as i64 + 1] {
+            sqlx::query("UPDATE model_configs SET context_window_tokens = ? WHERE model_hash = ?")
+                .bind(invalid)
+                .bind(&unset.model_hash)
+                .execute(store.pool())
+                .await
+                .unwrap();
+            let (_, fallback_input) = bound_input(&store, &unset_settings, &request)
+                .await
+                .unwrap();
+            assert_eq!(
+                fallback_input.max_output_tokens, 25_000,
+                "invalid context_window_tokens={invalid} must fall back to 200k default"
+            );
+        }
+
+        // Updating the global preset to "500k" updates the fallback window (capped at 30_000).
+        store.set_default_context_window("500k").await.unwrap();
+        let (_, grown_input) = bound_input(&store, &unset_settings, &request)
+            .await
+            .unwrap();
+        assert_eq!(grown_input.max_output_tokens, 30_000);
+
+        store.close().await;
     }
 }

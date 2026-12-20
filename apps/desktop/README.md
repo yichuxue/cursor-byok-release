@@ -9,7 +9,7 @@ apps/desktop/
 ├── App.tsx                       # 创建应用级原生 Gateway 实例并启动桌面宿主
 ├── nsh.json                      # NSH 应用清单、窗口尺寸与能力声明
 ├── theme.json                    # 浅色/深色主题设计令牌
-├── locales/                      # 界面多语言目录（zh.yml、en.yml、pt.yml）
+├── locales/                      # 界面多语言目录（zh.yml、en.yml）
 ├── src/
 │   ├── shell/
 │   │   ├── Application.tsx       # 显式退出生命周期、系统托盘与主窗口管理
@@ -23,16 +23,12 @@ apps/desktop/
 │   │   ├── CallAttempts.tsx      # 单次调用的发送尝试时间线、授权编号与计费明细
 │   │   ├── CallIdentifiers.tsx   # 调用 ID 与会话 ID 选择及会话联查
 │   │   ├── CallExport.tsx        # 脱敏调用元数据 JSON 导出
-│   │   ├── Models.tsx            # 渠道授权、模型启停、默认模型、排序、上限与定价
+│   │   ├── Models.tsx            # 渠道管理、模型启停、默认模型、批量测试、上限与定价
+│   │   ├── ModelSettingsForm.tsx # 统一模型设置弹窗（上限与定价标签页）
 │   │   ├── ModelTest.tsx         # 文本响应、工具调用与图片输入三类连接测试
-│   │   ├── Settings.tsx          # 语言/外观、默认模型预检、Cursor 接入证书、存储与系统偏好
+│   │   ├── Settings.tsx          # 语言/外观、Cursor 接入证书、外部 API、默认上下文与全局单价
 │   │   ├── ExternalApi.tsx       # 持久化本机外部 API（/byok/v1/*）端口与密钥管理
-│   │   ├── CommitSettings.tsx    # Cursor 原生 Git 提交信息模型、提示词与差异上限配置
-│   │   ├── Diagnostics.tsx       # 本地脱敏诊断报告生成
-│   │   ├── Storage.tsx           # 统计与详细记录按时间只读预览及永久清理
-│   │   ├── Recording.tsx         # 详细内容记录状态查看与关闭
 │   │   ├── GlobalPricing.tsx     # 全局默认 Token 单价配置
-│   │   ├── UpgradeBackups.tsx    # 数据库升级备份清单查看
 │   │   └── LaunchAtLogin.tsx     # 系统登录时启动设置
 │   ├── ui/                       # Gateway 错误脱敏映射、长耗时操作状态与滚动条样式
 │   └── fixtures/                 # 无头 UI 测试使用的内存态 Gateway 与系统登录项模拟
@@ -48,9 +44,9 @@ apps/desktop/
         ├── initializeCa() / setCursorEnabled(enabled)
         │     └── 生成本地 CA 证书 ──▶ 用户在系统信任根证书 ──▶ 启动 127.0.0.1 HTTPS 代理并写入 Cursor 设置
         ├── configureExternalApi(enabled, port, apiKey)
-        │     └── SQLite 保存端口与自动启动状态 + 系统凭据存储保存密钥 ──▶ 监听 127.0.0.1:<port>/byok/v1/*
-        ├── discoverChannel / saveChannel / channelGrants / testModel
-        │     └── 渠道凭据存入系统凭据存储 ──▶ 模型目录拉取与受控连接测试
+        │     └── SQLite 保存端口、自动启动状态与 AES-256-GCM 加密密钥（本地 0600 密钥文件 credential.key） ──▶ 监听 127.0.0.1:<port>/byok/v1/*
+        ├── discoverChannel / saveChannel / testModel
+        │     └── 渠道凭据经 AES-256-GCM 加密后存入本地 SQLite（密钥文件 credential.key，权限 0600） ──▶ 模型目录拉取与受控连接测试
         └── snapshot() / overview(...) / callPage(...) / callAttempts(...)
               └── 订阅 onChange 事件驱动刷新，关窗暂停 UI 订阅，仅显式退出时调用 shutdown()
 ```
@@ -70,11 +66,6 @@ apps/desktop/
 ### 2. 持久化外部 API（`/byok/v1/*`）
 
 - 仅监听 `127.0.0.1`，独立于 Cursor 接管运行，暴露 `/models`、`/chat/completions`、`/responses` 和 `/messages`。
-- 端口与启用状态持久化在本地数据库，独立访问密钥（32–128 位 `A–Z`、`a–z`、`0–9`、`_`、`-`）保存在系统凭据存储中。
+- 端口、启用状态与独立访问密钥（32–128 位 `A–Z`、`a–z`、`0–9`、`_`、`-`）均持久化在本地 SQLite 数据库中，密钥经 AES-256-GCM 加密保存（主密钥位于 `0600` 权限本地密钥文件 `credential.key`）。
 - 已启用时下次启动应用自动恢复监听；若自动启动因端口占用或凭据不可用失败，卡片直接展示脱敏后的本地化错误提示。
 - 点击「设置」可修改端口或轮换密钥（已有保存密钥时留空即可保留原密钥）；点击「停止」关闭监听并停用自动启动，同时保留已保存的端口与密钥以便随时重开。
-
-### 3. Git 提交信息配置
-
-- 在「系统设置 → Git 提交信息」选择已启用模型、配置自定义提示词（或恢复当前语言的内置提示词）及差异字符上限（1,000–40,000 Unicode 字符）。
-- 仅用于接管开启后响应 Cursor 原生 Git 提交信息生成请求，不会更改全局默认模型。

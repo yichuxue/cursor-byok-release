@@ -101,19 +101,19 @@ test("a late startup read cannot override the user's language or show an obsolet
     const reading = deferred<string | null>();
     const applied: string[] = [];
     const writes: string[] = [];
-    const languages = ["system", "zh-CN", "pt-BR"].map(value => ({ value, label: () => value }));
+    const languages = ["system", "zh-CN", "en-US"].map(value => ({ value, label: () => value }));
     const language = preference("language", languages, value => applied.push(value), {
       getItem: () => reading.promise,
       async setItem(key, value) { writes.push(`${key}=${value}`); },
     });
     const restoring = language.update();
-    await language.update("pt-BR");
+    await language.update("en-US");
     if (failing) reading.reject(new Error("read unavailable"));
     else reading.resolve("zh-CN");
     await restoring;
-    expect(applied).toEqual(["pt-BR"]);
-    expect(writes).toEqual(["settings.language=pt-BR"]);
-    expect(language.current()).toBe("pt-BR");
+    expect(applied).toEqual(["en-US"]);
+    expect(writes).toEqual(["settings.language=en-US"]);
+    expect(language.current()).toBe("en-US");
     expect(language.failure()).toBeUndefined();
   }
 });
@@ -165,7 +165,7 @@ test("a read error offers a dedicated retry and restores the stored language wit
       "Storage.getItem": (key: string) => {
         if (key !== "settings.language") return null;
         if (++reads === 1) throw new Error("PRIVATE_READ_FAILURE");
-        return "pt-BR";
+        return "en-US";
       },
     } },
   });
@@ -177,7 +177,7 @@ test("a read error offers a dedicated retry and restores the stored language wit
   expect(app.accessibility("settings-language-retry")?.name).toBe("Retry");
   await app.press("settings-language-retry");
   await app.waitUntil(() => !app.shows("settings-language-retry"));
-  expect(app.accessibility("settings-language-pt-BR")?.checked).toBe("true");
+  expect(app.accessibility("settings-language-en-US")?.checked).toBe("true");
   expect(reads).toBe(2);
   expect(app.storage()["settings.language"]).toBeUndefined();
 });
@@ -270,7 +270,7 @@ test("a rejected language write never retries or skips the pending theme during 
   });
   await app.waitFor("nav-settings");
   await app.press("nav-settings");
-  const first = app.press("settings-language-pt-BR");
+  const first = app.press("settings-language-en-US");
   await languageStarted.promise;
   const second = app.press("settings-theme-dark");
   await themeStarted.promise;

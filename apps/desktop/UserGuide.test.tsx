@@ -14,7 +14,7 @@ function checkOffline(app: App, storage: Record<string, string>) {
   expect(app.dialogs()).toEqual([]);
 }
 
-test("the offline guide explains real Cursor proxy integration in both themes and all three languages", async () => {
+test("the offline guide explains real Cursor proxy integration in both themes and both languages", async () => {
   for (const { locale, title, close, proxyHint, step2Hint, step3Hint } of [
     {
       locale: "zh-CN", title: "使用教程", close: "关闭",
@@ -23,10 +23,6 @@ test("the offline guide explains real Cursor proxy integration in both themes an
     {
       locale: "en-US", title: "User guide", close: "Close",
       proxyHint: "127.0.0.1", step2Hint: "System settings", step3Hint: "Request log",
-    },
-    {
-      locale: "pt-BR", title: "Guia de uso", close: "Fechar",
-      proxyHint: "127.0.0.1", step2Hint: "Configurações do sistema", step3Hint: "Registro de solicitações",
     },
   ]) {
     for (const scheme of ["light", "dark"] as const) {
@@ -64,7 +60,7 @@ test("the offline guide explains real Cursor proxy integration in both themes an
 });
 
 test("leaving the guide on first use preserves channel setup without writes, sends or extra subscriptions", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await desktop("macos", locale, "light", { "fixture.history": "0", "fixture.empty": "yes" });
     const storage = app.storage();
     expect(storage["fixture.listeners"]).toBe("1");
@@ -79,7 +75,6 @@ test("leaving the guide on first use preserves channel setup without writes, sen
     checkOffline(app, storage);
     await app.press("overview-setup-action");
     expect(app.layout("channels-name")).toMatchObject({ hidden: false, clipped: false });
-    expect(app.shows("models-send")).toBe(false);
     expect(app.storage()["fixture.channelWrites"]).toBeUndefined();
     expect(app.storage()["fixture.discoveries"]).toBeUndefined();
     expect(app.storage()["fixture.tests"]).toBeUndefined();

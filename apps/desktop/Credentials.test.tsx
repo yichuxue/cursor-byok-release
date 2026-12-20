@@ -2,9 +2,8 @@ import { expect, open, test, type App } from "nsh/test";
 
 const unavailable = "credentials unavailable";
 const locales = [
-  ["zh-CN", "解锁", "访问权限", "不会改用明文"],
-  ["en-US", "Unlock", "access permissions", "not be saved in plain text"],
-  ["pt-BR", "Desbloqueie", "permissões de acesso", "não serão salvas em texto simples"],
+  ["zh-CN", "凭据不可用", "重新填写密钥"],
+  ["en-US", "Credentials unavailable", "Re-enter your key"],
 ];
 
 function desktop(storage: Record<string, string>, locale = "en-US") {
@@ -19,7 +18,7 @@ function checkAlert(app: App, selector: string, fragments: string[]) {
   for (const raw of [unavailable, "PRIVATE_DETAIL"]) expect(app.texts().join(" ")).not.toContain(raw);
 }
 
-test("blocked startup explains system access and never retries on reopen", async () => {
+test("blocked startup explains local credential access and never retries on reopen", async () => {
   for (const [locale, ...access] of locales) {
     const app = await desktop({ "fixture.startError": unavailable }, locale);
     checkAlert(app, "desktop-error", access);
@@ -72,29 +71,27 @@ test("a credential failure after closing the channel editor keeps safe guidance,
   await app.window("main").pressClose();
   await app.wait(1000);
   await app.reopen();
-  checkAlert(app, "desktop-error", ["Unlock", "access permissions"]);
+  checkAlert(app, "desktop-error", ["Credentials unavailable", "Re-enter your key"]);
   expect(app.shows("role:dialog")).toBe(false);
   await app.press("refresh");
   expect(app.shows("desktop-error")).toBe(false);
   expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south"]);
 });
 
-test("model tests explain system access, keep first use accurate and require a fresh confirmation", async () => {
+test("model tests explain local credential access via desktop-error and recover on retry", async () => {
   for (const [locale, ...access] of locales) {
     const app = await desktop({ "fixture.history": "0", "fixture.testError": unavailable }, locale);
     await app.press("overview-setup-action");
-    await app.press("models-send");
-    checkAlert(app, "test-credential-error", access);
-    expect(app.shows("setup-next")).toBe(false);
-    await app.press("nav-overview");
-    expect(app.accessibility("setup-next")?.name).toContain(access[0]);
-    await app.press("nav-settings");
-    checkAlert(app, "test-credential-error", access);
-    await app.press("settings-test");
-    expect(app.shows("test-credential-error")).toBe(false);
+    expect(app.accessibility("nav-models")?.selected).toBe(true);
+    expect(app.storage()["fixture.tests"]).toBeUndefined();
+    await app.press("models-test-alpha");
+    checkAlert(app, "desktop-error", access);
+    const failedLabel = locale === "zh-CN" ? "失败" : "Failed";
+    expect(app.shows(`models-test-status-alpha >> text:${failedLabel}`)).toBe(true);
     expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["alpha"]);
-    await app.press("settings-send");
-    expect(app.shows("test-credential-error")).toBe(false);
+    await app.press("models-test-alpha");
+    expect(app.shows("desktop-error")).toBe(false);
+    expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "1250ms" });
     expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["alpha", "alpha"]);
     expect(app.storage()["fixture.cursorWrites"]).toBeUndefined();
   }
@@ -116,9 +113,8 @@ test("unrecognized errors neither surface private details nor match credential g
   expect(app.shows("channels-fetch-error")).toBe(false);
   await app.press("models-cancel");
   await app.press("models-test-beta");
-  await app.press("models-send");
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
-  expect(app.texts()).toContain("Test failed");
-  expect(app.shows("test-credential-error")).toBe(false);
+  expect(app.shows("models-test-status-beta >> text:Failed")).toBe(true);
+  expect(app.shows("desktop-error")).toBe(false);
   expect(app.texts().join(" ")).not.toContain("PRIVATE_DETAIL");
 });

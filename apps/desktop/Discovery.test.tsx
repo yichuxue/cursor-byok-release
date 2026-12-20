@@ -17,7 +17,7 @@ async function editor(responses: (DiscoveredModel[] | "error")[], locale = "en-U
 function readOnly(app: App, ...channels: string[]) {
   const storage = app.storage();
   expect(JSON.parse(storage["fixture.discoveries"] ?? "[]")).toEqual(channels);
-  for (const operation of ["limitsReads", "limitsWrites", "limitsSaved", "defaultClears", "channelWrites", "batchWrites", "tests"]) {
+  for (const operation of ["limitsReads", "limitsWrites", "limitsSaved", "channelWrites", "tests"]) {
     expect(storage[`fixture.${operation}`]).toBeUndefined();
   }
   expect(app.requests()).toEqual([]);
@@ -34,8 +34,6 @@ test("only an explicit lookup shows unverified declarations and distinct token l
       "上下文窗口：16,384 Token", "最大输入：8,192 Token", "最大输出：4,096 Token"],
     ["en-US", "Provider declaration · Not verified", "Image input: Yes", "Image input: No",
       "Context window: 16,384 tokens", "Maximum input: 8,192 tokens", "Maximum output: 4,096 tokens"],
-    ["pt-BR", "Declaração do provedor · Não verificada", "Entrada de imagens: Sim", "Entrada de imagens: Não",
-      "Janela de contexto: 16.384 tokens", "Entrada máxima: 8.192 tokens", "Saída máxima: 4.096 tokens"],
   ]) {
     const app = await editor([[declared, { id: "delta-4", imageInput: false }]], locale);
     expect(app.shows("channels-specs-gamma-3")).toBe(false);
@@ -158,7 +156,7 @@ test("a late directory response cannot restore declarations after the credential
   readOnly(app, "south");
 });
 
-test("switching channels does not share declarations by model ID and a locked default can still be inspected", async () => {
+test("switching channels does not share declarations by model ID and the default model can still be inspected", async () => {
   const app = await editor([[declared], [{ id: declared.id, imageInput: false }, { id: "alpha-1", maxOutputTokens: 4096 }]]);
   await app.press("channels-fetch");
   await app.press("channels-specs-gamma-3");
@@ -173,7 +171,7 @@ test("switching channels does not share declarations by model ID and a locked de
   expect(app.accessibility("channels-specs-image")?.name).toBe("Image input: No");
   expect(app.shows("channels-specs-window")).toBe(false);
   await app.press("channels-specs-close");
-  expect(app.accessibility("channels-model-alpha-1")?.disabled).toBe(true);
+  expect(app.accessibility("channels-model-alpha-1")?.disabled).toBe(false);
   await app.press("channels-specs-alpha-1");
   expect(app.accessibility("channels-specs-output")?.name).toContain("4,096");
   await app.press("channels-specs-close");
@@ -183,10 +181,12 @@ test("switching channels does not share declarations by model ID and a locked de
   readOnly(app, "south", "north");
 });
 
-test("saving a chosen model does not copy declarations into its gateway limits or reopen them as verified", async () => {
-  const app = await editor([[declared]]);
+test("saving a chosen model populates declared context without setting max output or overwriting manual limits", async () => {
+  const inputOnly = { id: "delta-4", maxInputTokens: 131072, maxOutputTokens: 8192 };
+  const app = await editor([[declared, inputOnly], [declared, inputOnly]]);
   await app.press("channels-fetch");
   await app.press("channels-model-gamma-3");
+  await app.press("channels-model-delta-4");
   expect(app.shows("channels-specs-dialog")).toBe(false);
   await app.press("channels-specs-gamma-3");
   await app.press("channels-specs-close");
@@ -198,14 +198,108 @@ test("saving a chosen model does not copy declarations into its gateway limits o
   expect(app.accessibility("channels-model-gamma-3")?.checked).toBe("true");
   expect(app.shows("channels-specs-gamma-3")).toBe(false);
   await app.press("models-cancel");
+
   await app.type("models-search", "gamma-3");
-  await app.press("models-limits-south-gamma-3");
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Context 16K");
+  await app.press("models-settings-south-gamma-3");
+  expect(app.value("limits-context")).toBe("16384");
+  expect(app.value("limits-output")).toBe("");
+  await app.clear("limits-context");
+  await app.type("limits-context", "65536");
+  await app.press("limits-save");
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Context 66K");
+
+  await app.clear("models-search");
+  await app.type("models-search", "delta-4");
+  expect(app.accessibility("models-context-south-delta-4")?.name).toBe("Context 131K");
+  await app.press("models-settings-south-delta-4");
+  expect(app.value("limits-context")).toBe("131072");
+  expect(app.value("limits-output")).toBe("");
+  await app.press("limits-cancel");
+
+  // Re-fetching and re-saving never overwrites a user's manual context window override.
+  await app.clear("models-search");
+  await app.press("channels-edit-south");
+  await app.press("channels-fetch");
+  await app.press("models-save");
+  await app.type("models-search", "gamma-3");
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Context 66K");
+  await app.press("models-settings-south-gamma-3");
+  expect(app.value("limits-context")).toBe("65536");
+  expect(app.value("limits-output")).toBe("");
+  await app.press("limits-cancel");
+
+  expect(JSON.parse(app.storage()["fixture.discoveries"])).toEqual(["south", "south"]);
+  expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south", "south"]);
+  expect(app.storage()["fixture.tests"]).toBeUndefined();
+  expect(app.requests()).toEqual([]);
+});
+
+test("zero declared context falls back to maxInputTokens on save", async () => {
+  const fallback = { id: "gamma-3", contextWindowTokens: 0, maxInputTokens: 131072, maxOutputTokens: 8192 };
+  const app = await editor([[fallback]]);
+  await app.press("channels-fetch");
+  await app.press("channels-model-gamma-3");
+  await app.press("models-save");
+  await app.type("models-search", "gamma-3");
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Context 131K");
+  await app.press("models-settings-south-gamma-3");
+  expect(app.value("limits-context")).toBe("131072");
+  expect(app.value("limits-output")).toBe("");
+  await app.press("limits-cancel");
+  expect(app.storage()["fixture.tests"]).toBeUndefined();
+  expect(app.requests()).toEqual([]);
+});
+
+test("manual max output or cleared context is never overwritten or resurrected on re-fetch and re-save", async () => {
+  const smallerForBeta = { id: "beta-2", contextWindowTokens: 8192, maxOutputTokens: 4096 };
+  const app = await editor([[declared], [smallerForBeta, declared]]);
+  await app.press("channels-fetch");
+  await app.press("channels-model-gamma-3");
+  await app.press("models-save");
+
+  // Manually set maxOutputTokens on beta while leaving context window blank.
+  await app.press("models-settings-beta");
   expect(app.value("limits-context")).toBe("");
   expect(app.value("limits-output")).toBe("");
-  expect(JSON.parse(app.storage()["fixture.discoveries"])).toEqual(["south"]);
-  expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south"]);
-  for (const operation of ["limitsWrites", "limitsSaved", "tests", "defaultClears"]) {
-    expect(app.storage()[`fixture.${operation}`]).toBeUndefined();
-  }
+  await app.type("limits-output", "16384");
+  await app.press("limits-save");
+  expect(app.accessibility("models-context-beta")?.name).toBe("Default context 200K");
+
+  // Manually clear the auto-filled context window on gamma-3 back to blank.
+  await app.press("models-settings-south-gamma-3");
+  expect(app.value("limits-context")).toBe("16384");
+  await app.clear("limits-context");
+  await app.press("limits-save");
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Default context 200K");
+
+  // Re-fetch and re-save the channel with smaller declared context for beta and original declared context for gamma-3.
+  await app.press("channels-edit-south");
+  await app.press("channels-fetch");
+  await app.press("models-save");
+
+  // Beta keeps blank context and remains editable without conflict against its 16384 max output.
+  expect(app.accessibility("models-context-beta")?.name).toBe("Default context 200K");
+  await app.press("models-settings-beta");
+  expect(app.value("limits-context")).toBe("");
+  expect(app.value("limits-output")).toBe("16384");
+  expect(app.shows("limits-invalid")).toBe(false);
+  expect(app.shows("limits-save-error")).toBe(false);
+  await app.clear("limits-output");
+  await app.type("limits-output", "12288");
+  await app.press("limits-save");
+  expect(app.shows("limits-save")).toBe(false);
+  expect(app.accessibility("models-context-beta")?.name).toBe("Default context 200K");
+
+  // Gamma-3 keeps its manually cleared blank context instead of resurrecting 16384.
+  expect(app.accessibility("models-context-south-gamma-3")?.name).toBe("Default context 200K");
+  await app.press("models-settings-south-gamma-3");
+  expect(app.value("limits-context")).toBe("");
+  expect(app.value("limits-output")).toBe("");
+  await app.press("limits-cancel");
+
+  expect(JSON.parse(app.storage()["fixture.discoveries"])).toEqual(["south", "south"]);
+  expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south", "south"]);
+  expect(app.storage()["fixture.tests"]).toBeUndefined();
   expect(app.requests()).toEqual([]);
 });

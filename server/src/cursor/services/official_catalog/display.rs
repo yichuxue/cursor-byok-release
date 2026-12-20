@@ -1,4 +1,4 @@
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use bytes::Bytes;
 use prost::Message;
@@ -20,10 +20,13 @@ pub(super) struct DisplayCatalog {
 
 impl DisplayCatalog {
     pub(super) fn capture(token: TokenKey, payload: &[u8]) -> Option<Self> {
+        Self::capture_at(token, payload, now()?)
+    }
+
+    pub(super) fn capture_at(token: TokenKey, payload: &[u8], fetched_at: u64) -> Option<Self> {
         if payload.len() as u64 > MAX_FILE_BYTES {
             return None;
         }
-        let fetched_at = now()?;
         let snapshot = Self {
             fetched_at,
             payload: Bytes::copy_from_slice(payload),
@@ -32,15 +35,16 @@ impl DisplayCatalog {
         (snapshot.encoded_len() as u64 <= MAX_FILE_BYTES).then_some(snapshot)
     }
 
-    pub(super) fn payload_for(&self, token: TokenKey) -> Option<Bytes> {
-        self.payload_at(token, now()?)
+    pub(super) fn payload_with_age_for(&self, token: TokenKey) -> Option<(Bytes, Duration)> {
+        self.payload_with_age_at(token, now()?)
     }
 
-    fn payload_at(&self, token: TokenKey, timestamp: u64) -> Option<Bytes> {
-        (timestamp.checked_sub(self.fetched_at)? < CATALOG_TTL.as_secs()
+    fn payload_with_age_at(&self, token: TokenKey, timestamp: u64) -> Option<(Bytes, Duration)> {
+        let elapsed = timestamp.checked_sub(self.fetched_at)?;
+        (elapsed < CATALOG_TTL.as_secs()
             && self.digest == checksum(token, self.fetched_at, &self.payload)
             && has_official_models(&self.payload))
-        .then(|| self.payload.clone())
+        .then(|| (self.payload.clone(), Duration::from_secs(elapsed)))
     }
 }
 
@@ -68,12 +72,18 @@ mod tests {
         let snapshot = DisplayCatalog::capture(token, payload).unwrap();
         let start = snapshot.fetched_at;
         let expiry = start + CATALOG_TTL.as_secs();
-        assert_eq!(snapshot.payload_at(token, start).unwrap(), &payload[..]);
-        assert!(snapshot.payload_at(token, expiry - 1).is_some());
-        assert!(snapshot.payload_at(token, expiry).is_none());
-        assert!(snapshot.payload_at(token, start - 1).is_none());
-        assert!(snapshot.payload_at([6; 32], start).is_none());
+        assert_eq!(
+            snapshot.payload_with_age_at(token, start).unwrap(),
+            (Bytes::from_static(payload), Duration::ZERO)
+        );
+        assert_eq!(
+            snapshot.payload_with_age_at(token, expiry - 1).unwrap().1,
+            Duration::from_secs(CATALOG_TTL.as_secs() - 1)
+        );
+        assert!(snapshot.payload_with_age_at(token, expiry).is_none());
+        assert!(snapshot.payload_with_age_at(token, start - 1).is_none());
+        assert!(snapshot.payload_with_age_at([6; 32], start).is_none());
         let invalid = DisplayCatalog::capture(token, b"bad catalog").unwrap();
-        assert!(invalid.payload_for(token).is_none());
+        assert!(invalid.payload_with_age_for(token).is_none());
     }
 }

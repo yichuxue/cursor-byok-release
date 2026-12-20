@@ -686,8 +686,9 @@ def build_macos(
     stage = stage or STAGE
     if installer not in (None, MACOS_INSTALLER):
         raise ReleaseError(f"unsupported macOS installer {installer!r}")
-    arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
-    if arch is None:
+    nsh_arch = {"aarch64": "arm64", "x86_64": "x86_64"}.get(target.partition("-")[0])
+    dmg_arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
+    if nsh_arch is None or dmg_arch is None:
         raise ReleaseError(f"unsupported macOS target {target!r}")
     check_database_upgrades()
     server_version()
@@ -713,7 +714,7 @@ def build_macos(
         run(
             f"Packaging NSH desktop app ({target})",
             [
-                "nsh", "package", "--target", "macos", "--arch", arch,
+                "nsh", "package", "--target", "macos", "--arch", nsh_arch,
                 "--icon", "icons/linux-512x512.png", "--out", str(bundle_dir),
             ],
             DESKTOP,
@@ -738,7 +739,7 @@ def build_macos(
 
         dmg = None
         if installer:
-            dmg = out / f"cursor-byok-{version}-macos-{arch}.dmg"
+            dmg = out / f"cursor-byok-{version}-macos-{dmg_arch}.dmg"
             dmg.unlink(missing_ok=True)
             with tempfile.TemporaryDirectory() as dmg_src:
                 dmg_root = Path(dmg_src)
@@ -765,6 +766,25 @@ def build_macos(
     verify_macos_signature(archive_path, dmg, notarized)
 
 
+def _windows_bundle_entries(exe: Path) -> list[tuple[str, Path]]:
+    """Collect the Windows executable and, for NSH bundles containing a sibling
+    ``nsh/`` directory, every runtime/bundle file beside it."""
+    exe_abs = exe.resolve()
+    entries: list[tuple[str, Path]] = [(WINDOWS_PAYLOAD[0], exe_abs)]
+    bundle_root = exe_abs.parent
+    if (bundle_root / "nsh").is_dir():
+        for path in sorted(bundle_root.rglob("*")):
+            if not path.is_file() or path.resolve() == exe_abs:
+                continue
+            rel = path.relative_to(bundle_root).as_posix()
+            if rel in WINDOWS_PAYLOAD or rel.endswith((".zip", ".sig", "-setup.exe")):
+                continue
+            entries.append((rel, path.resolve()))
+    for name in WINDOWS_PAYLOAD[1:]:
+        entries.append((name, (ROOT / name).resolve()))
+    return entries
+
+
 def build_windows_nsis_installer(exe: Path, out_setup: Path, meta: dict) -> None:
     """Build a per-user NSIS `setup.exe` installer on macOS/Linux/Windows via `makensis`."""
     makensis = shutil.which("makensis")
@@ -777,10 +797,39 @@ def build_windows_nsis_installer(exe: Path, out_setup: Path, meta: dict) -> None
     product_name = meta.get("product_name", "Cursor BYOK")
     identifier = meta.get("identifier", "dev.cursorbyok.desktop")
     version = meta["version"]
-    exe_abs = exe.resolve()
-    lic_abs = (ROOT / "LICENSE").resolve()
-    third_abs = (ROOT / "THIRD-PARTY-LICENSES.md").resolve()
     out_abs = out_setup.resolve()
+
+    bundle_entries = _windows_bundle_entries(exe)
+    install_lines: list[str] = []
+    uninstall_files: list[str] = []
+    uninstall_dirs: set[str] = set()
+    current_out: str | None = None
+    for rel, src in bundle_entries:
+        if rel in WINDOWS_PAYLOAD[1:]:
+            rel_dest = f"licenses/{rel}"
+        else:
+            rel_dest = rel
+        parent_rel = Path(rel_dest).parent.as_posix()
+        win_parent = parent_rel.replace("/", "\\")
+        target_dir = "$INSTDIR" if parent_rel == "." else f"$INSTDIR\\{win_parent}"
+        if target_dir != current_out:
+            install_lines.append(f'  SetOutPath "{target_dir}"')
+            current_out = target_dir
+        dest_name = Path(rel_dest).name
+        install_lines.append(f'  File "/oname={dest_name}" "{src}"')
+        uninstall_files.append(f'  Delete "{target_dir}\\{dest_name}"')
+        if parent_rel != ".":
+            parts = parent_rel.split("/")
+            for depth in range(1, len(parts) + 1):
+                uninstall_dirs.add("\\".join(parts[:depth]))
+    if current_out != "$INSTDIR":
+        install_lines.append('  SetOutPath "$INSTDIR"')
+    uninstall_dir_lines = [
+        f'  RMDir "$INSTDIR\\{directory}"'
+        for directory in sorted(uninstall_dirs, key=lambda item: (-item.count("\\"), item))
+    ]
+    install_block = "\n".join(install_lines)
+    uninstall_block = "\n".join(uninstall_files + uninstall_dir_lines)
 
     nsi_script = f"""Unicode true
 ManifestDPIAware true
@@ -815,16 +864,10 @@ InstallDirRegKey HKCU "${{INSTALL_REG_KEY}}" ""
 
 !insertmacro MUI_LANGUAGE "SimpChinese"
 !insertmacro MUI_LANGUAGE "English"
-!insertmacro MUI_LANGUAGE "PortugueseBR"
 
 Section "Install"
   nsExec::ExecToLog 'taskkill /F /IM "${{MAIN_EXE}}"'
-  SetOutPath "$INSTDIR"
-  File "/oname=${{MAIN_EXE}}" "{exe_abs}"
-  SetOutPath "$INSTDIR\\licenses"
-  File "{lic_abs}"
-  File "{third_abs}"
-  SetOutPath "$INSTDIR"
+{install_block}
 
   WriteRegStr HKCU "${{INSTALL_REG_KEY}}" "" "$INSTDIR"
   WriteUninstaller "$INSTDIR\\uninstall.exe"
@@ -846,10 +889,7 @@ Section "Uninstall"
   nsExec::ExecToLog 'taskkill /F /IM "${{MAIN_EXE}}"'
   Delete "$SMPROGRAMS\\${{PRODUCT_NAME}}.lnk"
   Delete "$DESKTOP\\${{PRODUCT_NAME}}.lnk"
-  Delete "$INSTDIR\\licenses\\LICENSE"
-  Delete "$INSTDIR\\licenses\\THIRD-PARTY-LICENSES.md"
-  RMDir "$INSTDIR\\licenses"
-  Delete "$INSTDIR\\${{MAIN_EXE}}"
+{uninstall_block}
   Delete "$INSTDIR\\uninstall.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${{UNINST_KEY}}"
@@ -862,16 +902,27 @@ SectionEnd
         run(f"Building Windows NSIS installer ({out_setup.name})", [makensis, "-V2", str(nsi_path)])
 
 
-def _existing_windows_zip_matches(artifact: Path, sig: Path, exe: Path, public_key: str) -> bool:
+def _existing_windows_zip_matches(
+    artifact: Path,
+    sig: Path,
+    entries: list[tuple[str, Path]],
+    public_key: str,
+) -> bool:
     if not (artifact.is_file() and sig.is_file()):
         return False
     try:
         verify_signature(artifact, sig, public_key)
         with zipfile.ZipFile(artifact, "r") as zf:
-            info = zf.getinfo(WINDOWS_PAYLOAD[0])
-            if info.file_size != exe.stat().st_size:
+            expected_names = sorted(name for name, _ in entries)
+            if sorted(zf.namelist()) != expected_names:
                 return False
-            return zf.read(WINDOWS_PAYLOAD[0]) == exe.read_bytes()
+            for name, src in entries:
+                info = zf.getinfo(name)
+                if info.file_size != src.stat().st_size:
+                    return False
+                if zf.read(name) != src.read_bytes():
+                    return False
+            return True
     except Exception:
         return False
 
@@ -897,13 +948,13 @@ def build_windows(
     out.mkdir(parents=True, exist_ok=True)
     artifact = out / f"cursor-byok-{version}{ARTIFACT_SUFFIXES['windows-x86_64']}"
     sig_path = artifact.with_name(artifact.name + ".sig")
-    if _existing_windows_zip_matches(artifact, sig_path, exe, updater_public_key()):
+    entries = _windows_bundle_entries(exe)
+    if _existing_windows_zip_matches(artifact, sig_path, entries, updater_public_key()):
         print(f"keeping existing signed {artifact.name}")
     else:
         with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
-            archive.write(exe, WINDOWS_PAYLOAD[0])
-            for name in WINDOWS_PAYLOAD[1:]:
-                archive.write(ROOT / name, name)
+            for arcname, src in entries:
+                archive.write(src, arcname)
         print(f"packaged {artifact.name}")
         signature = sign_artifact(artifact, key.expanduser().resolve(), version)
         if not signature.is_file():

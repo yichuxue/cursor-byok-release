@@ -1,21 +1,16 @@
 mod background;
 mod client;
-mod commit;
 mod credentials;
-mod diagnostics;
 mod export;
 mod external_api;
 mod gemini;
 mod limits;
 mod model_test;
-mod models;
 mod pricing;
-mod recording;
-mod storage;
 
 use std::{
     path::Path,
-    sync::Arc,
+    sync::{Arc, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -27,10 +22,10 @@ use nsh_core::{
     single_instance::SecondInstance,
 };
 use nsh_engine::{EngineConfig, Environment};
-use nsh_testing::{DirectoryAssets, Headless};
+use nsh_testing::{DirectoryAssets, Headless, Screen};
 use tempfile::TempDir;
 
-use crate::{DataDirectory, DesktopBuild};
+use crate::{DataDirectory, DesktopBuild, Runtime};
 
 #[test]
 fn only_a_known_release_build_selects_the_installed_database() {
@@ -188,6 +183,14 @@ fn launch(directory: &TempDir) -> Result<Headless, String> {
     launch_in(directory, EngineContext::default())
 }
 
+fn launch_desktop(directory: &TempDir) -> Result<(Headless, Arc<Runtime>), String> {
+    let context = EngineContext::default().with(OnceLock::<Arc<Runtime>>::new());
+    let slot = context.get::<OnceLock<Arc<Runtime>>>().unwrap();
+    let mut app = launch_in(directory, context)?;
+    app.wait_for("cursor-toggle")?;
+    Ok((app, slot.get().unwrap().clone()))
+}
+
 fn launch_in(directory: &TempDir, context: EngineContext) -> Result<Headless, String> {
     Headless::start(entry_config(directory, context)?).map_err(|error| error.to_string())
 }
@@ -237,7 +240,7 @@ fn wait_for_quit(app: &mut Headless) -> Result<(), String> {
 
 fn save_model(app: &mut Headless, url: &str) -> Result<(), String> {
     save_models(app, url, &["local-chat"])?;
-    app.wait_for("Set as default")
+    app.wait_for("Default model")
 }
 
 fn save_models(app: &mut Headless, url: &str, models: &[&str]) -> Result<(), String> {
@@ -256,12 +259,78 @@ fn save_models(app: &mut Headless, url: &str, models: &[&str]) -> Result<(), Str
     app.press("models-save")
 }
 
-fn open_test_confirmation(app: &mut Headless, url: &str) -> Result<(), String> {
-    save_model(app, url)?;
-    app.press("Set as default")?;
-    app.wait_for("Default model")?;
-    app.press("nav-settings")?;
-    app.press("settings-test")
+fn is_passed_badge(text: &str) -> bool {
+    text == "Passed"
+        || text
+            .strip_suffix("ms")
+            .map(str::trim)
+            .is_some_and(|n| !n.is_empty() && n.chars().all(|c| c.is_ascii_digit()))
+        || text
+            .strip_suffix('s')
+            .map(str::trim)
+            .and_then(|n| n.parse::<f64>().ok())
+            .is_some_and(|v| v.is_finite() && v > 0.0)
+}
+
+fn badge_shows_text(screen: &Screen, model_id: &str, expected: &str) -> bool {
+    let status = format!("models-test-status-{model_id}");
+    screen.matches(&format!("id:{status} >> text:{expected}")) == Ok(true)
+        || screen
+            .accessibility(Some(&status))
+            .ok()
+            .flatten()
+            .is_some_and(|node| node.name == expected)
+}
+
+fn badge_shows_passed(screen: &Screen, model_id: &str) -> bool {
+    let status = format!("models-test-status-{model_id}");
+    screen.matches(&format!(
+        "id:{status} >> text:/^(\\d+(\\.\\d+)?\\s*(ms|s)|Passed)$/"
+    )) == Ok(true)
+        || screen
+            .accessibility(Some(&status))
+            .ok()
+            .flatten()
+            .is_some_and(|node| is_passed_badge(&node.name))
+}
+
+fn wait_for_test_passed(app: &mut Headless, model_id: &str) -> Result<(), String> {
+    let status = format!("models-test-status-{model_id}");
+    let button = format!("models-test-{model_id}");
+    app.wait_until(
+        &format!("model test passed for {model_id}"),
+        Duration::from_secs(5),
+        |screen| {
+            screen.enabled(&button) == Ok(true)
+                && screen.press_target(&status).ok().flatten().is_some()
+                && badge_shows_passed(screen, model_id)
+        },
+    )
+}
+
+fn wait_for_test_failed(app: &mut Headless, model_id: &str) -> Result<(), String> {
+    let button = format!("models-test-{model_id}");
+    app.wait_until(
+        &format!("model test failed for {model_id}"),
+        Duration::from_secs(5),
+        |screen| {
+            screen.enabled(&button) == Ok(true) && badge_shows_text(screen, model_id, "Failed")
+        },
+    )
+}
+
+fn wait_for_test_cancelled(app: &mut Headless, model_id: &str) -> Result<(), String> {
+    let status = format!("models-test-status-{model_id}");
+    let button = format!("models-test-{model_id}");
+    app.wait_until(
+        &format!("model test canceled for {model_id}"),
+        Duration::from_secs(5),
+        |screen| {
+            screen.enabled(&button) == Ok(true)
+                && screen.press_target(&status).ok().flatten().is_some()
+                && badge_shows_text(screen, model_id, "Canceled")
+        },
+    )
 }
 
 #[test]
@@ -285,31 +354,29 @@ fn an_unreadable_database_blocks_startup_without_substituting_an_empty_one() -> 
 }
 
 #[test]
-fn row_test_sends_once_without_selecting_a_default() -> Result<(), String> {
+fn row_test_sends_once_and_auto_selects_default() -> Result<(), String> {
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, mut requests) = server.block_on(super::provider(false));
-    let mut app = launch(&directory)?;
+    let (mut app, runtime) = launch_desktop(&directory)?;
     save_model(&mut app, &url)?;
-    app.wait_for("models-no-default")?;
-    app.press("Test local-chat")?;
-    app.press("models-cancel-test")?;
-    app.press("Test local-chat")?;
+    let model = server.block_on(runtime.snapshot())?.models.remove(0);
+    assert!(model.is_default);
     assert!(requests.is_empty());
-    app.press("models-send")?;
-    app.wait_for("Test passed")?;
+    app.press("Test local-chat")?;
+    wait_for_test_passed(&mut app, &model.id)?;
     assert_eq!(requests.try_recv(), Ok(()));
-    app.wait_for("models-no-default")?;
-    app.press("Model test history")?;
-    app.wait_for("calls-scope")?;
+    app.press(&format!("models-test-status-{}", model.id))?;
+    app.wait_for("model-test-dialog")?;
+    app.wait_for("request-call-history")?;
+    app.press("request-call-history")?;
+    app.wait_for_gone("model-test-dialog", Duration::from_secs(5))?;
     app.wait_for("calls-list")?;
     assert!(app.shows("local-chat"));
     assert!(app.shows("Model test"));
     assert!(app.shows("Completed"));
     assert!(!app.screen().matches("call-attempts-list")?);
     assert!(requests.is_empty());
-    app.press("nav-settings")?;
-    app.wait_for("settings-models")?;
     quit(app)?;
     assert!(requests.is_empty());
     Ok(())
@@ -372,7 +439,7 @@ fn a_second_instance_and_tray_click_reopen_only_one_window() -> Result<(), Strin
         app.press("nav-settings")?;
         control.dispatch_event(ROOT_ID, event, payload);
         assert!(app.settle());
-        app.wait_for("settings-models")?;
+        app.wait_for("cursor-proxy-card")?;
         assert_eq!(app.window_ids()?, ["main"]);
     }
     quit(app)
@@ -446,13 +513,15 @@ fn desktop_entry_saves_tests_and_reopens_the_same_database() -> Result<(), Strin
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, mut requests) = server.block_on(super::provider(false));
-    let mut app = launch(&directory)?;
-    open_test_confirmation(&mut app, &url)?;
+    let (mut app, runtime) = launch_desktop(&directory)?;
+    save_model(&mut app, &url)?;
+    let model_id = server.block_on(runtime.snapshot())?.models.remove(0).id;
     assert!(requests.is_empty());
-    app.press("settings-send")?;
-    app.wait_for("Test passed")?;
+    app.press("Test local-chat")?;
+    wait_for_test_passed(&mut app, &model_id)?;
     assert_eq!(requests.try_recv(), Ok(()));
     quit(app)?;
+    drop(runtime);
 
     assert!(directory.path().join("gateway/cursor-byok.db").is_file());
     let mut reopened = launch(&directory)?;
@@ -477,8 +546,8 @@ fn desktop_entry_saves_tests_and_reopens_the_same_database() -> Result<(), Strin
     reopened.wait_for("text:Model specified for the test")?;
     reopened.press("call-details-close")?;
     reopened.wait_for_gone("call-details-dialog", Duration::from_secs(5))?;
-    reopened.press("nav-settings")?;
-    reopened.wait_for("settings-test")?;
+    reopened.press("nav-models")?;
+    reopened.wait_for("Default model")?;
     quit(reopened)?;
     assert!(requests.is_empty());
     Ok(())
@@ -489,10 +558,11 @@ fn cancellation_from_a_reopened_window_survives_restart() -> Result<(), String> 
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, mut requests) = server.block_on(super::provider(true));
-    let mut app = launch(&directory)?;
-    open_test_confirmation(&mut app, &url)?;
+    let (mut app, runtime) = launch_desktop(&directory)?;
+    save_model(&mut app, &url)?;
+    let model_id = server.block_on(runtime.snapshot())?.models.remove(0).id;
     assert!(requests.is_empty());
-    app.press("settings-send")?;
+    app.press("Test local-chat")?;
     server.block_on(async {
         tokio::time::timeout(Duration::from_secs(5), requests.recv())
             .await
@@ -506,13 +576,14 @@ fn cancellation_from_a_reopened_window_survives_restart() -> Result<(), String> 
     app.wait_for("overview-view-calls")?;
     app.press("overview-view-calls")?;
     app.wait_for("In progress")?;
-    app.press("nav-settings")?;
-    app.wait_for("settings-stop")?;
-    app.press("settings-stop")?;
-    app.wait_for("Test canceled")?;
-    app.wait_for("settings-test")?;
-    assert!(!app.screen().matches("id:settings-stop")?);
+    app.press("nav-models")?;
+    let stop = format!("models-stop-{model_id}");
+    app.wait_for(&stop)?;
+    app.press(&stop)?;
+    wait_for_test_cancelled(&mut app, &model_id)?;
+    assert!(!app.screen().matches(&format!("id:{stop}"))?);
     quit(app)?;
+    drop(runtime);
 
     let mut reopened = launch(&directory)?;
     reopened.wait_for("overview-view-calls")?;

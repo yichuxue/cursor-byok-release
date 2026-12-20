@@ -1,7 +1,5 @@
 mod calls;
-mod commit;
 mod cursor_app;
-mod diagnostics;
 mod export;
 mod external_api;
 mod limits;
@@ -9,16 +7,12 @@ mod model_test;
 mod overview;
 mod pricing;
 mod runtime;
-mod storage;
 #[cfg(test)]
 mod tests;
 
 use std::{path::PathBuf, sync::Arc};
 
 pub use calls::{CallAttempt, CallPage, CallQuery, CallRow};
-pub use commit::CommitDraft;
-use cursor_server::control::ModelTestKind;
-pub use diagnostics::{DiagnosticDialog, DiagnosticResult};
 pub use export::{CallExportDialog, CallExportResult};
 pub use external_api::ExternalApiState;
 pub use limits::ModelLimits;
@@ -27,7 +21,6 @@ use nsh_core::prelude::*;
 use overview::Usage;
 pub use pricing::{ModelPricing, ModelPricingSnapshot};
 use runtime::{DataDirectory, Runtime};
-pub use storage::{StoragePreview, StoragePreviewQuery, StoragePreviewRows, UpgradeBackup};
 
 #[derive(JsObject)]
 pub struct DesktopBuild {
@@ -183,6 +176,12 @@ pub struct ChannelRow {
 }
 
 #[derive(JsObject)]
+pub struct ModelContextHint {
+    pub model: String,
+    pub context_window_tokens: i64,
+}
+
+#[derive(JsObject)]
 pub struct ModelRow {
     pub id: String,
     pub channel_id: String,
@@ -191,8 +190,8 @@ pub struct ModelRow {
     pub protocol: String,
     pub origin: String,
     pub test_version: String,
+    pub context_window_tokens: Option<i32>,
     pub is_default: bool,
-    pub supports_agent: bool,
 }
 
 #[derive(JsObject, Debug, PartialEq, Eq)]
@@ -232,6 +231,7 @@ pub struct Snapshot {
     pub cursor_enabled: bool,
     pub editor_inference_observed: bool,
     pub editor_unsupported_mode: bool,
+    pub default_context_window: String,
     pub cursor_proxy: CursorProxyState,
     pub external_api: ExternalApiState,
     pub channels: Vec<ChannelRow>,
@@ -271,11 +271,20 @@ impl Gateway {
         let home = std::env::var_os("HOME").map(PathBuf::from);
         let data_dir = build.data_directory(nsh_core::data_dir(), home);
         let version = build.version.unwrap_or_else(|| "0.0.0".into());
+        #[cfg(not(test))]
         let runtime = Arc::new(Runtime::new(data_dir, version));
         #[cfg(test)]
-        if let Some(slot) = engine_context::<std::sync::OnceLock<Arc<Runtime>>>() {
-            let _ = slot.set(runtime.clone());
-        }
+        let runtime = {
+            let mut runtime = Runtime::new(data_dir, version);
+            if let Some(credentials) = engine_context::<cursor_server::store::Credentials>() {
+                runtime = runtime.with_credentials((*credentials).clone());
+            }
+            let runtime = Arc::new(runtime);
+            if let Some(slot) = engine_context::<std::sync::OnceLock<Arc<Runtime>>>() {
+                let _ = slot.set(runtime.clone());
+            }
+            runtime
+        };
         Self { runtime }
     }
 
@@ -358,26 +367,6 @@ impl Gateway {
         .await
     }
 
-    #[doc = "Reads the saved Git commit message settings."]
-    pub async fn commit_settings(this: Instance<Self>) -> Result<CommitDraft, String> {
-        run(
-            this,
-            |runtime| async move { runtime.commit_settings().await },
-        )
-        .await
-    }
-
-    #[doc = "Validates and saves Git commit message settings. An empty prompt uses the built-in prompt."]
-    pub async fn set_commit_settings(
-        this: Instance<Self>,
-        draft: CommitDraft,
-    ) -> Result<(), String> {
-        run(this, |runtime| async move {
-            runtime.set_commit_settings(draft).await
-        })
-        .await
-    }
-
     #[doc = "Reads a filtered page of call metadata. Call bodies and credentials are not returned."]
     pub async fn call_page(this: Instance<Self>, query: CallQuery) -> Result<CallPage, String> {
         run(
@@ -427,86 +416,6 @@ impl Gateway {
         Ok(())
     }
 
-    #[doc = "Saves a local diagnostic report through a native save dialog. Canceling the dialog does not save a report."]
-    pub async fn save_diagnostics(
-        this: Instance<Self>,
-        dialog: DiagnosticDialog,
-    ) -> Result<DiagnosticResult, String> {
-        let reporting = this.with(|gateway| gateway.runtime.start_diagnostics())?;
-        let path = nsh_core::element::pick_save_path(
-            nsh_core::file_dialog::SaveDialog::new()
-                .file_name("cursor-byok-diagnostics.json")
-                .filter(nsh_core::file_dialog::FileFilter::new("JSON", ["json"]))
-                .title(dialog.title)
-                .button_label(dialog.save_label),
-        );
-        let Some((path, reporting)) = reporting.save_dialog_path(path).await? else {
-            return Ok(DiagnosticResult::cancelled());
-        };
-        run(this, move |runtime| async move {
-            runtime.save_diagnostics_to(path, reporting).await
-        })
-        .await
-    }
-
-    #[doc = "Cancels the active diagnostic report operation. It is a no-op when none is running."]
-    pub async fn cancel_diagnostics(this: Instance<Self>) -> Result<(), String> {
-        this.with(|gateway| gateway.runtime.cancel_diagnostics());
-        Ok(())
-    }
-
-    #[doc = "Returns whether detailed content recording is currently enabled."]
-    pub async fn detailed_logging(this: Instance<Self>) -> Result<bool, String> {
-        run(
-            this,
-            |runtime| async move { runtime.detailed_logging().await },
-        )
-        .await
-    }
-
-    #[doc = "Disables detailed content recording. It does not delete content recorded earlier."]
-    pub async fn disable_detailed_logging(this: Instance<Self>) -> Result<(), String> {
-        run(this, |runtime| async move {
-            runtime.disable_detailed_logging().await
-        })
-        .await
-    }
-
-    #[doc = "Lists available local database upgrade backups. This does not restore a backup."]
-    pub async fn upgrade_backups(this: Instance<Self>) -> Result<Vec<UpgradeBackup>, String> {
-        run(
-            this,
-            |runtime| async move { runtime.upgrade_backups().await },
-        )
-        .await
-    }
-
-    #[doc = "Starts a cancellable storage cleanup preview and returns its result asynchronously."]
-    pub fn storage_preview(
-        this: Instance<Self>,
-        query: StoragePreviewQuery,
-    ) -> Result<Later<Option<StoragePreview>>, String> {
-        let reading = this.with(|gateway| gateway.runtime.start_storage_preview())?;
-        Ok(Later::new(run(this, move |runtime| async move {
-            runtime.preview_storage(query, reading).await
-        })))
-    }
-
-    #[doc = "Cancels the current storage cleanup preview. It does not delete stored data."]
-    pub fn cancel_storage_preview(&self) -> Later<()> {
-        self.runtime.cancel_storage_preview();
-        Later::new(async { Ok::<(), String>(()) })
-    }
-
-    #[doc = "Clears statistics before the confirmed preview ID. Returns false if that preview cannot be applied."]
-    pub async fn clear_statistics(this: Instance<Self>, id: String) -> Result<bool, String> {
-        run(
-            this,
-            |runtime| async move { runtime.clear_statistics(id).await },
-        )
-        .await
-    }
-
     #[doc = "Starts a usage overview query for the time range and model IDs, keyed by a monotonically increasing request ID."]
     pub fn overview(
         this: Instance<Self>,
@@ -530,6 +439,18 @@ impl Gateway {
         Later::new(async move { result })
     }
 
+    #[doc = "Reads the saved API key for one channel on demand for the channel editor form."]
+    pub async fn channel_api_key(
+        this: Instance<Self>,
+        id: String,
+    ) -> Result<Option<String>, String> {
+        run(
+            this,
+            |runtime| async move { runtime.channel_api_key(id).await },
+        )
+        .await
+    }
+
     #[doc = "Queries the draft destination for model IDs and declared capabilities without testing models or saving limits. Limited to 20 seconds."]
     pub async fn discover_channel(
         this: Instance<Self>,
@@ -541,38 +462,28 @@ impl Gateway {
         .await
     }
 
-    #[doc = "Saves a channel and the selected models from the supplied draft. The API key is sent to native code and is not returned."]
+    #[doc = "Saves a channel draft, its selected models, and optional discovered context windows. Saved keys are excluded from snapshots and read on demand via channel_api_key."]
     pub async fn save_channel(
         this: Instance<Self>,
         draft: ChannelDraft,
         models: Vec<String>,
+        declared_contexts: Vec<ModelContextHint>,
     ) -> Result<(), String> {
         run(this, |runtime| async move {
-            runtime.save_channel(draft, models).await
+            runtime
+                .save_channel_with_contexts(draft, models, declared_contexts)
+                .await
         })
         .await
     }
 
-    #[doc = "Enables or disables the models identified by their stable IDs."]
-    pub async fn set_models_enabled(
+    #[doc = "Updates the global default context window preset used for models without a custom override."]
+    pub async fn set_default_context_window(
         this: Instance<Self>,
-        ids: Vec<String>,
-        enabled: bool,
+        preset: String,
     ) -> Result<(), String> {
         run(this, |runtime| async move {
-            runtime.set_models_enabled(&ids, enabled).await
-        })
-        .await
-    }
-
-    #[doc = "Reorders models using the supplied previous order; stale or incomplete order data is rejected."]
-    pub async fn reorder_models(
-        this: Instance<Self>,
-        previous: Vec<String>,
-        ordered: Vec<String>,
-    ) -> Result<(), String> {
-        run(this, |runtime| async move {
-            runtime.reorder_models(previous, ordered).await
+            runtime.set_default_context_window(preset).await
         })
         .await
     }
@@ -580,11 +491,6 @@ impl Gateway {
     #[doc = "Selects a model by its stable ID as the default for new calls."]
     pub async fn set_default(this: Instance<Self>, id: String) -> Result<(), String> {
         run(this, |runtime| async move { runtime.set_default(id).await }).await
-    }
-
-    #[doc = "Clears the default model. Callers must select a model explicitly where no default is allowed."]
-    pub async fn clear_default(this: Instance<Self>) -> Result<(), String> {
-        run(this, |runtime| async move { runtime.clear_default().await }).await
     }
 
     #[doc = "Reads the configured global token prices. Prices are rates, not a provider billing statement."]
@@ -672,28 +578,20 @@ impl Gateway {
         .await
     }
 
-    #[doc = "Runs a confirmed text or tool test. The model ID must be stable; require_default controls whether it must be default."]
+    #[doc = "Runs a text test for the model identified by its stable ID."]
     pub async fn test_model(
         this: Instance<Self>,
         model: ModelRow,
-        require_default: bool,
-        kind: String,
     ) -> Result<ModelTestReceipt, String> {
-        let kind = match kind.as_str() {
-            "text" => ModelTestKind::Text,
-            "tool" => ModelTestKind::Tool,
-            "image" => ModelTestKind::Image,
-            _ => return Err("invalid model test kind".into()),
-        };
-        run(this, |runtime| {
-            runtime.test_model_kind(&model, require_default, kind)
-        })
-        .await
+        run(this, |runtime| runtime.test_model(&model)).await
     }
 
-    #[doc = "Cancels the active model test. It is a no-op when no test is running."]
-    pub async fn cancel_test(this: Instance<Self>) -> Result<(), String> {
-        this.with(|gateway| gateway.runtime.cancel_test());
+    #[doc = "Cancels one active model test by model ID, or all active model tests when omitted. It is a no-op when no matching test is running."]
+    pub async fn cancel_test(this: Instance<Self>, model_id: Option<String>) -> Result<(), String> {
+        this.with(|gateway| match model_id.as_deref().map(str::trim) {
+            Some(id) if !id.is_empty() => gateway.runtime.cancel_model_test(id),
+            _ => gateway.runtime.cancel_test(),
+        });
         Ok(())
     }
 

@@ -1,10 +1,11 @@
 import type { CallAttempt, CallRow, Gateway } from "cursor-byok/native";
-import { computed, Image, type JSX, resource, type Resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
+import { cleanup, computed, effect, Image, type JSX, resource, type Resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import downIcon from "../../assets/mdi/chevron-down.svg";
 import rightIcon from "../../assets/mdi/chevron-right.svg";
 import { scrollbar } from "../ui/Scrollbar";
+import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 import { count, elapsed, sendPhase, statusLabel, time, trimCallSearch } from "./CallFormat";
 import { protocols } from "./ModelProtocol";
 import { callCost } from "./UsageFormat";
@@ -67,9 +68,9 @@ function AttemptSection(props: {
   const label = () => [t("log.attemptNumber", { number: String(props.number) }), props.title, props.estimate].filter(Boolean).join(" · ");
   return (
     <View ref={view => { details = view; }} class="gap-1">
-      <Button testID={`attempt-${props.number}-${props.section}`} expanded={expanded()} accessibilityLabel={label()}
+      <Button testID={`attempt-${props.number}-${props.section}`} style={{ userSelect: "none" }} expanded={expanded()} accessibilityLabel={label()}
         onPress={() => { expanded.set(!expanded()); if (expanded()) details.reveal({ vertical: "nearest", animated: false }); }}
-        class="h-6 flex-row items-center gap-1 rounded-md bg-muted/50 px-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
+        class="h-6 cursor-pointer flex-row items-center gap-1 rounded-md bg-muted/50 px-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
         <Image src={expanded() ? downIcon : rightIcon} class="size-3.5 shrink-0" style={{ tintColor: token("muted-foreground") }} />
         <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{props.title}</Text>
         <If when={props.estimate}>
@@ -173,7 +174,7 @@ function Attempt(props: { attempt: CallAttempt }) {
     ];
   });
   return (
-    <View testID={`call-attempt-${props.attempt.number}`} class="gap-1 rounded-lg border border-border p-2.5">
+    <View testID={`call-attempt-${props.attempt.number}`} selectable class="gap-1 rounded-lg border border-border p-2.5">
       <View class="flex-row items-center gap-2">
         <Text class="min-w-0 flex-1 text-xs font-semibold text-foreground">{title()}</Text>
         <Text testID={`attempt-${props.attempt.number}-status`} class="text-xs text-muted-foreground">{statusLabel(props.attempt.status)}</Text>
@@ -243,10 +244,24 @@ export function RequestAttempts(props: { callId: string; query: Gateway["callAtt
 
 function AttemptList(props: { result: Resource<CallAttempt[]>; official?: boolean }) {
   const result = props.result;
+  const toast = useToast();
+  effect(() => {
+    if (result.state() === "errored") {
+      toast.show({
+        id: "call-attempts-error",
+        testID: "call-attempts-error",
+        tone: "error",
+        message: () => t("log.attemptsFailed"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    } else {
+      toast.clear("call-attempts-error");
+    }
+  });
+  cleanup(() => toast.clear("call-attempts-error"));
   return (
     <If when={result.state() !== "errored"} else={
       <View class="items-start gap-2 py-2">
-        <Text testID="call-attempts-error" role="alert" class="text-xs text-destructive">{t("log.attemptsFailed")}</Text>
         <Button testID="call-attempts-retry" onPress={result.refetch}
           class="rounded-lg border border-border px-3 py-1.5 hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
           <Text class="text-xs text-foreground">{t("nav.retry")}</Text>

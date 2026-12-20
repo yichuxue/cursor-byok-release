@@ -38,7 +38,7 @@ use cursor_server::{
     },
     network::NetworkClients,
     provider::{FinishReason, ModelEvent, ProviderRouter},
-    store::{Credentials, ExternalApiSettings, Store},
+    store::{ExternalApiSettings, Store},
 };
 use futures_util::StreamExt;
 use serde_json::{json, Value};
@@ -91,19 +91,9 @@ async fn setup() -> (
 #[tokio::test]
 async fn management_settings_enable_the_external_route_without_restart() {
     let directory = tempfile::tempdir().unwrap();
-    let credentials_dir = fixtures::credentials::path(directory.path());
-    let mut builder = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
-    builder.recursive(true).create(&credentials_dir).unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::provision(credentials_dir),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     gateway
         .control()
         .create_models(&[model_input()])
@@ -1189,18 +1179,23 @@ async fn native_fixture_with_error(
 #[tokio::test]
 async fn external_streams_pin_destinations_but_recheck_revocation_before_sending() {
     let mut fixture = native_fixture().await;
-    let channel = |id: Option<String>, path: &str| ChannelInput {
+    let channel = |id: Option<String>, name: &str, path: &str, api_key: &str| ChannelInput {
         id,
-        name: "source".into(),
+        name: name.into(),
         protocol: ProviderType::OpenAiChat,
         base_url: format!("http://127.0.0.1:{}/{path}/v1", fixture.port),
         use_full_url: false,
-        api_key: "upstream".into(),
+        api_key: api_key.into(),
     };
     let selected = ["bound".into()];
     fixture
         .control
-        .save_channel_draft(channel(None, "first"), &selected, "")
+        .save_channel_draft(
+            channel(None, "source", "first", "upstream"),
+            &selected,
+            "",
+            &std::collections::BTreeMap::new(),
+        )
         .await
         .unwrap();
     let source = fixture
@@ -1212,8 +1207,8 @@ async fn external_streams_pin_destinations_but_recheck_revocation_before_sending
         .into_iter()
         .find(|channel| channel.name == "source")
         .unwrap();
-    let request = || {
-        let body = json!({"model":"source/bound", "stream":true, "input":"hi"});
+    let request = |public_model: &str| {
+        let body = json!({"model": public_model, "stream": true, "input": "hi"});
         let request = Request::post("/byok/v1/responses")
             .header(header::CONTENT_TYPE, "application/json")
             .header(header::AUTHORIZATION, TEST_BEARER)
@@ -1225,18 +1220,6 @@ async fn external_streams_pin_destinations_but_recheck_revocation_before_sending
         let bytes = to_bytes(response.into_body(), 1024 * 1024).await.unwrap();
         String::from_utf8(bytes.to_vec()).unwrap()
     };
-    let pending = request().await.unwrap();
-    let updated = || channel(Some(source.id.clone()), "second");
-    fixture
-        .control
-        .save_channel_draft(updated(), &selected, &source.revision)
-        .await
-        .unwrap();
-    assert!(fixture.requests.is_empty());
-    assert!(read(pending).await.contains("response.completed"));
-    assert!(read(request().await.unwrap())
-        .await
-        .contains("response.completed"));
     let channel_revision = |control: &cursor_server::control::ControlService, id: String| {
         let control = control.clone();
         async move {
@@ -1251,18 +1234,71 @@ async fn external_streams_pin_destinations_but_recheck_revocation_before_sending
                 .revision
         }
     };
-    let revoked = request().await.unwrap();
+
+    // Non-revoking metadata update keeps a pending stream pinned to its grant and destination.
+    let pending = request("source/bound").await.unwrap();
+    fixture
+        .control
+        .save_channel_draft(
+            channel(Some(source.id.clone()), "renamed", "first", ""),
+            &selected,
+            &source.revision,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    assert!(fixture.requests.is_empty());
+    assert!(read(pending).await.contains("response.completed"));
+
+    // Changing destination and rotating the grant revokes a pending stream before sending.
+    let retired = request("renamed/bound").await.unwrap();
+    let renamed_revision = channel_revision(&fixture.control, source.id.clone()).await;
+    let updated = || channel(Some(source.id.clone()), "source", "second", "upstream");
+    fixture
+        .control
+        .save_channel_draft(
+            updated(),
+            &selected,
+            &renamed_revision,
+            &std::collections::BTreeMap::new(),
+        )
+        .await
+        .unwrap();
+    let retired_error = read(retired).await;
+    assert!(
+        retired_error.contains("event: error") && !retired_error.contains("response.completed"),
+        "{retired_error}"
+    );
+    assert!(read(request("source/bound").await.unwrap())
+        .await
+        .contains("response.completed"));
+
+    // Unselecting and re-selecting the model bumps selection_generation and revokes pending streams.
+    let revoked = request("source/bound").await.unwrap();
     let active_revision = channel_revision(&fixture.control, source.id.clone()).await;
     fixture
         .control
-        .save_channel_draft(updated(), &[], &active_revision)
+        .save_channel_draft(
+            updated(),
+            &[],
+            &active_revision,
+            &std::collections::BTreeMap::new(),
+        )
         .await
         .unwrap();
-    assert_eq!(request().await.unwrap().status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        request("source/bound").await.unwrap().status(),
+        StatusCode::NOT_FOUND
+    );
     let disabled_revision = channel_revision(&fixture.control, source.id.clone()).await;
     fixture
         .control
-        .save_channel_draft(updated(), &selected, &disabled_revision)
+        .save_channel_draft(
+            updated(),
+            &selected,
+            &disabled_revision,
+            &std::collections::BTreeMap::new(),
+        )
         .await
         .unwrap();
     let error = read(revoked).await;
@@ -1271,7 +1307,7 @@ async fn external_streams_pin_destinations_but_recheck_revocation_before_sending
         "{error}"
     );
     let calls = fixture.store.llm_calls(10).await.unwrap();
-    assert_eq!(calls.len(), 3);
+    assert_eq!(calls.len(), 4);
     let origin = format!("http://127.0.0.1:{}", fixture.port);
     assert!(calls
         .iter()
@@ -1289,9 +1325,12 @@ async fn external_streams_pin_destinations_but_recheck_revocation_before_sending
         assert_eq!(body["model"], "bound");
     }
     assert!(fixture.requests.is_empty());
-    let failed = calls.iter().find(|call| call.status == "error").unwrap();
-    assert_eq!(failed.send_state, SendState::FailedBeforeSend);
-    assert!(failed.request_started_at_ms.is_none());
+    let failed: Vec<_> = calls.iter().filter(|call| call.status == "error").collect();
+    assert_eq!(failed.len(), 2);
+    assert!(failed
+        .iter()
+        .all(|call| call.send_state == SendState::FailedBeforeSend
+            && call.request_started_at_ms.is_none()));
 }
 
 #[tokio::test]

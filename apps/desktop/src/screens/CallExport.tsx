@@ -1,9 +1,9 @@
 import type { CallQuery, Gateway } from "cursor-byok/native";
-import { Image, Scroll, Text, token, View } from "nsh";
+import { cleanup, effect, Text } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
-import closeIcon from "../../assets/mdi/close.svg";
 import { createOperation } from "../ui/Operation";
+import { DEFAULT_TOAST_TIMEOUT, type ToastController } from "../ui/Toast";
 import { count } from "./CallFormat";
 
 export function createCallExport(gateway: Pick<Gateway, "exportCalls" | "cancelExport">) {
@@ -40,23 +40,26 @@ export function CallExportButton(props: { state: CallExportState; query: () => C
           <Text class="text-xs text-muted-foreground">{t("log.exportLimits")}</Text>
         </Tooltip>
       }
-      class="h-8 shrink-0 justify-center rounded-lg border border-border bg-card px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+      class="h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border bg-card px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
       <Text class="text-xs font-medium text-foreground">{t("log.export")}</Text>
     </Button>
   );
 }
 
-export function CallExportStatus(props: { state: CallExportState }) {
-  const failed = () => props.state.status() === "failed" || props.state.cancelFailed();
-  const truncated = () => props.state.status() === "completed" && props.state.result()?.truncated;
+const EXPORT_TOAST_ID = "calls-export";
+
+export function bindCallExportToast(state: CallExportState, toast: ToastController) {
+  const failed = () => state.status() === "failed" || state.cancelFailed();
+  const truncated = () => state.status() === "completed" && !!state.result()?.truncated;
   const message = () => {
-    if (props.state.cancelFailed()) return t("log.exportCancelFailed");
-    switch (props.state.status()) {
-      case "running": return t(props.state.cancelling() ? "log.exportStopping" : "log.exportRunning");
+    if (state.cancelFailed()) return t("log.exportCancelFailed");
+    switch (state.status()) {
+      case "running": return t(state.cancelling() ? "log.exportStopping" : "log.exportRunning");
       case "cancelled": return t("log.exportCancelled");
       case "failed": return t("log.exportFailed");
       case "completed": {
-        const result = props.state.result()!;
+        const result = state.result();
+        if (!result) return "";
         if (result.truncated && !result.exportedCalls) {
           return t("log.exportEmptyPartial", { total: count(result.totalCalls), file: result.fileName });
         }
@@ -68,40 +71,44 @@ export function CallExportStatus(props: { state: CallExportState }) {
       default: return "";
     }
   };
-  return (
-    <If when={props.state.status() !== "idle"}>
-      <View class="shrink-0 flex-row items-center gap-2 rounded-lg border border-border bg-card px-3 py-2">
-        <View class="min-w-0 flex-1 gap-1">
-          <Text testID="calls-export-status" role={failed() || truncated() ? "alert" : undefined}
-            accessibilityLiveRegion="polite" class={failed() ? "text-xs text-destructive" : "text-xs text-foreground"}>
-            {message()}
-          </Text>
-          <If when={truncated() ? props.state.result() : undefined}>
-            {result => (
-              <Scroll class="max-h-24" contentClass="pr-2">
-                <Text testID="calls-export-reasons" role="text" accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">
-                  {truncationAdvice(result().truncationReasons)}
-                </Text>
-              </Scroll>
-            )}
-          </If>
-          <If when={props.state.running()}>
-            <Text class="text-xs text-muted-foreground">{t("log.exportHint")}</Text>
-            <Text class="text-xs text-muted-foreground">{t("settings.saveDialogHint")}</Text>
-          </If>
-        </View>
-        <If when={props.state.running()} else={
-          <Button testID="calls-export-dismiss" accessibilityLabel={t("log.exportDismiss")} onPress={props.state.dismiss}
-            class="size-6 shrink-0 items-center justify-center rounded-md hover:bg-muted focus-visible:ring-2 focus-visible:ring-primary">
-            <Image src={closeIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
-          </Button>
-        }>
-          <Button testID="calls-export-cancel" disabled={props.state.cancelling()} onPress={props.state.cancel}
-            class="h-7 shrink-0 justify-center rounded-md border border-border px-2 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-            <Text class="text-xs text-foreground">{t("settings.cancel")}</Text>
-          </Button>
-        </If>
-      </View>
-    </If>
-  );
+
+  effect(() => {
+    const currentStatus = state.status();
+    const cancelFailed = state.cancelFailed();
+    const isTruncated = truncated();
+    if (currentStatus === "idle") {
+      toast.clear(EXPORT_TOAST_ID);
+      return;
+    }
+    const isRunning = currentStatus === "running";
+    const isError = currentStatus === "failed" || cancelFailed;
+    const tone = isError ? "error" : isTruncated ? "warning" : currentStatus === "completed" ? "success" : "info";
+    const persistent = isRunning || isTruncated || cancelFailed;
+    toast.show({
+      id: EXPORT_TOAST_ID,
+      testID: "calls-export-status",
+      tone,
+      role: () => (failed() || truncated() ? "alert" : undefined),
+      message,
+      description: () => {
+        const result = truncated() ? state.result() : undefined;
+        return result ? truncationAdvice(result.truncationReasons) : undefined;
+      },
+      descriptionTestID: "calls-export-reasons",
+      hints: () => state.running() ? [t("log.exportHint"), t("settings.saveDialogHint")] : [],
+      action: isRunning ? {
+        testID: "calls-export-cancel",
+        label: () => t("models.cancel"),
+        disabled: state.cancelling,
+        onPress: state.cancel,
+      } : undefined,
+      dismissible: !isRunning,
+      dismissTestID: "calls-export-dismiss",
+      dismissLabel: () => t("log.exportDismiss"),
+      onDismiss: () => state.dismiss(),
+      timeout: persistent ? null : DEFAULT_TOAST_TIMEOUT,
+    });
+  });
+
+  cleanup(() => toast.clear(EXPORT_TOAST_ID));
 }

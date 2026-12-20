@@ -125,6 +125,7 @@ impl DesktopGateway {
             config.credentials = credentials;
         }
         let mut store = Store::for_config(&config).await?;
+        store.reconcile_default_model().await?;
         store.call_changes = changes;
 
         let clients = NetworkClients::new(store.clone());
@@ -293,14 +294,9 @@ mod tests {
     use tower::ServiceExt;
 
     async fn open(directory: &tempfile::TempDir) -> DesktopGateway {
-        DesktopGateway::open_with_credentials(
-            directory.path(),
-            "test".into(),
-            Default::default(),
-            Credentials::fixture(),
-        )
-        .await
-        .unwrap()
+        DesktopGateway::open(directory.path(), "test".into(), Default::default())
+            .await
+            .unwrap()
     }
 
     #[tokio::test]
@@ -595,15 +591,9 @@ mod tests {
             }
             connection.close().await.unwrap();
 
-            let credentials = Credentials::fixture();
-            let gateway = DesktopGateway::open_with_credentials(
-                directory.path(),
-                "test".into(),
-                Default::default(),
-                credentials.clone(),
-            )
-            .await
-            .unwrap();
+            let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+                .await
+                .unwrap();
             let (channels, models) = gateway.control().channel_catalog().await.unwrap();
             assert_eq!(channels.len(), 1);
             assert!(channels[0].has_enabled_grant);
@@ -699,5 +689,54 @@ mod tests {
             .unwrap();
         assert_eq!(health.status(), StatusCode::NO_CONTENT);
         gateway.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn open_reconciles_default_model_on_startup() {
+        let directory = tempfile::tempdir().unwrap();
+        let first = open(&directory).await;
+        let models = first
+            .control()
+            .create_models(&[ModelConfigInput {
+                sort_order: 1,
+                display_name: "Startup Default".into(),
+                group_name: None,
+                model_type: ModelType::OpenAi,
+                base_url: "https://provider.invalid/v1".into(),
+                use_full_url: false,
+                api_key: "test-key".into(),
+                tooltip_data: "Startup Default".into(),
+                model_id: "gpt-startup".into(),
+                reasoning_effort: None,
+                openai_endpoint: OPENAI_CHAT_ENDPOINT.into(),
+                openai_extra_params_enabled: false,
+                openai_extra_params: serde_json::json!({}),
+                custom_headers_enabled: false,
+                custom_headers: serde_json::json!({}),
+                anthropic_extra_params_enabled: false,
+                anthropic_extra_params: serde_json::json!({}),
+                context_window_tokens: Some(128_000),
+                max_completion_tokens: None,
+                anthropic_max_tokens: None,
+                anthropic_thinking_effort: None,
+                thinking_budget_tokens: None,
+            }])
+            .await
+            .unwrap();
+        first.store.set_default_model_id(None).await.unwrap();
+        assert_eq!(first.control().default_model_id().await.unwrap(), None);
+        first.shutdown().await;
+
+        let reopened = open(&directory).await;
+        assert_eq!(
+            reopened
+                .control()
+                .default_model_id()
+                .await
+                .unwrap()
+                .as_deref(),
+            Some(models[0].model_hash.as_str())
+        );
+        reopened.shutdown().await;
     }
 }

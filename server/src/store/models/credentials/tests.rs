@@ -39,7 +39,12 @@ async fn model_writes_require_the_opened_channels_own_revision() -> Result<()> {
     let (store, source) = with_channel(&directory).await;
     let opened = snapshot(&store, &source).await;
     store
-        .save_channel_draft(channel(None), &["source".into()], "")
+        .save_channel_draft(
+            channel(None),
+            &["source".into()],
+            "",
+            &std::collections::BTreeMap::new(),
+        )
         .await?;
     let peer = store
         .channel_catalog()
@@ -213,8 +218,9 @@ async fn saved_headers_survive_rotation_but_never_cross_destinations() -> Result
         let mut rotated = channel(source.channel_id.clone());
         rotated.api_key.push_str("-rotated");
         let edited = snapshot(&store, &source).await;
+        let empty = std::collections::BTreeMap::new();
         store
-            .save_channel_draft(rotated, models, &edited.revision)
+            .save_channel_draft(rotated, models, &edited.revision, &empty)
             .await?;
         let original = binding(&store, id).await;
         assert!(original.config.custom_headers_enabled);
@@ -229,7 +235,7 @@ async fn saved_headers_survive_rotation_but_never_cross_destinations() -> Result
         }
         let current = snapshot(&store, &source).await;
         store
-            .save_channel_draft(next, models, &current.revision)
+            .save_channel_draft(next, models, &current.revision, &empty)
             .await?;
         let changed = binding(&store, id).await;
         assert!(!changed.config.custom_headers_enabled, "{change}");
@@ -244,6 +250,7 @@ async fn saved_headers_survive_rotation_but_never_cross_destinations() -> Result
                 channel(source.channel_id.clone()),
                 models,
                 &destination.revision,
+                &empty,
             )
             .await?;
         let restored = binding(&store, id).await;

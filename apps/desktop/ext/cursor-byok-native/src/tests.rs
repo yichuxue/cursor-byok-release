@@ -1,18 +1,15 @@
-mod backups;
 mod calls;
 mod cancel;
 mod channels;
 mod cursor_app;
-mod diagnostics;
 mod entry;
 mod export;
 mod gemini;
 mod overview;
 mod pricing;
 mod startup;
-mod storage;
 
-use std::{future::pending, path::Path, sync::Arc, time::Duration};
+use std::{future::pending, sync::Arc, time::Duration};
 
 use axum::{
     Json, Router,
@@ -20,26 +17,11 @@ use axum::{
     response::Redirect,
     routing::{get, post},
 };
-use cursor_server::store::Credentials;
 use serde_json::json;
 use tempfile::TempDir;
 use tokio::{net::TcpListener, sync::mpsc, time::timeout};
 
 use crate::{CallQuery, CallRow, ChannelDraft, ChannelRow, runtime::Runtime};
-
-const CREDENTIALS_DIR: &str = "test-credentials";
-
-pub(crate) fn credentials(data_dir: &Path) -> cursor_server::Result<Credentials> {
-    let root = data_dir.join(CREDENTIALS_DIR);
-    let mut private = std::fs::DirBuilder::new();
-    #[cfg(unix)]
-    std::os::unix::fs::DirBuilderExt::mode(&mut private, 0o700);
-    private
-        .recursive(true)
-        .create(&root)
-        .map_err(|_| cursor_server::Error::CredentialsUnavailable)?;
-    Ok(Credentials::provision(root))
-}
 
 const RESPONSE: &str = concat!(
     "data: {\"model\":\"fixture-v2\",\"choices\":[{\"delta\":{\"content\":\"1 2 3\"},\"finish_reason\":\"stop\"}]}\n\n",
@@ -193,50 +175,6 @@ fn edit(channel: &ChannelRow) -> ChannelDraft {
 }
 
 #[tokio::test]
-async fn model_order_never_sets_or_changes_the_default() {
-    let directory = tempfile::tempdir().unwrap();
-    let runtime = desktop(&directory).await;
-    let (url, requests) = provider(false).await;
-    let mut responses = draft(&url, "zeta");
-    responses.protocol = "openai-responses".into();
-    runtime
-        .save_channel(responses, vec!["zeta".into()])
-        .await
-        .unwrap();
-    let first = runtime.snapshot().await.unwrap().models.remove(0);
-    assert_eq!(first.protocol, "openai-responses");
-    assert!(!first.is_default);
-    runtime.set_default(first.id.clone()).await.unwrap();
-    let mut anthropic = draft(&url, "alpha");
-    anthropic.protocol = "anthropic".into();
-    runtime
-        .save_channel(anthropic, vec!["alpha".into()])
-        .await
-        .unwrap();
-    let appended = runtime.snapshot().await.unwrap().models;
-    assert_eq!(appended.len(), 2);
-    assert_eq!(appended[0].id, first.id);
-    assert!(appended[0].is_default);
-    assert_eq!(appended[1].model, "alpha");
-    runtime
-        .reorder_models(
-            vec![first.id.clone(), appended[1].id.clone()],
-            vec![appended[1].id.clone(), first.id.clone()],
-        )
-        .await
-        .unwrap();
-    let models = runtime.snapshot().await.unwrap().models;
-    assert_eq!(models[0].protocol, "anthropic");
-    assert_eq!(models.len(), 2);
-    assert_eq!(models[0].model, "alpha");
-    assert!(!models[0].is_default);
-    assert_eq!(models[1].id, first.id);
-    assert!(models[1].is_default);
-    assert!(requests.is_empty());
-    runtime.shutdown().await;
-}
-
-#[tokio::test]
 async fn reselecting_a_disabled_channel_model_keeps_its_identity_and_default() {
     let directory = tempfile::tempdir().unwrap();
     let runtime = desktop(&directory).await;
@@ -328,10 +266,10 @@ async fn same_name_models_keep_distinct_labels_when_the_default_changes() {
     assert_ne!(initial[0].id, initial[1].id);
     assert_ne!(initial[0].channel_id, initial[1].channel_id);
     assert_ne!(initial[0].name, initial[1].name);
-    for row in &initial {
+    for (index, row) in initial.iter().enumerate() {
         assert_eq!(row.model, "shared-model");
         assert!(row.name.contains("shared-model"));
-        assert!(!row.is_default);
+        assert_eq!(row.is_default, index == 0);
     }
     for selected in &initial {
         runtime.set_default(selected.id.clone()).await.unwrap();
@@ -384,7 +322,7 @@ async fn only_explicit_tests_send_requests_and_usage_survives_restart() {
         let settings = runtime.snapshot().await.unwrap();
         let default = settings.models.iter().find(|row| row.is_default).unwrap();
         assert_eq!(default.id, second.id);
-        runtime.test_model(default, true).await.unwrap();
+        runtime.test_model(default).await.unwrap();
         assert_eq!(requests.try_recv(), Ok(()));
         let tested = runtime.snapshot().await.unwrap();
         assert_eq!(tested.call_count, 1);
@@ -547,7 +485,7 @@ async fn overview_filters_both_charts_but_only_limits_the_trend_to_the_selected_
     let models = runtime.snapshot().await.unwrap().models;
     let selected = vec![models[0].id.clone()];
     for model in &models {
-        runtime.test_model(model, false).await.unwrap();
+        runtime.test_model(model).await.unwrap();
         assert_eq!(requests.try_recv(), Ok(()));
     }
 
@@ -685,10 +623,10 @@ async fn shutdown_cancels_an_in_flight_test_before_closing_storage() {
             .await
             .unwrap();
         let model = runtime.snapshot().await.unwrap().models.remove(0);
-        let (result, ()) = tokio::join!(runtime.test_model(&model, false), async {
+        let (result, ()) = tokio::join!(runtime.test_model(&model), async {
             requests.recv().await.unwrap();
             let active = runtime.snapshot().await.unwrap();
-            let duplicate = runtime.test_model(&active.models[0], false).await;
+            let duplicate = runtime.test_model(&active.models[0]).await;
             assert!(duplicate.is_err());
             runtime.shutdown().await;
         });
@@ -723,7 +661,7 @@ async fn a_test_does_not_follow_a_supplier_redirect() {
         .await
         .unwrap();
     let model = runtime.snapshot().await.unwrap().models.remove(0);
-    let receipt = runtime.test_model(&model, false).await.unwrap();
+    let receipt = runtime.test_model(&model).await.unwrap();
     assert_eq!(receipt.status, "failed");
     assert_eq!(receipt.issue.as_deref(), Some("model test failed"));
     assert_eq!(receipt.metrics, None);

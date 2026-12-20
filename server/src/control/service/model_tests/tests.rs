@@ -10,7 +10,7 @@ use crate::{
     control::{ControlService, ModelTestReceipt},
     model::{CatalogModel, ChannelInput, ModelInvocation, ProviderType, SelectionReason},
     provider::{FinishReason, ModelEvent, Provider, ProviderStream},
-    store::{Credentials, ModelBinding},
+    store::ModelBinding,
 };
 
 struct TestRequest {
@@ -88,14 +88,9 @@ async fn tool_probe_requires_exactly_one_matching_complete_call_and_respects_can
     use ModelEvent::{Done, TextDelta, ToolCallArgumentsDelta, ToolCallEnd, ToolCallStart};
 
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let mut control = gateway.control().clone();
     let (requests, mut received) = mpsc::channel(1);
     control.provider = Arc::new(TestProvider(requests));
@@ -214,14 +209,9 @@ async fn cancellation_while_binding_creates_no_receipt_or_request() {
     }
 
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let mut control = gateway.control().clone();
     let cancellation = CancellationToken::new();
     control.provider = Arc::new(CancelOnBind(cancellation.clone()));
@@ -238,14 +228,9 @@ async fn cancellation_while_binding_creates_no_receipt_or_request() {
 #[tokio::test]
 async fn confirmed_tests_preserve_invocation_ids_across_out_of_order_results() {
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let mut control = gateway.control().clone();
     let (requests, mut received) = mpsc::channel(3);
     control.provider = Arc::new(TestProvider(requests));
@@ -329,14 +314,9 @@ async fn confirmed_tests_preserve_invocation_ids_across_out_of_order_results() {
 #[tokio::test]
 async fn confirmed_receipts_identify_the_persisted_call_and_attempt() {
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let control = gateway.control();
     let (sent, mut requests) = mpsc::channel(4);
     let router = Router::new().route(
@@ -426,14 +406,9 @@ impl Provider for PendingProvider {
 #[tokio::test]
 async fn duplicate_does_not_send_or_steal_cancellation_and_aborts_release_the_id() {
     let directory = tempfile::tempdir().unwrap();
-    let gateway = DesktopGateway::open_with_credentials(
-        directory.path(),
-        "test".into(),
-        Default::default(),
-        Credentials::fixture(),
-    )
-    .await
-    .unwrap();
+    let gateway = DesktopGateway::open(directory.path(), "test".into(), Default::default())
+        .await
+        .unwrap();
     let mut control = gateway.control().clone();
     let (requests, mut received) = mpsc::channel(4);
     control.provider = Arc::new(PendingProvider(requests));

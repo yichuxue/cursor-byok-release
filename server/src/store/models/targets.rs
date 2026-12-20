@@ -64,6 +64,7 @@ impl Store {
                     display_name: summary.display_name,
                     model_id: summary.model_id,
                     provider_type: summary.provider_type,
+                    context_window_tokens: summary.context_window_tokens,
                     is_default: summary.is_default,
                     origin: origin(&target.base_url),
                     test_version: target.version()?,

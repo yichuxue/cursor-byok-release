@@ -42,22 +42,73 @@ pub struct OfficialSlug {
     pub legacy_aliases: Vec<String>,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum CatalogSource {
-    AvailableModels,
-    RunReadyHarvest,
-}
-
 #[derive(Clone, Debug)]
-struct Bucket {
+struct TimedSlugs {
     models: Vec<OfficialSlug>,
-    source: CatalogSource,
     fetched_at: Instant,
 }
 
-impl Bucket {
+impl TimedSlugs {
     fn fresh(&self) -> bool {
         self.fetched_at.elapsed() < CATALOG_TTL
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct Bucket {
+    available: Option<TimedSlugs>,
+    run_ready: Option<TimedSlugs>,
+}
+
+impl Bucket {
+    fn has_fresh_available(&self) -> bool {
+        self.available
+            .as_ref()
+            .is_some_and(|entry| entry.fresh() && !entry.models.is_empty())
+    }
+
+    fn merged(&self) -> Vec<OfficialSlug> {
+        let mut out: Vec<OfficialSlug> = Vec::new();
+        let mut positions = HashMap::<String, usize>::new();
+        let mut run_ready_names = HashSet::<&str>::new();
+        if let Some(run_ready) = self.run_ready.as_ref().filter(|entry| entry.fresh()) {
+            for slug in &run_ready.models {
+                run_ready_names.insert(slug.slug.as_str());
+                for alias in &slug.legacy_aliases {
+                    run_ready_names.insert(alias.as_str());
+                }
+                if let Some(&index) = positions.get(&slug.slug) {
+                    let existing = &mut out[index];
+                    for alias in &slug.legacy_aliases {
+                        if !existing.legacy_aliases.iter().any(|item| item == alias) {
+                            existing.legacy_aliases.push(alias.clone());
+                        }
+                    }
+                    continue;
+                }
+                positions.insert(slug.slug.clone(), out.len());
+                out.push(slug.clone());
+            }
+        }
+        if let Some(available) = self.available.as_ref().filter(|entry| entry.fresh()) {
+            for slug in &available.models {
+                if let Some(&index) = positions.get(&slug.slug) {
+                    let existing = &mut out[index];
+                    for alias in &slug.legacy_aliases {
+                        if !existing.legacy_aliases.iter().any(|item| item == alias) {
+                            existing.legacy_aliases.push(alias.clone());
+                        }
+                    }
+                    continue;
+                }
+                if run_ready_names.contains(slug.slug.as_str()) {
+                    continue;
+                }
+                positions.insert(slug.slug.clone(), out.len());
+                out.push(slug.clone());
+            }
+        }
+        out
     }
 }
 
@@ -102,15 +153,23 @@ impl OfficialCatalog {
     }
 
     pub fn cached_available_models_payload(&self, token: TokenKey) -> Option<Bytes> {
+        self.cached_available_models_payload_with_age(token)
+            .map(|(payload, _)| payload)
+    }
+
+    pub fn cached_available_models_payload_with_age(
+        &self,
+        token: TokenKey,
+    ) -> Option<(Bytes, Duration)> {
         let mut cached = self.cached_available_models.lock();
         if let Some(snapshot) = cached.as_ref() {
-            return snapshot.payload_for(token);
+            return snapshot.payload_with_age_for(token);
         }
         let path = self.cache_path.as_ref()?;
         match read_catalog(path) {
             Ok(Some(body)) => {
                 let snapshot = DisplayCatalog::decode(body).ok()?;
-                let payload = snapshot.payload_for(token)?;
+                let payload = snapshot.payload_with_age_for(token)?;
                 *cached = Some(snapshot);
                 Some(payload)
             }
@@ -176,11 +235,14 @@ impl OfficialCatalog {
 
     pub fn get(&self, token: TokenKey) -> Vec<OfficialSlug> {
         let guard = self.buckets.lock();
-        guard
+        guard.get(&token).map(Bucket::merged).unwrap_or_default()
+    }
+
+    pub fn has_fresh_available(&self, token: TokenKey) -> bool {
+        self.buckets
+            .lock()
             .get(&token)
-            .filter(|bucket| bucket.fresh())
-            .map(|bucket| bucket.models.clone())
-            .unwrap_or_default()
+            .is_some_and(Bucket::has_fresh_available)
     }
 
     pub fn slug_set(&self, token: TokenKey) -> HashSet<String> {
@@ -201,31 +263,32 @@ impl OfficialCatalog {
 
     pub fn remember_available_models(&self, token: TokenKey, models: Vec<OfficialSlug>) {
         let mut guard = self.buckets.lock();
-        if guard
-            .get(&token)
-            .is_some_and(|bucket| bucket.source == CatalogSource::RunReadyHarvest && bucket.fresh())
-        {
+        guard.entry(token).or_default().available = Some(TimedSlugs {
+            models,
+            fetched_at: Instant::now(),
+        });
+    }
+
+    fn remember_available_models_with_age(
+        &self,
+        token: TokenKey,
+        models: Vec<OfficialSlug>,
+        age: Duration,
+    ) {
+        if age >= CATALOG_TTL || models.is_empty() {
             return;
         }
-        guard.insert(
-            token,
-            Bucket {
-                models,
-                source: CatalogSource::AvailableModels,
-                fetched_at: Instant::now(),
-            },
-        );
+        let fetched_at = Instant::now().checked_sub(age).unwrap_or_else(Instant::now);
+        let mut guard = self.buckets.lock();
+        guard.entry(token).or_default().available = Some(TimedSlugs { models, fetched_at });
     }
 
     pub fn remember_run_ready(&self, token: TokenKey, models: Vec<OfficialSlug>) {
-        self.buckets.lock().insert(
-            token,
-            Bucket {
-                models,
-                source: CatalogSource::RunReadyHarvest,
-                fetched_at: Instant::now(),
-            },
-        );
+        let mut guard = self.buckets.lock();
+        guard.entry(token).or_default().run_ready = Some(TimedSlugs {
+            models,
+            fetched_at: Instant::now(),
+        });
     }
 
     pub fn harvest_run_ready(&self, token: TokenKey, ready: &pb::RunInferenceRunReady) {
@@ -265,19 +328,53 @@ impl OfficialCatalog {
         if !cached.is_empty() {
             return cached;
         }
+        self.fetch_available(token, headers, proxy, byok_hashes)
+            .await
+    }
+
+    pub async fn fetch_available(
+        &self,
+        token: TokenKey,
+        headers: &HeaderMap,
+        proxy: &CursorProxy,
+        byok_hashes: &HashSet<String>,
+    ) -> Vec<OfficialSlug> {
         match tokio::time::timeout(FETCH_TIMEOUT, fetch_available_models(proxy, headers)).await {
             Ok(Ok(models)) => {
                 let slugs = filter_official_slugs(&models, byok_hashes);
-                self.remember_available_models(token, slugs);
+                if !slugs.is_empty() {
+                    self.remember_available_models(token, slugs);
+                } else {
+                    tracing::warn!("official AvailableModels returned no usable models");
+                    self.seed_from_persisted_catalog(token, byok_hashes);
+                }
             }
             Ok(Err(error)) => {
                 tracing::warn!(%error, "official AvailableModels fetch failed");
+                self.seed_from_persisted_catalog(token, byok_hashes);
             }
             Err(_) => {
                 tracing::warn!("official AvailableModels fetch timed out");
+                self.seed_from_persisted_catalog(token, byok_hashes);
             }
         }
         self.get(token)
+    }
+
+    pub(crate) fn seed_from_persisted_catalog(
+        &self,
+        token: TokenKey,
+        byok_hashes: &HashSet<String>,
+    ) {
+        if self.has_fresh_available(token) {
+            return;
+        }
+        let Some((payload, age)) = self.cached_available_models_payload_with_age(token) else {
+            return;
+        };
+        if let Ok(slugs) = slugs_from_available_models_payload(&payload, byok_hashes) {
+            self.remember_available_models_with_age(token, slugs, age);
+        }
     }
 }
 
@@ -590,48 +687,77 @@ mod tests {
     }
 
     #[test]
-    fn run_ready_harvest_overrides_available_models_bucket() {
+    fn run_ready_harvest_merges_with_available_models_without_erasing_base_slugs() {
         let catalog = OfficialCatalog::new();
         let token = [7u8; 32];
         catalog.remember_available_models(
             token,
-            vec![OfficialSlug {
-                slug: "approx".into(),
-                advertised: true,
-                valid: true,
-                blocked: false,
-                legacy_aliases: vec![],
-            }],
+            vec![
+                OfficialSlug {
+                    slug: "grok-4.7".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec![],
+                },
+                OfficialSlug {
+                    slug: "grok-4.7-high".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec!["grok-high-alias".into()],
+                },
+            ],
         );
+        // Cursor RunReady only ships expanded variant slugs and omits top-level base model IDs.
         catalog.remember_run_ready(
             token,
             vec![OfficialSlug {
-                slug: "harvested".into(),
-                advertised: true,
+                slug: "grok-4.7-high".into(),
+                advertised: false,
                 valid: true,
                 blocked: false,
-                legacy_aliases: vec![],
+                legacy_aliases: vec!["runtime-alias".into()],
             }],
         );
-        let slugs = catalog
-            .get(token)
-            .into_iter()
-            .map(|slug| slug.slug)
-            .collect::<Vec<_>>();
-        assert_eq!(slugs, vec!["harvested"]);
+        let merged = catalog.get(token);
+        assert!(catalog.is_official_slug(token, "grok-4.7"));
+        assert!(catalog.is_official_slug(token, "grok-4.7-high"));
+        assert!(catalog.is_official_slug(token, "runtime-alias"));
+        assert!(catalog.is_official_slug(token, "grok-high-alias"));
+        let variant = merged
+            .iter()
+            .find(|slug| slug.slug == "grok-4.7-high")
+            .unwrap();
+        assert!(
+            !variant.advertised,
+            "RunReady policy metadata takes precedence on overlapping slugs"
+        );
+
+        // Refreshing AvailableModels updates base slugs without erasing fresh RunReady policies.
         catalog.remember_available_models(
             token,
             vec![OfficialSlug {
-                slug: "should-not-replace".into(),
+                slug: "grok-4.8".into(),
                 advertised: true,
                 valid: true,
                 blocked: false,
                 legacy_aliases: vec![],
             }],
         );
-        assert_eq!(catalog.get(token)[0].slug, "harvested");
-        catalog.buckets.lock().get_mut(&token).unwrap().fetched_at -= CATALOG_TTL;
+        assert!(catalog.is_official_slug(token, "grok-4.8"));
+        assert!(catalog.is_official_slug(token, "grok-4.7-high"));
+        assert!(!catalog.is_official_slug(token, "grok-4.7"));
+
+        // Expiring both layers empties the bucket and lets a fresh AvailableModels snapshot take over.
+        {
+            let mut buckets = catalog.buckets.lock();
+            let bucket = buckets.get_mut(&token).unwrap();
+            bucket.available.as_mut().unwrap().fetched_at -= CATALOG_TTL;
+            bucket.run_ready.as_mut().unwrap().fetched_at -= CATALOG_TTL;
+        }
         assert!(catalog.get(token).is_empty());
+        assert!(!catalog.has_fresh_available(token));
         let fresh = filter_official_slugs(&sample_view(), &HashSet::new());
         catalog.remember_available_models(token, fresh.clone());
         assert_eq!(catalog.get(token), fresh);
@@ -774,5 +900,230 @@ mod tests {
         let empty = directory.path().join("empty.pb");
         std::fs::write(&empty, b"").unwrap();
         assert_eq!(read_catalog(&empty).unwrap(), None);
+    }
+
+    #[tokio::test]
+    async fn empty_200_available_models_falls_back_to_persisted_catalog_without_poisoning_freshness(
+    ) {
+        use axum::{http::StatusCode, routing::post, Router};
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            directory.path().join("official-empty.db").display()
+        ))
+        .await
+        .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move {
+            let app = Router::new().route(
+                "/aiserver.v1.AiService/AvailableModels",
+                post(|| async { (StatusCode::OK, Vec::<u8>::new()) }),
+            );
+            axum::serve(listener, app).await.unwrap();
+        });
+        let proxy = CursorProxy::with_upstream(
+            crate::network::NetworkClients::new(store.clone()),
+            upstream_url,
+        );
+        let token = [11u8; 32];
+
+        // Without a persisted catalog, an empty HTTP 200 response must not poison freshness.
+        let uncached = OfficialCatalog::new();
+        let empty_slugs = uncached
+            .fetch_available(token, &HeaderMap::new(), &proxy, &HashSet::new())
+            .await;
+        assert!(empty_slugs.is_empty());
+        assert!(!uncached.has_fresh_available(token));
+        uncached.remember_available_models(token, Vec::new());
+        assert!(!uncached.has_fresh_available(token));
+
+        // With a valid persisted catalog, an empty HTTP 200 falls back to the persisted snapshot.
+        let cache_path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let writer = OfficialCatalog::with_cache_path(Some(cache_path.clone()));
+        writer.remember_available_models_payload(token, &sample_view().encode_to_vec());
+
+        let reader = OfficialCatalog::with_cache_path(Some(cache_path));
+        let seeded = reader
+            .fetch_available(token, &HeaderMap::new(), &proxy, &HashSet::new())
+            .await;
+        assert!(seeded.iter().any(|slug| slug.slug == "gpt-official"));
+        assert!(reader.has_fresh_available(token));
+        assert!(reader.is_official_slug(token, "gpt-official"));
+
+        server.abort();
+        store.close().await;
+    }
+
+    #[test]
+    fn single_layer_expiry_keeps_the_other_fresh_layer() {
+        let catalog = OfficialCatalog::new();
+        let token = [9u8; 32];
+        let slug = |name: &str| OfficialSlug {
+            slug: name.into(),
+            advertised: true,
+            valid: true,
+            blocked: false,
+            legacy_aliases: vec![],
+        };
+        catalog.remember_available_models(token, vec![slug("available-only")]);
+        catalog.remember_run_ready(token, vec![slug("run-ready-only")]);
+
+        // Expire only `available`: `run_ready` remains active while `has_fresh_available` flips false.
+        {
+            let mut buckets = catalog.buckets.lock();
+            buckets
+                .get_mut(&token)
+                .unwrap()
+                .available
+                .as_mut()
+                .unwrap()
+                .fetched_at -= CATALOG_TTL;
+        }
+        assert!(!catalog.has_fresh_available(token));
+        assert!(!catalog.is_official_slug(token, "available-only"));
+        assert!(catalog.is_official_slug(token, "run-ready-only"));
+
+        // Refresh `available`, then expire only `run_ready`: `available` stays fresh and active.
+        catalog.remember_available_models(token, vec![slug("available-only")]);
+        {
+            let mut buckets = catalog.buckets.lock();
+            buckets
+                .get_mut(&token)
+                .unwrap()
+                .run_ready
+                .as_mut()
+                .unwrap()
+                .fetched_at -= CATALOG_TTL;
+        }
+        assert!(catalog.has_fresh_available(token));
+        assert!(catalog.is_official_slug(token, "available-only"));
+        assert!(!catalog.is_official_slug(token, "run-ready-only"));
+    }
+
+    #[test]
+    fn seed_from_persisted_catalog_preserves_remaining_ttl() {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let token = [12u8; 32];
+        let payload = sample_view().encode_to_vec();
+        let now_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs();
+        let age_secs = 600;
+        let aged = DisplayCatalog::capture_at(token, &payload, now_secs - age_secs).unwrap();
+        write_catalog(&path, &aged.encode_to_vec()).unwrap();
+
+        let catalog = OfficialCatalog::with_cache_path(Some(path.clone()));
+        catalog.seed_from_persisted_catalog(token, &HashSet::new());
+        assert!(catalog.has_fresh_available(token));
+        assert!(catalog.is_official_slug(token, "gpt-official"));
+        let elapsed = catalog
+            .buckets
+            .lock()
+            .get(&token)
+            .and_then(|bucket| bucket.available.as_ref())
+            .unwrap()
+            .fetched_at
+            .elapsed();
+        assert!(
+            elapsed >= Duration::from_secs(age_secs - 5) && elapsed < CATALOG_TTL,
+            "expected seeded fetched_at to preserve persisted age (~{age_secs}s), got {elapsed:?}"
+        );
+
+        // An expired persisted catalog must not seed `buckets.available`.
+        let expired =
+            DisplayCatalog::capture_at(token, &payload, now_secs - CATALOG_TTL.as_secs() - 10)
+                .unwrap();
+        write_catalog(&path, &expired.encode_to_vec()).unwrap();
+        let restarted = OfficialCatalog::with_cache_path(Some(path));
+        restarted.seed_from_persisted_catalog(token, &HashSet::new());
+        assert!(!restarted.has_fresh_available(token));
+        assert!(restarted.get(token).is_empty());
+    }
+
+    #[test]
+    fn merged_deduplicates_run_ready_legacy_aliases_against_available_models() {
+        let catalog = OfficialCatalog::new();
+        let token = [8u8; 32];
+        catalog.remember_run_ready(
+            token,
+            vec![
+                OfficialSlug {
+                    slug: "blocked-model".into(),
+                    advertised: false,
+                    valid: true,
+                    blocked: true,
+                    legacy_aliases: vec!["blocked-alias-1".into()],
+                },
+                // Duplicate primary slug in `run_ready` merges its aliases into the first policy.
+                OfficialSlug {
+                    slug: "blocked-model".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec!["blocked-alias-2".into()],
+                },
+            ],
+        );
+        catalog.remember_available_models(
+            token,
+            vec![
+                OfficialSlug {
+                    slug: "blocked-alias-1".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec![],
+                },
+                OfficialSlug {
+                    slug: "blocked-alias-2".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec![],
+                },
+                OfficialSlug {
+                    slug: "other-official".into(),
+                    advertised: true,
+                    valid: true,
+                    blocked: false,
+                    legacy_aliases: vec![],
+                },
+            ],
+        );
+
+        let merged = catalog.get(token);
+        assert_eq!(merged.len(), 2);
+        assert!(merged
+            .iter()
+            .all(|slug| slug.slug != "blocked-alias-1" && slug.slug != "blocked-alias-2"));
+        let blocked = merged
+            .iter()
+            .find(|slug| slug.slug == "blocked-model")
+            .unwrap();
+        assert!(blocked.blocked);
+        assert!(!blocked.advertised);
+        assert!(blocked
+            .legacy_aliases
+            .iter()
+            .any(|a| a == "blocked-alias-1"));
+        assert!(blocked
+            .legacy_aliases
+            .iter()
+            .any(|a| a == "blocked-alias-2"));
+        assert!(catalog.is_official_slug(token, "blocked-alias-1"));
+        assert!(catalog.is_official_slug(token, "blocked-alias-2"));
+        assert!(catalog.is_official_slug(token, "other-official"));
     }
 }

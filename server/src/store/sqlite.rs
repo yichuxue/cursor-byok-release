@@ -11,12 +11,12 @@ use sqlx::{
 
 use crate::{Config, Error, Result};
 
-use super::{migrations, writer::WriteCoordinator, Credentials};
+use super::{credentials::CredentialStore, migrations, writer::WriteCoordinator, Credentials};
 
 #[derive(Clone)]
 pub struct Store {
     pub(crate) pool: SqlitePool,
-    pub(super) credentials: Credentials,
+    pub(super) credentials: CredentialStore,
     database_lock: Arc<parking_lot::Mutex<Option<File>>>,
     pub(crate) writes: WriteCoordinator,
     pub(super) model_access: Arc<tokio::sync::RwLock<()>>,
@@ -31,33 +31,47 @@ impl Store {
     }
 
     pub async fn connect(database_url: &str) -> Result<Self> {
-        #[cfg(test)]
-        let credentials = Credentials::fixture();
-        #[cfg(not(test))]
-        let credentials = Credentials::default();
-        Self::connect_with_credentials(database_url, credentials).await
+        Self::connect_with_credentials(database_url, Credentials::default()).await
     }
 
     pub async fn connect_with_credentials(
         database_url: &str,
         credentials: Credentials,
     ) -> Result<Self> {
-        let options = SqliteConnectOptions::from_str(database_url)?
+        let writable = !is_read_only_url(database_url);
+        let mut options = SqliteConnectOptions::from_str(database_url)?
             .foreign_keys(true)
             .with_regexp()
-            .journal_mode(SqliteJournalMode::Wal)
-            // In WAL mode NORMAL keeps every committed transaction across an app
-            // crash. Only an OS crash or a power loss can roll back the last commits.
-            .synchronous(SqliteSynchronous::Normal)
             .busy_timeout(Duration::from_secs(5));
+        if writable {
+            options = options
+                .journal_mode(SqliteJournalMode::Wal)
+                // In WAL mode NORMAL keeps every committed transaction across an app
+                // crash. Only an OS crash or a power loss can roll back the last commits.
+                .synchronous(SqliteSynchronous::Normal);
+        }
         let database_path = options.get_filename().to_owned();
-        let (lock, create) =
-            migrations::prepare(&database_path, database_url).map_err(|error| match error {
+        let prepared = migrations::prepare(&database_path, database_url, writable).map_err(
+            |error| match error {
                 Error::Io(error) => Error::Store(format!("cannot prepare database: {error}")),
                 other => other,
-            })?;
-        let file_backed = lock.is_some();
-        let database_lock = Arc::new(parking_lot::Mutex::new(lock));
+            },
+        )?;
+        let file_backed = prepared.file_backed;
+        let create = prepared.create;
+        let database_lock = Arc::new(parking_lot::Mutex::new(prepared.lock));
+        let resolved_credentials = match credentials.resolve(&database_path, file_backed, writable)
+        {
+            Ok(resolved) => resolved,
+            Err(error) => {
+                if file_backed && create {
+                    migrations::cleanup_failed_fresh_init(&database_path, &database_lock);
+                } else {
+                    release_lock(&database_lock);
+                }
+                return Err(error);
+            }
+        };
         let pool_lock = database_lock.clone();
         let pool = match SqlitePoolOptions::new()
             .max_connections(8)
@@ -70,6 +84,7 @@ impl Store {
         {
             Ok(pool) => pool,
             Err(error) => {
+                resolved_credentials.cleanup_created(&database_path);
                 if file_backed && create {
                     migrations::cleanup_failed_fresh_init(&database_path, &database_lock);
                 } else {
@@ -81,8 +96,12 @@ impl Store {
         if file_backed {
             pool.set_connect_options(options.create_if_missing(false));
         }
-        if let Err(error) = migrations::run(&pool, &database_path, create, &credentials).await {
+        let credentials = resolved_credentials.attach(pool.clone());
+        if let Err(error) =
+            migrations::run(&pool, &database_path, create, writable, &credentials).await
+        {
             pool.close().await;
+            resolved_credentials.cleanup_created(&database_path);
             if file_backed && create {
                 migrations::cleanup_failed_fresh_init(&database_path, &database_lock);
             } else {
@@ -90,7 +109,7 @@ impl Store {
             }
             return Err(error);
         }
-        if file_backed && !create {
+        if file_backed && !create && writable {
             let mut transaction = pool.begin_with("BEGIN IMMEDIATE").await?;
             sqlx::query("UPDATE llm_calls SET status = 'interrupted' WHERE status = 'running'")
                 .execute(&mut *transaction)
@@ -137,6 +156,18 @@ impl Store {
     pub fn pool(&self) -> &SqlitePool {
         &self.pool
     }
+
+    #[cfg(test)]
+    pub(crate) fn replace_pool(&mut self, pool: SqlitePool) {
+        self.credentials.set_pool(pool.clone());
+        self.pool = pool;
+    }
+}
+
+fn is_read_only_url(database_url: &str) -> bool {
+    let (_, params) = database_url.split_once('?').unwrap_or((database_url, ""));
+    url::form_urlencoded::parse(params.as_bytes())
+        .any(|(key, value)| key == "mode" && value == "ro")
 }
 
 fn release_lock(database_lock: &parking_lot::Mutex<Option<File>>) {
@@ -202,9 +233,9 @@ mod tests {
         assert!(!directory.path().join("fresh.db.lock").exists());
 
         // 2. Failing after DB + WAL/SHM creation (e.g. during migrations::run) must also clean up.
-        let (lock, create) = migrations::prepare(&db_path, &normal_url).unwrap();
-        assert!(create);
-        let database_lock = Arc::new(parking_lot::Mutex::new(lock));
+        let prepared = migrations::prepare(&db_path, &normal_url, true).unwrap();
+        assert!(prepared.file_backed && prepared.create);
+        let database_lock = Arc::new(parking_lot::Mutex::new(prepared.lock));
         let options = SqliteConnectOptions::from_str(&normal_url)
             .unwrap()
             .journal_mode(SqliteJournalMode::Wal)
@@ -215,11 +246,15 @@ mod tests {
             .await
             .unwrap();
         // Force migrations::run to fail by claiming it is not a fresh DB (empty history).
-        assert!(
-            migrations::run(&pool, &db_path, false, &Credentials::fixture())
-                .await
-                .is_err()
-        );
+        assert!(migrations::run(
+            &pool,
+            &db_path,
+            false,
+            true,
+            &CredentialStore::ephemeral(pool.clone())
+        )
+        .await
+        .is_err());
         pool.close().await;
         migrations::cleanup_failed_fresh_init(&db_path, &database_lock);
         for name in [
@@ -238,6 +273,68 @@ mod tests {
         // Subsequent launch on the same directory must succeed cleanly.
         let recovered = Store::connect(&normal_url).await.unwrap();
         recovered.close().await;
+    }
+
+    #[tokio::test]
+    async fn readonly_connect_opens_up_to_date_database_without_creating_lock_or_keyfile() {
+        use crate::model::{ChannelInput, ProviderType};
+        use crate::store::credentials::keyfile::KEY_FILE_NAME;
+
+        let directory = tempfile::tempdir().unwrap();
+        let db_path = directory.path().join("readonly.db");
+        let lock_path = directory.path().join("readonly.db.lock");
+        let key_path = directory.path().join(KEY_FILE_NAME);
+        let normal_url = format!("sqlite://{}", db_path.display());
+        let readonly_url = format!("sqlite://{}?mode=ro", db_path.display());
+
+        let store = Store::connect(&normal_url).await.unwrap();
+        store
+            .save_channel(
+                ChannelInput {
+                    id: None,
+                    name: "ReadOnly".into(),
+                    protocol: ProviderType::OpenAiChat,
+                    base_url: "https://readonly.invalid/v1".into(),
+                    use_full_url: false,
+                    api_key: "readonly-fixture-key".into(),
+                },
+                &["model-ro".into()],
+            )
+            .await
+            .unwrap();
+        let model_hash = store.model_summaries().await.unwrap()[0].model_hash.clone();
+        store.close().await;
+        let _ = std::fs::remove_file(&lock_path);
+
+        // Up-to-date DB opens cleanly with ?mode=ro, does not create .lock, and decrypts via credential.key.
+        let readonly = Store::connect(&readonly_url).await.unwrap();
+        assert!(!lock_path.exists());
+        let summaries = readonly.model_summaries().await.unwrap();
+        assert_eq!(summaries.len(), 1);
+        assert_eq!(summaries[0].model_hash, model_hash);
+        let binding = readonly.model_binding(&model_hash).await.unwrap().unwrap();
+        assert_eq!(
+            readonly.model_api_key(&binding).await.unwrap(),
+            "readonly-fixture-key"
+        );
+        readonly.close().await;
+
+        // Without credential.key, ?mode=ro still opens for metadata without creating keyfile or .lock.
+        std::fs::remove_file(&key_path).unwrap();
+        let readonly_no_key = Store::connect(&readonly_url).await.unwrap();
+        assert!(!lock_path.exists());
+        assert!(!key_path.exists());
+        assert_eq!(readonly_no_key.model_summaries().await.unwrap().len(), 1);
+        let binding = readonly_no_key
+            .model_binding(&model_hash)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(matches!(
+            readonly_no_key.model_api_key(&binding).await,
+            Err(Error::CredentialsUnavailable)
+        ));
+        readonly_no_key.close().await;
     }
 
     #[cfg(unix)]

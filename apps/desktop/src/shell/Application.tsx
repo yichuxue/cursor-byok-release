@@ -11,13 +11,11 @@ import { createDesktopState, Desktop } from "./Desktop";
 
 export type DesktopGateway = Pick<Gateway,
   "start" | "snapshot" | "onChange" | "shutdown" | "initializeCa" | "setCursorEnabled" |
-  "configureExternalApi" |
-  "commitSettings" | "setCommitSettings" |
+  "configureExternalApi" | "setDefaultContextWindow" |
   "callPage" | "callAttempts" | "exportCalls" | "cancelExport" | "overview" | "cancelOverview" |
-  "saveDiagnostics" | "cancelDiagnostics" | "storagePreview" | "cancelStoragePreview" | "clearStatistics" | "upgradeBackups" |
-  "detailedLogging" | "disableDetailedLogging" | "globalPricing" | "setGlobalPricing" |
-  "discoverChannel" | "saveChannel" | "modelPricing" | "setModelPricing" | "setModelsEnabled" |
-  "modelLimits" | "setModelLimits" | "setDefault" | "clearDefault" | "reorderModels" | "testModel" | "cancelTest">;
+  "globalPricing" | "setGlobalPricing" |
+  "channelApiKey" | "discoverChannel" | "saveChannel" | "modelPricing" | "setModelPricing" |
+  "modelLimits" | "setModelLimits" | "setDefault" | "testModel" | "cancelTest">;
 
 function App(gateway: DesktopGateway, background: boolean) {
   const shown = signal(!background);

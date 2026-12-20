@@ -2,8 +2,9 @@ use std::collections::HashMap;
 
 use serde_json::Value;
 use sqlx::SqliteConnection;
+use zeroize::Zeroize;
 
-use crate::{store::Credentials, Error, Result};
+use crate::{store::credentials::CredentialStore, Error, Result};
 
 pub(super) const VERSION: i64 = 1016;
 
@@ -13,14 +14,6 @@ pub(super) struct Assignments {
     channels: HashMap<String, String>,
     settings: HashMap<String, String>,
     created: Vec<String>,
-}
-
-impl Assignments {
-    pub(super) async fn cleanup(&mut self, credentials: &Credentials) {
-        for reference in self.created.drain(..) {
-            credentials.delete_best_effort(&reference).await;
-        }
-    }
 }
 
 pub(super) async fn require_linked_endpoints(connection: &mut SqliteConnection) -> Result<()> {
@@ -37,14 +30,15 @@ pub(super) async fn require_linked_endpoints(connection: &mut SqliteConnection) 
 }
 
 async fn protect(
-    credentials: &Credentials,
+    connection: &mut SqliteConnection,
+    credentials: &CredentialStore,
     value: &str,
     assignments: &mut Assignments,
 ) -> Result<String> {
     if value.is_empty() {
         return Ok(String::new());
     }
-    let reference = credentials.save(value).await?;
+    let reference = credentials.save_on(connection, value).await?;
     assignments.created.push(reference.clone());
     Ok(reference)
 }
@@ -208,7 +202,7 @@ fn normalize_legacy_setting(
         String::new()
     };
     if !auth_enabled {
-        password.clear();
+        password.zeroize();
     }
     fields.insert(
         "mode".into(),
@@ -223,8 +217,17 @@ fn normalize_legacy_setting(
 pub(super) async fn stage(
     connection: &mut SqliteConnection,
     assignments: &mut Assignments,
-    credentials: &Credentials,
+    credentials: &CredentialStore,
 ) -> Result<()> {
+    sqlx::query(
+        "CREATE TABLE IF NOT EXISTS credentials (
+            credential_ref TEXT PRIMARY KEY CHECK (length(credential_ref) = 36),
+            ciphertext BLOB NOT NULL CHECK (length(ciphertext) >= 30),
+            created_at_ms INTEGER NOT NULL
+        )",
+    )
+    .execute(&mut *connection)
+    .await?;
     sqlx::query(
         "CREATE TEMP TABLE credential_stage(source TEXT NOT NULL, identity TEXT NOT NULL,
             replacement TEXT NOT NULL, PRIMARY KEY (source, identity))",
@@ -276,33 +279,38 @@ pub(super) async fn stage(
         prepared.push((name, value, fields));
     }
     for (id, value) in rows {
-        let reference = protect(credentials, &value, assignments).await?;
-        stage_row(connection, "channel", &id, &reference).await?;
+        let reference = protect(&mut *connection, credentials, &value, assignments).await?;
+        stage_row(&mut *connection, "channel", &id, &reference).await?;
         assignments.channels.insert(id, reference);
     }
     for (id, value, channel) in models {
         let reference = match channel.and_then(|id| assignments.channels.get(&id)) {
             Some(reference) => reference.clone(),
-            None => protect(credentials, &value, assignments).await?,
+            None => protect(&mut *connection, credentials, &value, assignments).await?,
         };
-        stage_row(connection, "model", &id, &reference).await?;
+        stage_row(&mut *connection, "model", &id, &reference).await?;
         assignments.models.insert(id, reference);
     }
     for (name, value, mut fields) in prepared {
-        let reference = protect(credentials, &value, assignments).await?;
+        let reference = protect(&mut *connection, credentials, &value, assignments).await?;
         fields.insert("credential_ref".into(), Value::String(reference.clone()));
         let replacement = serde_json::to_string(&fields)?;
-        stage_row(connection, "setting", &name, &replacement).await?;
+        stage_row(&mut *connection, "setting", &name, &replacement).await?;
         assignments.settings.insert(name, reference);
     }
     Ok(())
 }
 
-async fn check_value(credentials: &Credentials, old: &str, reference: &str) -> Result<()> {
+async fn check_value(
+    connection: &mut SqliteConnection,
+    credentials: &CredentialStore,
+    old: &str,
+    reference: &str,
+) -> Result<()> {
     if old.is_empty() && reference.is_empty() {
         return Ok(());
     }
-    if credentials.read(reference).await? != old {
+    if credentials.read_on(connection, reference).await?.as_str() != old {
         return Err(Error::CredentialsUnavailable);
     }
     Ok(())
@@ -312,7 +320,7 @@ pub(super) async fn verify(
     connection: &mut SqliteConnection,
     version: i64,
     assignments: &Assignments,
-    credentials: &Credentials,
+    credentials: &CredentialStore,
 ) -> Result<()> {
     let models = if version < 4 {
         "SELECT current.model_hash, endpoint.api_key, current.credential_ref
@@ -328,7 +336,7 @@ pub(super) async fn verify(
         if assignments.models.get(&id).map_or("", String::as_str) != reference {
             return Err(Error::CredentialsUnavailable);
         }
-        check_value(credentials, &old, &reference).await?;
+        check_value(&mut *connection, credentials, &old, &reference).await?;
     }
     let grants: Vec<(String, String)> =
         sqlx::query_as("SELECT channel_id, credential_ref FROM main.channel_grants")
@@ -348,7 +356,7 @@ pub(super) async fn verify(
                 .await?;
         for (id, old) in channels {
             let reference = assignments.channels.get(&id).map_or("", String::as_str);
-            check_value(credentials, &old, reference).await?;
+            check_value(&mut *connection, credentials, &old, reference).await?;
         }
     }
     let rows: Vec<(String, String, String, bool)> = sqlx::query_as(
@@ -358,7 +366,7 @@ pub(super) async fn verify(
          FROM original.service_settings AS prior JOIN main.service_settings AS current USING(setting_key)
          WHERE setting_key IN ('external_api','outbound_proxy')",
     )
-    .fetch_all(connection)
+    .fetch_all(&mut *connection)
     .await?;
     for (name, prior, current, unique) in rows {
         if !unique {
@@ -378,7 +386,13 @@ pub(super) async fn verify(
         if assignments.settings.get(&name).map(String::as_str) != Some(reference) {
             return Err(Error::CredentialsUnavailable);
         }
-        check_value(credentials, &expected_secret, reference).await?;
+        check_value(&mut *connection, credentials, &expected_secret, reference).await?;
+    }
+    let stored_count: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM main.credentials")
+        .fetch_one(connection)
+        .await?;
+    if stored_count != assignments.created.len() as i64 {
+        return Err(Error::CredentialsUnavailable);
     }
     Ok(())
 }

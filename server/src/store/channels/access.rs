@@ -135,7 +135,28 @@ impl Store {
         .await?
         .ok_or_else(missing)?;
         transaction.commit().await?;
-        self.credentials.read(&reference).await.map(Some)
+        self.credentials
+            .read(&reference)
+            .await
+            .map(|mut secret| Some(std::mem::take(&mut *secret)))
+    }
+
+    pub async fn channel_api_key(&self, id: &str) -> Result<Option<String>> {
+        let reference: Option<String> = sqlx::query_scalar(
+            "SELECT credential_ref FROM channel_grants WHERE channel_id = ? AND status = 'enabled'
+             ORDER BY grant_id DESC LIMIT 1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match reference {
+            Some(reference) => self
+                .credentials
+                .read(&reference)
+                .await
+                .map(|mut secret| Some(std::mem::take(&mut *secret))),
+            None => Ok(None),
+        }
     }
 
     pub(crate) async fn authorize_draft(
@@ -206,7 +227,10 @@ impl Store {
             }
             Credential::Standalone(reference) => reference,
         };
-        self.credentials.read(reference).await
+        self.credentials
+            .read(reference)
+            .await
+            .map(|mut secret| std::mem::take(&mut *secret))
     }
 
     pub(crate) async fn authorize_access(
@@ -239,7 +263,7 @@ impl Store {
         let allowed: bool = sqlx::query_scalar(
             "SELECT EXISTS(SELECT 1 FROM channel_grants
                 WHERE grant_id = ?1 AND channel_id = ?2 AND credential_ref = ?3 AND generation = ?4
-                  AND status IN ('enabled', 'retired'))
+                  AND status = 'enabled')
              AND EXISTS(SELECT 1 FROM channel_models
                 WHERE model_hash = ?5 AND selected = 1 AND selection_generation = ?6)",
         )
@@ -252,5 +276,82 @@ impl Store {
         .fetch_one(&self.pool)
         .await?;
         allowed.then_some(guard).ok_or(Error::ModelRevoked)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::collections::BTreeMap;
+
+    use crate::{
+        model::{ChannelInput, ProviderType},
+        store::Store,
+        Error,
+    };
+
+    #[tokio::test]
+    async fn stale_binding_is_rejected_after_channel_key_replacement() {
+        let directory = tempfile::tempdir().unwrap();
+        let url = format!(
+            "sqlite://{}",
+            directory.path().join("retired-grant.db").display()
+        );
+        let store = Store::connect(&url).await.unwrap();
+        let empty = BTreeMap::new();
+        store
+            .save_channel_draft(
+                ChannelInput {
+                    id: None,
+                    name: "Primary".into(),
+                    protocol: ProviderType::OpenAiChat,
+                    base_url: "https://provider.invalid/v1".into(),
+                    use_full_url: false,
+                    api_key: "initial-key".into(),
+                },
+                &["model-a".into()],
+                "",
+                &empty,
+            )
+            .await
+            .unwrap();
+        let (channels, models) = store.channel_catalog().await.unwrap();
+        let model_hash = &models[0].model_hash;
+        let stale_binding = store.model_binding(model_hash).await.unwrap().unwrap();
+
+        store
+            .save_channel_draft(
+                ChannelInput {
+                    id: Some(channels[0].id.clone()),
+                    name: channels[0].name.clone(),
+                    protocol: channels[0].protocol,
+                    base_url: channels[0].base_url.clone(),
+                    use_full_url: channels[0].use_full_url,
+                    api_key: "rotated-key".into(),
+                },
+                &["model-a".into()],
+                &channels[0].revision,
+                &empty,
+            )
+            .await
+            .unwrap();
+
+        assert!(matches!(
+            store.call_access(&stale_binding).await,
+            Err(Error::ModelRevoked)
+        ));
+        assert!(matches!(
+            store.model_api_key(&stale_binding).await,
+            Err(Error::ModelRevoked)
+        ));
+        assert!(matches!(
+            store.authorize_binding(&stale_binding).await,
+            Err(Error::ModelRevoked)
+        ));
+
+        let fresh = store.model_binding(model_hash).await.unwrap().unwrap();
+        let access = store.call_access(&fresh).await.unwrap();
+        assert_eq!(store.credential_for(&access).await.unwrap(), "rotated-key");
+        assert_eq!(store.model_api_key(&fresh).await.unwrap(), "rotated-key");
+        store.close().await;
     }
 }

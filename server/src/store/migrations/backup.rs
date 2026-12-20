@@ -182,9 +182,44 @@ pub(in crate::store) fn cleanup_failed_fresh_init(
     }
 }
 
-pub(in crate::store) fn prepare(path: &Path, url: &str) -> Result<(Option<File>, bool)> {
+pub(in crate::store) struct PreparedDatabase {
+    pub(in crate::store) lock: Option<File>,
+    pub(in crate::store) file_backed: bool,
+    pub(in crate::store) create: bool,
+}
+
+pub(in crate::store) fn prepare(
+    path: &Path,
+    url: &str,
+    writable: bool,
+) -> Result<PreparedDatabase> {
     if is_memory(path, url)? {
-        return Ok((None, true));
+        return Ok(PreparedDatabase {
+            lock: None,
+            file_backed: false,
+            create: true,
+        });
+    }
+    if !writable {
+        let Some(metadata) = database_file(path)? else {
+            return Err(Error::Store(
+                "existing database is missing; restore it before starting Cursor BYOK".into(),
+            ));
+        };
+        if metadata.len() == 0 {
+            return Err(Error::Store(
+                "the existing database is empty or inaccessible".into(),
+            ));
+        }
+        #[cfg(windows)]
+        for suffix in ["-wal", "-shm", "-journal"] {
+            database_file(&sidecar_path(path, suffix))?;
+        }
+        return Ok(PreparedDatabase {
+            lock: None,
+            file_backed: true,
+            create: false,
+        });
     }
     let lock_path = sidecar_path(path, ".lock");
     let (lock, first_open) = match lock_options(true).create_new(true).open(&lock_path) {
@@ -230,7 +265,11 @@ pub(in crate::store) fn prepare(path: &Path, url: &str) -> Result<(Option<File>,
         Ok(true)
     })();
     match outcome {
-        Ok(create) => Ok((Some(lock), create)),
+        Ok(create) => Ok(PreparedDatabase {
+            lock: Some(lock),
+            file_backed: true,
+            create,
+        }),
         Err(error) => {
             if first_open {
                 remove_file_if_exists(&lock_path);
@@ -364,9 +403,9 @@ mod windows_tests {
             for file in [".lock", "-wal", "-shm", "-journal"] {
                 fs::write(sidecar_path(&path, file), []).unwrap();
             }
-            drop(prepare(&path, &url).unwrap());
+            drop(prepare(&path, &url, true).unwrap());
             fs::hard_link(sidecar_path(&path, suffix), directory.path().join("alias")).unwrap();
-            assert!(prepare(&path, &url).is_err(), "normal open: {suffix}");
+            assert!(prepare(&path, &url, true).is_err(), "normal open: {suffix}");
         }
     }
 }

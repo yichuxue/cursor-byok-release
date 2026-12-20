@@ -83,8 +83,8 @@ test("a custom draft keeps its opening scope during refresh and cancel reopens t
   expect(overviewScope(app)).toEqual({ ...refreshed, modelIds: ["beta"] });
 });
 
-test("all metric cards distinguish zero from missing at minimum size and keep the exact overview range in three languages", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+test("all metric cards distinguish zero from missing at minimum size and keep the exact overview range in both languages", async () => {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await desktop(locale);
     await app.press("range-custom");
     await app.press("range-model-beta");
@@ -172,7 +172,7 @@ test("opening a metric resets prior filters and page while clearing only the met
   expect(app.shows("call-status-missing")).toBe(true);
 });
 
-test("ordinary overview and model history links discard an earlier metric filter", async () => {
+test("ordinary overview links discard an earlier metric filter", async () => {
   const app = await desktop();
   for (const [link, status] of [["overview-view-calls", "all"], ["overview-calls-completed", "completed"]]) {
     await app.press("overview-metric-cache_hit");
@@ -186,10 +186,4 @@ test("ordinary overview and model history links discard an earlier metric filter
     expect(app.shows("call-status-known")).toBe(true);
     await app.press("nav-overview");
   }
-  await app.press("overview-metric-cost");
-  await app.press("nav-models");
-  await app.press("models-history-alpha");
-  checkCleared(app);
-  expect(query(app).scope).toEqual({ modelIds: ["alpha"] });
-  expect(app.shows("call-status-unpriced")).toBe(true);
 });

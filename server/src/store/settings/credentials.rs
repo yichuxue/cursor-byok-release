@@ -130,6 +130,7 @@ async fn settings_persist_only_references_and_do_not_create_credentials_for_empt
         external_ref
     );
     assert_eq!(row(&store, PROXY_SETTINGS_KEY).await["credential_ref"], "");
+    assert_eq!(store.credentials.count().await, 1);
     store.close().await;
 }
 
@@ -142,7 +143,7 @@ async fn external_api_views_and_disabling_do_not_require_readable_credentials() 
     let view = store.external_api_view().await.unwrap();
     assert_eq!(
         serde_json::to_value(&view).unwrap(),
-        json!({"enabled": true, "port": 0, "has_api_key": true})
+        json!({"enabled": true, "port": 0, "has_api_key": false})
     );
     assert!(!format!("{view:?}").contains(&missing));
     assert!(matches!(
@@ -155,7 +156,7 @@ async fn external_api_views_and_disabling_do_not_require_readable_credentials() 
     ));
     let disabled = store.set_external_api_enabled(false).await.unwrap();
     assert!(!disabled.enabled);
-    assert!(disabled.has_api_key);
+    assert!(!disabled.has_api_key);
     assert!(store.active_external_api_key().await.unwrap().is_none());
     data["enabled"] = json!(false);
     assert_eq!(row(&store, EXTERNAL_API_SETTINGS_KEY).await, data);
@@ -231,6 +232,7 @@ async fn disabling_queued_after_rotation_preserves_the_replacement_credential() 
     assert!(store.active_external_api_key().await.unwrap().is_none());
     assert!(store.set_external_api_enabled(true).await.unwrap().enabled);
     assert!(store.active_external_api_key().await.unwrap() == Some(replacement.api_key));
+    assert_eq!(store.credentials.count().await, 1);
     store.close().await;
 }
 
@@ -267,6 +269,7 @@ async fn retaining_a_proxy_password_requires_the_same_address_and_username() {
         before["credential_ref"]
     );
     assert!(Some(store.proxy_settings_secret().await.unwrap().password) == input.password);
+    assert_eq!(store.credentials.count().await, 1);
     store.close().await;
 }
 
@@ -300,8 +303,20 @@ async fn proxy_view_never_resolves_a_missing_reference_but_runtime_access_fails_
     });
     inject(&store, PROXY_SETTINGS_KEY, data.clone()).await;
     let view = store.proxy_settings().await.unwrap();
-    assert!(view.has_password);
+    assert!(!view.has_password);
     assert_eq!(view.mode, ProxyMode::Custom);
+    assert!(matches!(
+        store
+            .set_proxy_settings(ProxySettingsInput {
+                mode: ProxyMode::Custom,
+                address: "http://proxy.invalid:80".into(),
+                auth_enabled: true,
+                username: "first".into(),
+                password: None,
+            })
+            .await,
+        Err(Error::CredentialsUnavailable)
+    ));
     assert!(matches!(
         store.proxy_settings_secret().await,
         Err(Error::CredentialsUnavailable)
@@ -421,9 +436,18 @@ async fn enabling_external_api_reuses_stored_key_only_when_readable_and_valid() 
 
 #[tokio::test]
 async fn failed_setting_writes_delete_newly_created_credentials() {
-    let (_directory, store) = database().await;
-    let before = store.credentials.fixture_count();
-    store.pool().close().await;
+    let (directory, store) = database().await;
+    let before = store.credentials.count().await;
+
+    sqlx::query(
+        "CREATE TRIGGER reject_setting_insert BEFORE INSERT ON service_settings BEGIN
+            SELECT RAISE(ABORT, 'simulated setting write failure');
+         END;",
+    )
+    .execute(store.pool())
+    .await
+    .unwrap();
+
     assert!(store
         .set_external_api_settings(ExternalApiSettings {
             enabled: true,
@@ -433,5 +457,24 @@ async fn failed_setting_writes_delete_newly_created_credentials() {
         .await
         .is_err());
     assert!(store.set_proxy_settings(proxy()).await.is_err());
-    assert_eq!(store.credentials.fixture_count(), before);
+    assert_eq!(store.credentials.count().await, before);
+
+    // Closed pool also fails cleanly with zero newly persisted credentials.
+    store.close().await;
+    assert!(store
+        .set_external_api_settings(ExternalApiSettings {
+            enabled: true,
+            port: 18080,
+            api_key: uuid::Uuid::new_v4().to_string(),
+        })
+        .await
+        .is_err());
+    let reopened = Store::connect(&format!(
+        "sqlite://{}",
+        directory.path().join("settings.db").display()
+    ))
+    .await
+    .unwrap();
+    assert_eq!(reopened.credentials.count().await, before);
+    reopened.close().await;
 }

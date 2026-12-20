@@ -17,7 +17,6 @@ test("Git commit source, localized search and export exclude legacy BYOK and off
   for (const [locale, label, setting] of [
     ["zh-CN", "Git 提交", "Git 提交设置"],
     ["en-US", "Git commit", "Git commit settings"],
-    ["pt-BR", "Commit do Git", "Configurações de commit do Git"],
   ]) {
     const app = await desktop({ "fixture.gitCommits": "yes", "fixture.official": "yes" }, locale);
     await app.press("nav-calls");
@@ -52,7 +51,6 @@ test("Agent Review has a localized source independent of Git commit, BYOK and mo
   for (const [locale, label, all, reason] of [
     ["zh-CN", "Agent 评审", "全部来源", "评审请求指定模型"],
     ["en-US", "Agent Review", "All sources", "Model specified in the review request"],
-    ["pt-BR", "Revisão do agente", "Todas as origens", "Modelo especificado na solicitação de revisão"],
   ]) {
     const app = await desktop({
       "fixture.gitCommits": "yes",
@@ -131,6 +129,7 @@ test("exact source, localized text search, status and overview scope intersect f
   await app.press("calls-export");
   expect(JSON.parse(app.storage()["fixture.exportQuery"])).toEqual(query(app));
   expect(JSON.parse(app.storage()["fixture.exportIds"])).toEqual(["sample-1"]);
+  await app.press("calls-export-dismiss");
   await app.clear("calls-search");
   await app.type("calls-search", "Cursor 推理");
   await app.wait(200);
@@ -146,9 +145,8 @@ test("exact source, localized text search, status and overview scope intersect f
 
 test("each source is distinct and overview links replace previous source filters", async () => {
   const app = await desktop({ "fixture.windowCalls": "yes" });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.press("nav-calls");
   for (const [title, source, id] of [
     ["Cursor editor route", "cursor_editor", "sample-0"], ["Model test", "model_test", "test-1"],
@@ -192,7 +190,6 @@ test("the minimum window distinguishes the editor route from inference in every 
   for (const [locale, source, all, inference, editorRoute, callId] of [
     ["zh-CN", "来源", "全部来源", "Cursor 推理", "Cursor 编辑器入口", "调用 ID"],
     ["en-US", "Source", "All sources", "Cursor inference", "Cursor editor route", "call ID"],
-    ["pt-BR", "Origem", "Todas as origens", "Inferência do Cursor", "Rota do editor Cursor", "ID da chamada"],
   ]) {
     const app = await desktop({}, locale);
     await app.press("overview-view-calls");
@@ -218,7 +215,6 @@ test("minimum request log fits the search hint, running status and aligned token
   for (const [locale, status, running, input, output, search] of [
     ["zh-CN", "状态", "进行中", "输入 Token", "输出 Token", "搜索模型、来源、调用 ID 或会话 ID"],
     ["en-US", "Status", "In progress", "Input tokens", "Output tokens", "Search by model, source, call ID, or session ID"],
-    ["pt-BR", "Status", "Em andamento", "Tokens de entrada", "Tokens de saída", "Modelo, origem, ID da chamada ou da sessão"],
   ]) {
     const app = await desktop({}, locale);
     await app.press("nav-calls");
@@ -235,7 +231,7 @@ test("minimum request log fits the search hint, running status and aligned token
     expect(statusColumn.width).toBeGreaterThanOrEqual(114);
     expect(layout("call-status-three").x).toBe(statusColumn.x);
     expect(app.accessibility("call-status-three")?.name).toContain(running);
-    for (const [heading, value, minimum] of [[input, locale === "pt-BR" ? "1.280" : "1,280", 105], [output, "80", 91]] as const) {
+    for (const [heading, value, minimum] of [[input, "1,280", 105], [output, "80", 91]] as const) {
       const column = layout(`text:${heading}`);
       const cell = layout(`calls-list >> text:${value}`);
       expect(column.width).toBeGreaterThanOrEqual(minimum);

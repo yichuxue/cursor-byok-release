@@ -18,8 +18,7 @@ const inferenceScope = "Starts the local HTTPS proxy and applies Cursor proxy se
 
 test("system language resolves regional variants and returns after a manual override", async () => {
   for (const [locale, label] of [
-    ["zh-Hans-US", "界面语言"], ["en-GB", "Interface language"],
-    ["pt-PT", "Idioma da interface"], ["fr-FR", "Interface language"],
+    ["zh-Hans-US", "界面语言"], ["en-GB", "Interface language"], ["fr-FR", "Interface language"],
   ]) {
     const app = await desktop(undefined, locale);
     await app.press("nav-settings");
@@ -46,10 +45,11 @@ test("desktop chrome and the usage charts fit the smallest window", async () => 
   expect(app.shows("models-default-alpha")).toBe(true);
   await app.press("status-theme");
   expect(app.storage()["settings.theme"]).toBe("dark");
-  await app.press("status-database");
+  expect(app.layout("status-database")).toMatchObject({ hidden: false, clipped: false });
+  await app.press("nav-settings");
   expect(app.layout("label:系统设置滚动条")).toMatchObject({ hidden: false, clipped: false });
-  expect(app.texts()).toContain("开发版使用独立数据库，数据不会与安装版同步。");
-  expect(app.accessibility("settings-records")?.name).toBe("调用记录 1,234 条 · 追踪记录 47 条");
+  expect(app.shows("cursor-proxy-card")).toBe(true);
+  expect(app.shows("external-card")).toBe(true);
   await app.press("nav-calls");
   expect(app.layout("text:alpha-1")?.width).toBeGreaterThanOrEqual(100);
 });
@@ -144,7 +144,6 @@ test("the known subtotal stays visible when some calls lack a price, even at zer
   for (const [locale, pricing, subtotal, detail] of [
     ["en-US", "partial", "$0.18*", "Unpriced calls · 2"],
     ["zh-CN", "partial-zero", "$0.00*", "未计价 2 次"],
-    ["pt-BR", "partial", "$0.18*", "Sem estimativa · 2"],
   ]) {
     const app = await open("./src/fixtures/Desktop.tsx", {
       platform: "macos", width: 820, height: 558, locale, storage: { "fixture.pricing": pricing },
@@ -166,7 +165,7 @@ test("a positive subcent estimate is distinct from zero", async () => {
 test("the request log shows the call estimate or explains missing rates and usage", async () => {
   for (const [locale, pricing, label, message] of [
     ["en-US", "subcent", "Est. cost · $0.000197", "Local estimate at call time. See your provider’s bill for actual charges."],
-    ["pt-BR", "partial-zero", "Custo estimado · $0.00", "Estimativa local na hora da chamada. Confira a cobrança na fatura do provedor."],
+    ["en-US", "partial-zero", "Est. cost · $0.00", "Local estimate at call time. See your provider’s bill for actual charges."],
     ["zh-CN", "missing", "费用估算 · —", "本次调用缺少当时的单价或用量记录。"],
   ]) {
     const app = await desktop({ "fixture.pricing": pricing }, locale);
@@ -207,14 +206,14 @@ test("a failed startup shows recovery advice instead of an empty database and al
   expect(app.shows("models-default-alpha")).toBe(true);
 });
 
-test("a usage failure leaves storage and the request log available", async () => {
+test("a usage failure leaves settings and the request log available", async () => {
   const app = await desktop({ "fixture.usageFailure": "yes" });
   expect(app.shows("overview-retry")).toBe(true);
   expect(app.shows("overview-metrics")).toBe(false);
   await app.press("nav-calls");
   expect(app.texts()).toContain("alpha-1");
   await app.press("nav-settings");
-  expect(app.accessibility("settings-records")?.name).toBe("1,234 calls · 47 traces");
+  expect(app.shows("cursor-proxy-card")).toBe(true);
 });
 
 test("Cursor takeover shows pending status until a proxy request arrives and model tests cannot verify it", async () => {
@@ -233,9 +232,9 @@ test("Cursor takeover shows pending status until a proxy request arrives and mod
   await app.press("nav-settings");
   expect(app.accessibility("cursor-proxy-url")?.name).toBe("http://127.0.0.1:49152");
   expect(app.accessibility("cursor-settings-applied")?.name).toBe("Cursor settings applied");
-  await app.press("settings-test");
-  await app.press("settings-send");
-  expect(app.texts()).toContain("Test passed");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.accessibility("cursor-editor-status")).toMatchObject(pendingVerification);
 });
 
@@ -333,7 +332,6 @@ test("the proxy verification and unsupported mode remain distinct at minimum wid
   await app.press("nav-settings");
   for (const [locale, name, description] of [
     ["zh-CN", "已接入", "已通过本地代理解析并转发 Cursor 请求。"],
-    ["pt-BR", "Conectado", "Solicitações do Cursor foram verificadas pelo proxy local."],
     ["en-US", observedLocally.name, observedLocally.description],
   ]) {
     await app.press(`settings-language-${locale}`);
@@ -452,43 +450,34 @@ test("a notification during a failed write still refreshes without clearing the 
   expect(app.shows("desktop-error")).toBe(true);
 });
 
-test("closing discards confirmation, but reopening preserves an in-flight test until it finishes", async () => {
+test("closing and reopening preserves an in-flight test until it finishes", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {}, storage: { "fixture.slow": "yes" },
   });
-  await app.press("nav-settings");
-  await app.press("settings-test");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.window("main").pressClose();
   expect(app.quit()).toBe(false);
   expect(app.storage()["fixture.shutdown"]).toBeUndefined();
   await app.reopen();
-  await app.press("nav-settings");
-  expect(app.shows("settings-send")).toBe(false);
-  expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("settings-test");
-  await app.press("settings-send");
-  await app.window("main").pressClose();
-  await app.reopen();
-  await app.press("nav-settings");
-  expect(app.shows("settings-stop")).toBe(true);
-  expect(app.shows("settings-test")).toBe(false);
+  await app.press("nav-models");
+  expect(app.shows("models-stop-alpha")).toBe(true);
+  expect(app.shows("models-test-status-alpha >> text:Testing…")).toBe(true);
   await app.wait(2100);
-  expect(app.texts()).toContain("Test passed");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["alpha"]));
   await app.quitRequest();
   expect(app.storage()["fixture.shutdown"]).toBe("done");
   expect(app.quit()).toBe(true);
 });
 
-test("refreshing shows the active test separately from Cursor and stopping only cancels this test", async () => {
+test("the request log shows the active test separately from Cursor and stopping only cancels this test", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {}, storage: { "fixture.slow": "yes" },
   });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.press("nav-calls");
-  await app.press("refresh");
   await app.press("calls-filter-running");
   expect(app.texts().join(" ")).toContain("Model test");
   expect(app.texts().join(" ")).toContain("BYOK");
@@ -498,22 +487,19 @@ test("refreshing shows the active test separately from Cursor and stopping only 
   await app.press("overview-view-calls");
   expect(app.texts().join(" ")).toContain("Cursor inference");
   expect(app.texts().join(" ")).toContain("Model test");
-  await app.press("nav-settings");
-  await app.press("settings-stop");
-  expect(app.texts()).toContain("Test canceled");
-  expect(app.texts()).not.toContain("Test passed");
-  expect(app.texts()).not.toContain("Test failed");
+  await app.press("nav-models");
+  await app.press("models-stop-alpha");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "Canceled" });
   await app.press("nav-calls");
   await app.press("calls-filter-running");
   expect(app.texts()).toContain("local-3");
   expect(app.texts().join(" ")).not.toContain("Model test");
   await app.press("calls-filter-cancelled");
   expect(app.texts().join(" ")).toContain("Model test");
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.wait(2100);
-  expect(app.texts()).toContain("Test passed");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["alpha", "alpha"]));
 });
 
@@ -521,15 +507,15 @@ test("model writes are disabled during a test and enabled again when it finishes
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {}, storage: { "fixture.slow": "yes" },
   });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
   await app.press("nav-models");
-  expect(app.accessibility("refresh")?.disabled).toBe(false);
-  await app.press("refresh");
+  await app.press("models-test-alpha");
+  expect(app.accessibility("refresh")?.disabled).toBe(true);
+  expect(app.accessibility("models-batch-test")?.disabled).toBe(true);
   expect(app.accessibility("models-add")?.disabled).toBe(true);
   expect(app.accessibility("models-set-default-beta")?.disabled).toBe(true);
   await app.wait(2100);
+  expect(app.accessibility("refresh")?.disabled).toBe(false);
+  expect(app.accessibility("models-batch-test")?.disabled).toBe(false);
   expect(app.accessibility("models-add")?.disabled).toBe(false);
   expect(app.accessibility("models-set-default-beta")?.disabled).toBe(false);
   await app.press("models-set-default-beta");
@@ -538,25 +524,23 @@ test("model writes are disabled during a test and enabled again when it finishes
 
 test("a failed model test is not reported as cancelled", async () => {
   const app = await desktop({ "fixture.failed": "yes" });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
-  expect(app.texts()).toContain("Test failed");
-  expect(app.texts()).not.toContain("Test canceled");
-  expect(app.shows("settings-stop")).toBe(false);
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "Failed" });
+  expect(app.shows("models-stop-alpha")).toBe(false);
+  await app.press("models-test-status-alpha");
+  expect(app.accessibility("model-test-status")?.name).toBe("Test failed");
+  expect(app.shows("model-test-cancelled")).toBe(false);
 });
 
-test("testing from settings requires an explicitly selected default model", async () => {
+test("when enabled models exist without a default, one is automatically selected", async () => {
   const app = await desktop({ "fixture.noDefault": "yes" });
-  await app.press("nav-settings");
-  expect(app.texts()).toContain("Choose a default model in Models to test it here.");
-  expect(app.shows("settings-test")).toBe(false);
-  await app.press("settings-models");
-  expect(app.shows("models-no-default")).toBe(true);
-  await app.press("models-set-default-beta");
+  await app.press("nav-models");
+  expect(app.shows("models-default-alpha")).toBe(true);
   expect(app.shows("models-no-default")).toBe(false);
-  await app.press("nav-settings");
-  expect(app.shows("settings-test")).toBe(true);
+  await app.press("models-set-default-beta");
+  expect(app.shows("models-default-beta")).toBe(true);
+  expect(app.shows("models-default-alpha")).toBe(false);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
 });
 
@@ -579,26 +563,6 @@ test("calls without an outcome or reported usage do not show a failure rate or a
   await app.press("overview-calls-cancelled");
   expect(app.texts()).toContain("beta-2");
   expect(app.texts()).not.toContain("alpha-1");
-});
-
-test("Portuguese groups use plural labels but individual calls and attempts use singular labels", async () => {
-  for (const [status, id, single, group] of [
-    ["completed", "one", "Concluída", "Concluídas"],
-    ["cancelled", "two", "Cancelada", "Canceladas"],
-    ["interrupted", "one", "Interrompida", "Interrompidas"],
-  ]) {
-    const app = await desktop({
-      "fixture.unknownUsage": status === "completed" ? "" : "yes",
-      [`fixture.attempts.${id}`]: JSON.stringify([{ id: "attempt", number: 1, status, sendState: "unknown" }]),
-    }, "pt-BR");
-    expect(app.accessibility(`overview-calls-${status}`)?.name).toContain(group);
-    await app.press(`overview-calls-${status}`);
-    expect(app.accessibility(`calls-filter-${status}`)).toMatchObject({ name: group, selected: true });
-    expect(app.accessibility(`call-status-${id}`)?.name).toContain(`· ${single}.`);
-    await app.press(`call-status-${id}`);
-    await app.press("call-tab-attempts");
-    expect(app.accessibility("attempt-1-status")?.name).toBe(single);
-  }
 });
 
 test("overview status links reset only the query and page; tabs and reopening retain filters", async () => {
@@ -672,9 +636,8 @@ test("request status shows the send stage and evidence-based retry guidance", as
 
 test("a provider error can have a response without being a successful test", async () => {
   const app = await desktop({ "fixture.failed": "yes" });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.press("nav-calls");
   await app.press("calls-filter-error");
   await app.press("call-status-test-1");
@@ -686,7 +649,7 @@ test("a provider error can have a response without being a successful test", asy
 });
 
 test("call details distinguish same-name targets and unknown response metadata in a small window", async () => {
-  for (const [locale, firstText] of [["zh-CN", "首字耗时"], ["en-US", "Time to first text"], ["pt-BR", "Tempo até o 1º texto"]]) {
+  for (const [locale, firstText] of [["zh-CN", "首字耗时"], ["en-US", "Time to first text"]]) {
     const app = await open("./src/fixtures/Desktop.tsx", {
       platform: "macos", width: 820, height: 558, locale, storage: { "fixture.windowCalls": "yes" },
     });
@@ -727,7 +690,6 @@ test("send attempts load on demand, preserve distinct destinations, and fit a sm
   for (const [locale, title, first, responded] of [
     ["zh-CN", "发送尝试", "第 1 次尝试", "已收到响应，请查看上方结果"],
     ["en-US", "Send attempts", "Attempt 1", "Response received, check the result above"],
-    ["pt-BR", "Tentativas de envio", "Tentativa 1", "Resposta recebida, veja o resultado acima"],
   ]) {
     const app = await open("./src/fixtures/Desktop.tsx", { platform: "macos", width: 820, height: 558, locale });
     await app.press("overview-view-calls");
@@ -744,7 +706,7 @@ test("send attempts load on demand, preserve distinct destinations, and fit a sm
     expect(app.accessibility("attempt-1-response")?.name).toBe("—");
     expect(app.accessibility("attempt-1-duration")?.name).toBe("0 ms");
     expect(app.layout("call-attempts-list")).toMatchObject({ hidden: false, clipped: false });
-    const bar = locale === "zh-CN" ? `${title}滚动条` : locale === "pt-BR" ? `Barra de rolagem: ${title}` : `${title} scrollbar`;
+    const bar = locale === "zh-CN" ? `${title}滚动条` : `${title} scrollbar`;
     expect(app.viewStyle(`label:${bar}`)?.effectiveOpacity).toBe(1);
     await app.scroll("call-attempts-list", 280);
     expect(app.texts()).toContain(responded);
@@ -775,9 +737,8 @@ test("refreshing the same call keeps the expanded attempt and scroll position du
       ]),
     },
   });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.press("nav-calls");
   await app.press("call-status-test-1");
   await app.press("call-tab-attempts");
@@ -938,7 +899,6 @@ test("request log page size resets the page and controls fit the minimum window"
   for (const [locale, next, size, summary] of [
     ["zh-CN", "下一页", "50 条/页", "第 1–50 条，共 103 条"],
     ["en-US", "Next page", "50 per page", "1–50 of 103"],
-    ["pt-BR", "Próxima página", "50 por página", "1–50 de 103"],
   ]) {
     const app = await open("./src/fixtures/Desktop.tsx", {
       platform: "macos", width: 820, height: 558, locale, storage: { "fixture.history": "103" },
@@ -979,9 +939,8 @@ test("request log moves back when the final running call on a page completes", a
     platform: "macos", width: 960, height: 640, locale: "en-US", clock: {},
     storage: { "fixture.history": "60", "fixture.slow": "yes" },
   });
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-send");
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
   await app.press("nav-calls");
   await app.press("calls-filter-running");
   await app.press("Next page");
@@ -1007,15 +966,14 @@ test("request log retries independently and distinguishes an empty history from 
 });
 
 test("model controls fit the smallest window in every language", async () => {
-  for (const locale of ["zh-CN", "en-US", "pt-BR"]) {
+  for (const locale of ["zh-CN", "en-US"]) {
     const app = await open("./src/fixtures/Desktop.tsx", { platform: "macos", width: 820, height: 558, locale });
     await app.press("nav-models");
-    for (const selector of ["models-search", "models-add", "channels-toggle-south", "channels-edit-south", "models-set-default-beta", "models-test-beta"]) {
+    for (const selector of ["models-search", "models-batch-test", "models-add", "channels-toggle-south", "channels-edit-south", "models-set-default-beta", "models-test-beta"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
     }
     await app.press("models-test-beta");
-    expect(app.layout("models-send")).toMatchObject({ hidden: false, clipped: false });
-    await app.press("models-cancel-test");
+    expect(app.layout("models-test-status-beta")).toMatchObject({ hidden: false, clipped: false });
     await app.press("models-add");
     expect(app.layout("channels-backdrop")).toMatchObject({ width: 820, height: 558 });
     expect(app.layout("channels-close")?.y).toBeGreaterThan(30);
@@ -1025,22 +983,25 @@ test("model controls fit the smallest window in every language", async () => {
   }
 });
 
-test("channel and model column labels are visible in the smallest window", async () => {
+test("unified channel and model table labels are visible in the smallest window", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", { platform: "macos", width: 820, height: 558, locale: "en-US" });
   await app.press("nav-models");
-  for (const label of ["Channel", "Service host", "Protocol", "Models"]) {
-    expect(app.layout(`channels-table >> text:${label}`)).toMatchObject({ hidden: false, clipped: false });
+  expect(app.count("role:table")).toBe(1);
+  for (const label of ["Channel / Model", "Host / Model ID", "Protocol / Default", "Actions"]) {
+    expect(app.layout(`channels-header >> text:${label}`)).toMatchObject({ hidden: false, clipped: false });
   }
-  expect(app.count("channels-table >> text:Actions")).toBe(3);
-  for (const label of ["Display name", "Model ID", "Actions"]) {
-    expect(app.layout(`models-table-north >> text:${label}`)).toMatchObject({ hidden: false, clipped: false });
+  for (const label of ["North", "1", "north.invalid", "OpenAI Chat", "Edit"]) {
+    expect(app.layout(`channels-row-north >> text:${label}`)).toMatchObject({ hidden: false, clipped: false });
   }
+  for (const label of ["Alpha", "200K", "alpha-1", "Default model", "Test"]) {
+    expect(app.layout(`models-row-alpha >> text:${label}`)).toMatchObject({ hidden: false, clipped: false });
+  }
+  expect(app.layout("models-settings-alpha")).toMatchObject({ hidden: false, clipped: false });
 });
 
-test("each channel owns an independently collapsible model table", async () => {
+test("each channel card owns an independently collapsible model list", async () => {
   const app = await desktop();
   await app.press("nav-models");
-  expect(app.count("role:table")).toBe(3);
   for (const [channel, model] of [["north", "alpha"], ["south", "beta"]]) {
     expect(app.shows(`channels-table >> channels-row-${channel} >> channels-edit-${channel}`)).toBe(true);
     expect(app.shows(`channels-group-${channel} >> models-table-${channel} >> models-row-${model}`)).toBe(true);
@@ -1097,7 +1058,7 @@ test("an empty model list offers setup rather than filter recovery", async () =>
   expect(app.storage()["fixture.discoveries"]).toBeUndefined();
 });
 
-test("first use opens channel setup then the selected model confirmation, never sends by itself", async () => {
+test("first use opens channel setup then models page, never sends by itself", async () => {
   const app = await desktop({ "fixture.empty": "yes", "fixture.history": "0" });
   expect(app.texts()).toContain("Add your first model");
   await app.press("overview-setup-action");
@@ -1112,22 +1073,22 @@ test("first use opens channel setup then the selected model confirmation, never 
   await app.press("nav-overview");
   expect(app.texts()).toContain("Try a model");
   await app.press("overview-setup-action");
-  expect(app.shows("models-send")).toBe(true);
-  await app.press("models-cancel-test");
+  expect(app.accessibility("nav-models")?.selected).toBe(true);
+  expect(app.shows("models-test-channel-1-first-model")).toBe(true);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("nav-overview");
-  await app.press("overview-setup-action");
-  await app.press("models-send");
+  await app.press("models-test-channel-1-first-model");
+  expect(app.accessibility("models-test-status-channel-1-first-model")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["channel-1-first-model"]));
   await app.press("nav-overview");
   expect(app.shows("overview-setup")).toBe(false);
   expect(app.accessibility("cursor-editor-status")?.name).toBe("Off");
 });
 
-test("first use never chooses between models or fabricates a channel for disabled models", async () => {
+test("first use auto-selects a default and never fabricates a channel for disabled models", async () => {
   const app = await desktop({ "fixture.history": "0", "fixture.noDefault": "yes" });
   await app.press("overview-setup-action");
-  expect(app.shows("models-send")).toBe(false);
+  expect(app.shows("models-default-alpha")).toBe(true);
+  expect(app.storage()["fixture.tests"]).toBeUndefined();
   for (const [channel, model] of [["north", "alpha-1"], ["south", "beta-2"]]) {
     await app.press(`channels-edit-${channel}`);
     await app.press(`channels-model-${model}`);
@@ -1191,82 +1152,50 @@ test("model search reveals matches under their channel and restores collapsed ta
   expect(app.storage()["fixture.tests"]).toBeUndefined();
 });
 
-test("a non-default model needs fresh confirmation after cancellation or navigation", async () => {
+test("testing a non-default model runs inline without changing the default", async () => {
   const app = await desktop();
   await app.press("nav-models");
   await app.press("models-test-beta");
-  expect(app.texts().join(" ")).toContain("You may be charged");
-  await app.press("models-cancel-test");
-  expect(app.shows("models-send")).toBe(false);
-  await app.press("models-test-alpha");
-  await app.press("nav-settings");
-  expect(app.shows("settings-send")).toBe(false);
-  await app.press("nav-models");
-  expect(app.shows("models-send")).toBe(false);
-  await app.press("models-test-beta");
-  expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("models-send");
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
-  expect(app.texts()).toContain("Test passed");
+  expect(app.accessibility("models-test-status-beta")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.shows("models-default-alpha")).toBe(true);
   expect(app.shows("models-default-beta")).toBe(false);
-  await app.press("models-dismiss");
-  expect(app.texts()).not.toContain("Test passed");
 });
 
-test("a model confirmation stays bound to the selected row while filtering and refreshing", async () => {
-  const app = await open("./src/fixtures/Desktop.tsx", {
-    platform: "macos", width: 960, height: 640, locale: "en-US", clock: {}, storage: { "fixture.live": "yes" },
-  });
-  await app.press("nav-models");
-  await app.press("models-test-beta");
-  await app.type("models-search", "north");
-  expect(app.shows("models-row-beta")).toBe(false);
-  expect(app.texts().join(" ")).toContain("beta-2");
-  await app.wait(550);
-  expect(app.accessibility("models-send")?.disabled).toBe(true);
-  expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.wait(650);
-  expect(app.accessibility("models-send")?.disabled).toBe(false);
-  await app.press("models-send");
-  expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
-  expect(app.shows("models-default-alpha")).toBe(true);
-});
-
-test("a model test without a default can still be stopped after collapsing its channel and reopening", async () => {
+test("a model test can still be stopped after collapsing its channel and reopening", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 960, height: 640, locale: "en-US", clock: {},
     storage: { "fixture.noDefault": "yes", "fixture.slow": "yes" },
   });
   await app.press("nav-models");
+  expect(app.shows("models-default-alpha")).toBe(true);
   await app.press("models-test-beta");
-  await app.press("models-send");
+  expect(app.shows("models-stop-beta")).toBe(true);
   await app.press("channels-toggle-south");
   expect(app.shows("models-row-beta")).toBe(false);
-  expect(app.shows("models-stop")).toBe(true);
-  for (const selector of ["models-add", "channels-edit-north", "models-set-default-alpha", "models-test-alpha"]) {
+  for (const selector of ["models-add", "models-batch-test", "channels-edit-north"]) {
     expect(app.accessibility(selector)?.disabled).toBe(true);
   }
+  expect(app.accessibility("models-test-alpha")?.disabled).toBe(false);
   await app.window("main").pressClose();
   await app.reopen();
   await app.press("nav-models");
-  await app.press("models-stop");
-  expect(app.texts()).toContain("Test canceled");
+  await app.press("channels-toggle-south");
+  expect(app.shows("models-stop-beta")).toBe(true);
+  await app.press("models-stop-beta");
+  expect(app.accessibility("models-test-status-beta")).toMatchObject({ role: "button", name: "Canceled" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
-  expect(app.shows("models-no-default")).toBe(true);
+  expect(app.shows("models-default-alpha")).toBe(true);
   expect(app.accessibility("models-test-alpha")?.disabled).toBe(false);
 });
 
-test("retrying a failed model test also needs confirmation", async () => {
+test("retrying a failed model test runs inline again", async () => {
   const app = await desktop({ "fixture.failed": "yes" });
   await app.press("nav-models");
   await app.press("models-test-beta");
-  await app.press("models-send");
-  expect(app.texts()).toContain("Test failed");
-  expect(app.shows("models-stop")).toBe(false);
+  expect(app.accessibility("models-test-status-beta")).toMatchObject({ role: "button", name: "Failed" });
+  expect(app.shows("models-stop-beta")).toBe(false);
   await app.press("models-test-beta");
-  expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
-  await app.press("models-send");
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta", "beta"]));
 });
 
@@ -1361,10 +1290,15 @@ test("the same upstream model in two channels can be disabled and reselected ind
   await app.press("nav-models");
   for (const id of ["north", "south"]) {
     await app.press(`channels-edit-${id}`);
-    expect(app.value("models-api-key")).toBe("");
+    expect(app.value("models-api-key")).toBe(`fixture-${id}-key`);
+    expect(app.accessibility("models-api-key-toggle")?.name).toBe("Show API key");
+    await app.press("models-api-key-toggle");
+    expect(app.accessibility("models-api-key-toggle")?.name).toBe("Hide API key");
+    await app.press("models-api-key-toggle");
+    expect(app.accessibility("models-api-key-toggle")?.name).toBe("Show API key");
     if (id === "north") {
       expect(app.accessibility("channels-model-alpha-1")?.checked).toBe("true");
-      expect(app.accessibility("channels-model-alpha-1")?.disabled).toBe(true);
+      expect(app.accessibility("channels-model-alpha-1")?.disabled).toBe(false);
     }
     await app.press("channels-fetch");
     await app.press("channels-model-gamma-3");
@@ -1423,7 +1357,50 @@ test("changing the channel URL invalidates credentials before a new lookup", asy
   await app.press("models-cancel");
   await app.press("channels-edit-south");
   expect(app.value("models-url")).toBe("https://south.invalid");
-  expect(app.value("models-api-key")).toBe("");
+  expect(app.value("models-api-key")).toBe("fixture-south-key");
+  expect(app.accessibility("channels-key-note")?.name).not.toContain("Leave blank to keep");
+  // Editing the path on the same host or switching protocol keeps the saved API key intact.
+  await app.type("models-url", "/api/v4");
+  expect(app.value("models-api-key")).toBe("fixture-south-key");
+  expect(app.accessibility("channels-key-note")?.name).not.toContain("Enter the API key");
+  await app.press("models-protocol-openai-chat");
+  expect(app.value("models-api-key")).toBe("fixture-south-key");
+  expect(app.accessibility("channels-key-note")?.name).not.toContain("Enter the API key");
+});
+
+test("typing API key before URL on a new channel preserves the API key and key load failures surface guidance", async () => {
+  const app = await desktop();
+  await app.press("nav-models");
+  await app.press("models-add");
+  await app.type("models-api-key", "new-channel-secret");
+  await app.type("models-url", "https://example.invalid/v1");
+  expect(app.value("models-api-key")).toBe("new-channel-secret");
+  await app.press("channels-fetch");
+  expect(app.storage()["fixture.discoveries"]).toBe(JSON.stringify([""]));
+  await app.press("models-cancel");
+
+  const slowKey = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.slowKeyRead": "yes" },
+  });
+  await slowKey.press("nav-models");
+  await slowKey.press("channels-edit-south");
+  expect(slowKey.enabled("models-api-key-toggle")).toBe(false);
+  expect(slowKey.enabled("channels-fetch")).toBe(false);
+  expect(slowKey.enabled("models-save")).toBe(false);
+  await slowKey.wait(450);
+  expect(slowKey.value("models-api-key")).toBe("fixture-south-key");
+  expect(slowKey.enabled("models-api-key-toggle")).toBe(true);
+  expect(slowKey.enabled("channels-fetch")).toBe(true);
+  expect(slowKey.enabled("models-save")).toBe(true);
+
+  const keyFailed = await desktop({ "fixture.keyError": "credentials unavailable" });
+  await keyFailed.press("nav-models");
+  await keyFailed.press("channels-edit-south");
+  expect(keyFailed.value("models-api-key")).toBe("");
+  expect(keyFailed.shows("channels-key-error")).toBe(true);
+  expect(keyFailed.accessibility("channels-key-error")?.name).toContain("Credentials unavailable");
+  expect(keyFailed.accessibility("channels-key-note")?.name).not.toContain("Leave blank to keep");
 });
 
 test("channel forms reject complete model and inference endpoint URLs", async () => {
@@ -1489,20 +1466,15 @@ test("language and appearance changes persist across desktop launches", async ()
   expect(restored.accessibility("settings-theme-dark")?.checked).toBe("true");
 });
 
-test("testing the new default model requires confirmation and sends exactly once", async () => {
+test("testing the new default model runs inline and sends exactly once", async () => {
   const app = await desktop();
   await app.press("nav-models");
   await app.press("models-set-default-beta");
   expect(app.shows("models-default-beta")).toBe(true);
   expect(app.shows("models-default-alpha")).toBe(false);
-  await app.press("nav-settings");
-  await app.press("settings-test");
-  await app.press("settings-cancel");
   expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("settings-test");
-  expect(app.storage()["fixture.tests"]).toBeUndefined();
-  await app.press("settings-send");
-  expect(app.texts()).toContain("Test passed");
+  await app.press("models-test-beta");
+  expect(app.accessibility("models-test-status-beta")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["beta"]));
   expect(app.requests()).toHaveLength(0);
 });

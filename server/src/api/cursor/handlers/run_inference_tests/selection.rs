@@ -99,25 +99,29 @@ async fn client_bidi_rejects_unknown_explicit_subagent_destinations() {
         "plugin:unknown/provider/model",
         "plugin:",
     ] {
-        for overridden in [false, true] {
-            let mut request = run(&parent.model_hash);
-            if overridden {
-                request
-                    .subagent_model_overrides
-                    .push(pb::RunInferenceSubagentModelOverride {
-                        subagent_type: "explore".into(),
-                        selection: Some(Selection::Model(selected(identity))),
-                    });
-            } else {
-                request.selected_subagent_models.push(selected(identity));
-            }
-            assert_eq!(
-                append_raw_expect_status(&router, encoded("unknown-child", 0, request)).await,
-                StatusCode::BAD_REQUEST
-            );
-            assert!(inference.route("unknown-child").is_none());
-        }
+        let mut request = run(&parent.model_hash);
+        request
+            .subagent_model_overrides
+            .push(pb::RunInferenceSubagentModelOverride {
+                subagent_type: "explore".into(),
+                selection: Some(Selection::Model(selected(identity))),
+            });
+        assert_eq!(
+            append_raw_expect_status(&router, encoded("unknown-child", 0, request)).await,
+            StatusCode::BAD_REQUEST
+        );
+        assert!(inference.route("unknown-child").is_none());
     }
+    // Advisory `selected_subagent_models` tolerates stale/unknown picker entries without blocking.
+    let mut picker_request = run(&parent.model_hash);
+    picker_request
+        .selected_subagent_models
+        .push(selected("stale-disabled-byok-hash"));
+    append_raw(&router, encoded("stale-picker-entry", 0, picker_request)).await;
+    assert!(matches!(
+        inference.route("stale-picker-entry"),
+        Some(InferenceRoute::Local(_))
+    ));
     assert!(provider.requests().is_empty());
     assert_eq!(hits.load(Ordering::SeqCst), 0);
     inference.shutdown().await;
@@ -201,39 +205,59 @@ async fn client_bidi_rejects_unknown_plugin_parents_without_sending() {
 
 #[tokio::test]
 async fn client_bidi_followup_rechecks_selection_before_processing_a_queued_invocation() {
-    reject_followup(|request| {
-        request
-            .selected_subagent_models
-            .push(selected("unknown-model"));
-    })
+    reject_followup(
+        |request| {
+            request
+                .subagent_model_overrides
+                .push(pb::RunInferenceSubagentModelOverride {
+                    subagent_type: "explore".into(),
+                    selection: Some(Selection::Model(selected("unknown-model"))),
+                });
+        },
+        "neither configured locally nor in the official catalog",
+    )
     .await;
 }
 
 #[tokio::test]
 async fn client_bidi_rejects_another_handshake_without_rerouting_a_queued_invocation() {
-    reject_followup(|request| request.conversation_id = "another-conversation".into()).await;
-    reject_followup(|request| {
-        request.requested_model.as_mut().unwrap().parameters.push(
-            pb::InferenceModelParameterValue {
-                id: "reasoning_effort".into(),
-                value: "high".into(),
-            },
-        );
-    })
+    const DUPLICATE_RUN_REQUEST: &str = "RunInference permits only one RunRequest at sequence zero";
+    reject_followup(
+        |request| request.conversation_id = "another-conversation".into(),
+        DUPLICATE_RUN_REQUEST,
+    )
     .await;
-    reject_followup(|request| {
-        request
-            .subagent_model_overrides
-            .push(pb::RunInferenceSubagentModelOverride {
-                subagent_type: "explore".into(),
-                selection: Some(Selection::Disabled(true)),
-            });
-    })
+    reject_followup(
+        |request| {
+            request.requested_model.as_mut().unwrap().parameters.push(
+                pb::InferenceModelParameterValue {
+                    id: "reasoning_effort".into(),
+                    value: "high".into(),
+                },
+            );
+        },
+        DUPLICATE_RUN_REQUEST,
+    )
     .await;
-    reject_followup(|_| {}).await;
+    reject_followup(
+        |request| {
+            request
+                .subagent_model_overrides
+                .push(pb::RunInferenceSubagentModelOverride {
+                    subagent_type: "explore".into(),
+                    selection: Some(Selection::Disabled(true)),
+                });
+        },
+        DUPLICATE_RUN_REQUEST,
+    )
+    .await;
+    reject_followup(|_| {}, DUPLICATE_RUN_REQUEST).await;
 }
 
-async fn reject_followup(change: impl FnOnce(&mut pb::RunInferenceRunRequest)) {
+async fn reject_followup(
+    change: impl FnOnce(&mut pb::RunInferenceRunRequest),
+    expected_message: &str,
+) {
     let (_directory, store) = temp_store().await;
     let parent = store.create_model(&model_input()).await.unwrap();
     let provider = FakeProvider::default();
@@ -299,6 +323,13 @@ async fn reject_followup(change: impl FnOnce(&mut pb::RunInferenceRunRequest)) {
     assert_eq!(frames[0].0, connect::END_STREAM_FLAG);
     let error: serde_json::Value = serde_json::from_slice(&frames[0].1).unwrap();
     assert_eq!(error["error"]["code"], "invalid_argument");
+    assert!(
+        error["error"]["message"]
+            .as_str()
+            .unwrap()
+            .contains(expected_message),
+        "unexpected followup error: {error}"
+    );
     assert!(output.next().await.is_none());
     assert!(provider.requests().is_empty());
     assert!(store.llm_calls(1).await.unwrap().is_empty());

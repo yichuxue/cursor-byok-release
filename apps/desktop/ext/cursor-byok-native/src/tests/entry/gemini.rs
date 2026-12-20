@@ -1,12 +1,12 @@
-use super::{launch, quit};
+use super::{expect_editor_status, launch_desktop, quit, wait_for_test_passed};
+use crate::{ModelLimits, tests::recorded_calls};
 
 #[test]
-fn gemini_from_the_production_entry_discovers_and_tests_text_with_explicit_confirmation()
--> Result<(), String> {
+fn gemini_from_the_production_entry_discovers_and_tests_text() -> Result<(), String> {
     let directory = tempfile::tempdir().unwrap();
     let server = tokio::runtime::Runtime::new().unwrap();
     let (url, mut requests) = server.block_on(crate::tests::gemini::provider());
-    let mut app = launch(&directory)?;
+    let (mut app, runtime) = launch_desktop(&directory)?;
     app.wait_for("overview-add-model")?;
     app.press("nav-models")?;
     app.press("models-add")?;
@@ -33,14 +33,24 @@ fn gemini_from_the_production_entry_discovers_and_tests_text_with_explicit_confi
     app.press("models-save")?;
     app.wait_for("Test gemini-text")?;
     assert!(requests.is_empty());
+    let saved = server.block_on(runtime.snapshot())?;
+    assert_eq!(saved.models.len(), 1);
+    assert_eq!(saved.models[0].context_window_tokens, Some(1_048_576));
+    assert_eq!(
+        server
+            .block_on(runtime.model_limits(&saved.models[0].id, &saved.models[0].test_version))?,
+        ModelLimits {
+            context_window_tokens: "1048576".into(),
+            max_output_tokens: String::new(),
+        }
+    );
     app.press("Test gemini-text")?;
-    app.wait_for("Confirm and send")?;
-    assert!(requests.is_empty());
-    app.press("models-send")?;
-    app.wait_for("Test passed")?;
+    wait_for_test_passed(&mut app, &saved.models[0].id)?;
     assert_eq!(requests.try_recv(), Ok("model"));
-    super::expect_editor_status(&mut app, "Off")?;
-    assert!(!app.screen().matches("id:setup-next")?);
+    let calls = server.block_on(recorded_calls(&runtime));
+    assert_eq!(calls.len(), 1);
+    assert_eq!(calls[0].context_window_tokens, Some(1_048_576));
+    expect_editor_status(&mut app, "Off")?;
     assert!(requests.is_empty());
     quit(app)?;
     Ok(())

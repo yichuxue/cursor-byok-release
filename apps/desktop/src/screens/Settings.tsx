@@ -1,28 +1,19 @@
-import type { ChannelRow, Gateway, ModelRow, ModelTestReceipt, Snapshot } from "cursor-byok/native";
-import { appInfo, computed, effect, platform, Scroll, setColorScheme, signal, Storage, Text, View, type ViewRef } from "nsh";
+import type { Snapshot } from "cursor-byok/native";
+import { cleanup, effect, platform, Scroll, setColorScheme, signal, Storage, Text, View, type ViewRef } from "nsh";
 import { Button, Radio, RadioGroup } from "nsh/base";
 import { setLocale, t } from "nsh/i18n";
-import { isInstalledBuild } from "../shell/Build";
 import { scrollbar } from "../ui/Scrollbar";
-import { count } from "./CallFormat";
-import { modelSetup } from "./ChannelAccess";
-import { CommitSettings, type CommitActions } from "./CommitSettings";
-import { Diagnostics, type DiagnosticsState } from "./Diagnostics";
+import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 import { ExternalApi, type ExternalApiActions } from "./ExternalApi";
 import { GlobalPricing, type GlobalPricingActions } from "./GlobalPricing";
 import { LaunchAtLogin } from "./LaunchAtLogin";
-import { DetachedTest, modelConfirmation, ModelTest, type ModelTesting } from "./ModelTest";
 import { preference } from "./Preferences";
-import { Recording, type RecordingActions } from "./Recording";
-import { Storage as StoragePreview, type StoragePreviewState } from "./Storage";
-import { UpgradeBackups } from "./UpgradeBackups";
 
 const system = { value: "system", label: () => t("settings.system") } as const;
 const languages = [
   system,
   { value: "zh-CN", label: () => "简体中文" },
   { value: "en-US", label: () => "English" },
-  { value: "pt-BR", label: () => "Português (Brasil)" },
 ] as const;
 const themes = [
   system,
@@ -32,6 +23,13 @@ const themes = [
 const startupChoices = [
   { value: "window", label: () => t("settings.startupWindow") },
   { value: "background", label: () => t("settings.startupBackground") },
+] as const;
+const contextPresets = [
+  { value: "200k", label: "200K" },
+  { value: "356k", label: "356K" },
+  { value: "500k", label: "500K" },
+  { value: "800k", label: "800K" },
+  { value: "1m", label: "1M" },
 ] as const;
 
 const language = preference("language", languages, value => setLocale(value === "system" ? null : value), Storage);
@@ -63,72 +61,64 @@ function PreferenceRow<Value extends string>(props: {
   preference: ReturnType<typeof preference<Value>>;
 }) {
   const option = props.preference;
+  const toast = useToast();
+  const toastId = `settings-${option.name}-error`;
+  effect(() => {
+    const operation = option.failure();
+    if (!operation) {
+      toast.clear(toastId);
+      return;
+    }
+    toast.show({
+      id: toastId,
+      testID: toastId,
+      tone: "error",
+      message: () => operation === "read" ? t("settings.preferenceReadFailed")
+        : option.name === "startup" ? t("settings.startupWriteFailed") : t("settings.preferenceWriteFailed"),
+      timeout: null,
+      action: {
+        testID: `settings-${option.name}-retry`,
+        label: () => t("nav.retry"),
+        accessibilityLabel: () => t("nav.retry"),
+        accessibilityHint: () => props.title,
+        disabled: option.busy,
+        busy: option.busy,
+        onPress: () => void option.retry(),
+      },
+    });
+  });
+  cleanup(() => toast.clear(toastId));
+
   return (
     <View class="flex-row flex-wrap items-center justify-between gap-5 px-[18px] py-3.5">
       <Text class="text-[13px] font-semibold text-foreground">{props.title}</Text>
-      <RadioGroup axis="horizontal" accessibilityLabel={props.title} class="flex-row gap-0.5 rounded-[9px] border border-border bg-capsule p-0.5">
+      <RadioGroup axis="horizontal" accessibilityLabel={props.title} style={{ userSelect: "none" }}
+        class="flex-row gap-0.5 rounded-[9px] border border-foreground/[0.08] bg-background p-0.5">
         <Each of={option.choices}>
-          {item => (
-            <Radio
-              testID={`settings-${option.name}-${item().value}`}
-              checked={option.current() === item().value}
-              accessibilityLabel={item().label()}
-              onChange={({ checked }) => { if (checked) void option.update(item().value); }}
-              class={`h-6 items-center justify-center rounded-[7px] px-[9px] focus-visible:ring-2 focus-visible:ring-primary ${
-                option.current() === item().value ? "bg-selected shadow-sm" : "hover:bg-muted"
-              }`}
-            >
-              <Text class={option.current() === item().value ? "text-xs font-semibold text-foreground" : "text-xs font-medium text-muted-foreground"}>
-                {item().label()}
-              </Text>
-            </Radio>
-          )}
+          {item => {
+            const active = () => option.current() === item().value;
+            return (
+              <Radio
+                testID={`settings-${option.name}-${item().value}`}
+                checked={active()}
+                accessibilityLabel={item().label()}
+                onChange={({ checked }) => { if (checked) void option.update(item().value); }}
+                class={`group h-6 items-center justify-center rounded-[7px] border px-[9px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:opacity-50 ${
+                  active()
+                    ? "cursor-default border-foreground/[0.16] bg-selected shadow-sm"
+                    : "cursor-pointer border-transparent bg-transparent hover:bg-foreground/[0.07] active:bg-foreground/[0.12]"
+                }`}
+              >
+                <Text class={`text-xs font-medium transition-colors duration-150 ${
+                  active() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                }`}>
+                  {item().label()}
+                </Text>
+              </Radio>
+            );
+          }}
         </Each>
       </RadioGroup>
-      <If when={option.failure()}>
-        {operation => (
-          <View class="w-full flex-row items-center gap-3">
-            <Text testID={`settings-${option.name}-error`} role="alert" class="min-w-0 flex-1 text-xs text-destructive">
-              {operation() === "read" ? t("settings.preferenceReadFailed")
-                : option.name === "startup" ? t("settings.startupWriteFailed") : t("settings.preferenceWriteFailed")}
-            </Text>
-            <Button testID={`settings-${option.name}-retry`} disabled={option.busy()} busy={option.busy()}
-              accessibilityLabel={t("nav.retry")} accessibilityHint={props.title} onPress={() => void option.retry()}
-              class="h-8 shrink-0 justify-center rounded-lg border border-border px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-              <Text class="text-xs font-medium text-foreground">{t("nav.retry")}</Text>
-            </Button>
-          </View>
-        )}
-      </If>
-    </View>
-  );
-}
-
-function ModelPreflight(props: {
-  model: ModelRow;
-  channel?: ChannelRow;
-  blocked: boolean;
-  onEditChannel: (channel: ChannelRow) => void;
-}) {
-  const enabled = () => props.channel?.hasEnabledGrant;
-  return (
-    <View class="flex-row flex-wrap items-center gap-x-4 gap-y-1 border-t border-border pt-2">
-      <Text testID="preflight-protocol" role="text" class="text-xs text-muted-foreground">
-        {t(props.model.supportsAgent ? "preflight.supported" : "preflight.unsupported")}
-      </Text>
-      <Text testID="preflight-grant" role="text" accessibilityLiveRegion="polite"
-        class={enabled() === false ? "text-xs font-medium text-destructive" : "text-xs text-muted-foreground"}>
-        {t(enabled() === undefined ? "preflight.unknown" : enabled() ? "preflight.enabled" : "preflight.blocked")}
-      </Text>
-      <If when={enabled() === false ? props.channel : undefined}>
-        {channel => (
-          <Button testID="preflight-edit-channel" hasPopup accessibilityLabel={t("channels.editNamed", { name: channel().name })}
-            disabled={props.blocked} onPress={() => props.onEditChannel(channel())}
-            class="h-7 shrink-0 justify-center rounded-lg px-2 hover:bg-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-            <Text class="text-xs font-medium text-primary">{t("channels.edit")}</Text>
-          </Button>
-        )}
-      </If>
     </View>
   );
 }
@@ -162,8 +152,8 @@ function CaCommand(props: { command: string; disabled: boolean }) {
       <View class="flex-row flex-wrap items-center gap-2">
         <Button testID="cursor-ca-copy" accessibilityLabel={t("cursorProxy.selectCommand")} selected={selected()} disabled={props.disabled}
           onPress={() => area.selectAll()}
-          class={`h-7 justify-center rounded-lg px-2 disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary ${
-            selected() ? "bg-accent" : "hover:bg-muted"
+          class={`h-7 cursor-pointer justify-center rounded-lg px-2 transition-colors duration-150 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary ${
+            selected() ? "bg-accent" : "hover:bg-foreground/[0.10] active:bg-foreground/[0.16]"
           }`}>
           <Text class="text-xs font-medium text-primary">{t("cursorProxy.selectCommand")}</Text>
         </Button>
@@ -183,17 +173,30 @@ function CursorIntegration(props: {
   blocked: boolean;
   initializeCa: () => void;
 }) {
+  const toast = useToast();
   let card: ViewRef | undefined;
   const caState = () => props.data.cursorProxy.caState;
   const needsInit = () => caState() === "missing" || caState() === "invalid";
   const installCommand = () => caState() !== "ready" && props.data.cursorProxy.caInstallCommand
     ? props.data.cursorProxy.caInstallCommand : undefined;
   effect(() => {
-    if (props.caRequired > 0 && caState() !== "ready") card?.reveal({ vertical: "nearest", animated: false });
+    if (props.caRequired > 0 && caState() !== "ready") {
+      card?.reveal({ vertical: "nearest", animated: false });
+      toast.show({
+        id: "cursor-ca-required",
+        testID: "cursor-ca-required",
+        tone: "error",
+        message: () => t("cursorProxy.requireTrust"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    } else {
+      toast.clear("cursor-ca-required");
+    }
   });
+  cleanup(() => toast.clear("cursor-ca-required"));
   return (
     <View ref={view => { card = view; }} testID="cursor-proxy-card" class="overflow-hidden rounded-[14px] border border-border bg-card">
-      <View class="h-11 flex-row items-center justify-between gap-3 border-b border-border bg-muted/50 px-[18px]">
+      <View selectable class="h-11 flex-row items-center justify-between gap-3 border-b border-border bg-muted/50 px-[18px]">
         <Text role="header" class="text-sm font-semibold text-foreground">{t("cursorProxy.title")}</Text>
         <Text testID="cursor-ca-state" role="text" accessibilityLiveRegion="polite"
           class={caState() === "ready" ? "text-xs font-medium text-primary"
@@ -202,19 +205,16 @@ function CursorIntegration(props: {
         </Text>
       </View>
       <View class="gap-2.5 px-[18px] py-3.5">
-        <View class="flex-row items-center justify-between gap-3">
+        <View selectable class="flex-row items-center justify-between gap-3">
           <Text testID="cursor-proxy-hint" role="text" class="min-w-0 flex-1 text-[13px] text-muted-foreground">{proxyHint(props.data)}</Text>
           <If when={needsInit()}>
-            <Button testID="cursor-ca-init" disabled={props.blocked} onPress={props.initializeCa}
+            <Button testID="cursor-ca-init" style={{ userSelect: "none" }} disabled={props.blocked} onPress={props.initializeCa}
               accessibilityLabel={t("cursorProxy.initializeCa")}
-              class="h-8 shrink-0 justify-center rounded-lg border border-border px-3 hover:bg-muted disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+              class="h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
               <Text class="text-xs font-medium text-foreground">{t("cursorProxy.initializeCa")}</Text>
             </Button>
           </If>
         </View>
-        <If when={props.caRequired > 0 && caState() !== "ready"}>
-          <Text testID="cursor-ca-required" role="alert" class="text-xs text-destructive">{t("cursorProxy.requireTrust")}</Text>
-        </If>
         <If when={installCommand()}>
           {command => <CaCommand command={command()} disabled={props.blocked} />}
         </If>
@@ -241,130 +241,88 @@ function CursorIntegration(props: {
   );
 }
 
+function DefaultContext(props: {
+  value: string;
+  blocked: boolean;
+  select: (preset: string) => void;
+}) {
+  const current = () => {
+    const normalized = props.value.trim().toLowerCase();
+    return contextPresets.some(item => item.value === normalized) ? normalized : "200k";
+  };
+  return (
+    <View selectable testID="default-context-panel" class="gap-2 rounded-[14px] border border-border bg-card px-[18px] py-3.5">
+      <View class="flex-row flex-wrap items-center justify-between gap-4">
+        <Text role="header" class="text-[13px] font-semibold text-foreground">{t("settings.defaultContext")}</Text>
+        <RadioGroup axis="horizontal" accessibilityLabel={t("settings.defaultContext")} style={{ userSelect: "none" }}
+          class="flex-row gap-0.5 rounded-[9px] border border-foreground/[0.08] bg-background p-0.5">
+          <Each of={contextPresets}>{item => {
+            const active = () => current() === item().value;
+            return (
+              <Radio
+                testID={`settings-context-${item().value}`}
+                checked={active()}
+                disabled={props.blocked}
+                accessibilityLabel={item().label}
+                onChange={({ checked }) => { if (checked && !active() && !props.blocked) props.select(item().value); }}
+                class={`group h-6 items-center justify-center rounded-[7px] border px-[9px] transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:opacity-50 ${
+                  active()
+                    ? "cursor-default border-foreground/[0.16] bg-selected shadow-sm"
+                    : "cursor-pointer border-transparent bg-transparent hover:bg-foreground/[0.07] active:bg-foreground/[0.12]"
+                }`}
+              >
+                <Text class={`font-mono text-xs font-medium transition-colors duration-150 ${
+                  active() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                }`}>{item().label}</Text>
+              </Radio>
+            );
+          }}</Each>
+        </RadioGroup>
+      </View>
+      <Text testID="default-context-hint" class="text-xs text-muted-foreground">{t("settings.defaultContextHint")}</Text>
+    </View>
+  );
+}
+
 export function Settings(props: {
   snapshot: () => Snapshot | undefined;
-  testing: ModelTesting;
-  diagnostics: DiagnosticsState;
-  storage: StoragePreviewState;
-  recording: RecordingActions;
+  blocked: boolean;
   externalApi: ExternalApiActions;
   globalPricing: GlobalPricingActions;
-  upgradeBackups: Gateway["upgradeBackups"];
-  commits: CommitActions;
+  setDefaultContextWindow: (preset: string) => void;
   caRequired: number;
   initializeCa: () => void;
-  writing: boolean;
-  onModels: () => void;
-  onEditChannel: (channel: ChannelRow) => void;
-  onTestHistory: (id: string) => void;
-  onTestDetails: (receipt: ModelTestReceipt) => void;
 }) {
-  const defaults = computed(() => props.snapshot()?.models.filter(model => model.isDefault));
-  const setup = computed(() => {
-    const data = props.snapshot();
-    if (!data) return;
-    const current = modelSetup(data);
-    switch (current.step) {
-      case "add": return { hint: t("models.empty"), action: t("channels.create") };
-      case "enable": return { hint: t("channels.noEnabledModels"), action: t("setup.enableAction") };
-      case "key": return { hint: t("setup.keyHint"), action: current.channel ? t("channels.edit") : t("setup.enableAction") };
-      case "test": return { hint: t("settings.chooseDefault"), action: t("nav.models") };
-    }
-  });
-  const confirming = signal<ModelRow | null>(null);
-  const preview = modelConfirmation(confirming, defaults);
   return (
     <Scroll testID="settings-scroll" scrollbar={scrollbar(t("nav.settings"))} class="-mr-3 min-h-0 flex-1" contentClass="gap-4 pb-4 pr-3">
-      <View class="rounded-[14px] border border-border bg-card">
+      <View selectable class="rounded-[14px] border border-border bg-card">
         <PreferenceRow title={t("settings.language")} preference={language} />
         <View class="h-px bg-border" />
         <PreferenceRow title={t("settings.theme")} preference={theme} />
-      </View>
-      <If when={props.snapshot()}>
-        <View class="overflow-hidden rounded-[14px] border border-border bg-card">
-          <View class="min-h-11 flex-row flex-wrap items-center justify-between gap-x-3 gap-y-1 border-b border-border bg-muted/50 px-[18px] py-2">
-            <Text role="header" class="text-sm font-semibold text-foreground">{t("models.defaultModel")}</Text>
-            <Text testID="preflight-scope" role="text" class="text-xs text-muted-foreground">{t("preflight.scope")}</Text>
-          </View>
-          <View class="gap-2 px-[18px] py-3.5">
-            <DetachedTest scope="settings" models={defaults() ?? []} testing={props.testing} />
-            <If when={defaults()?.length === 0}>
-              <View class="flex-row items-center justify-between gap-3">
-                <Text testID="preflight-unset" role="text" class="min-w-0 flex-1 text-[13px] text-muted-foreground">{setup()?.hint}</Text>
-                <Button
-                  testID="settings-models"
-                  accessibilityLabel={setup()?.action}
-                  disabled={props.testing.blocked()}
-                  onPress={props.onModels}
-                  class="h-8 justify-center rounded-lg px-3 hover:bg-accent disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-                >
-                  <Text class="text-[13px] font-medium text-primary">{setup()?.action}</Text>
-                </Button>
-              </View>
-            </If>
-            <Each of={defaults()} key={model => model.id}>
-              {model => {
-                const channel = computed(() => props.snapshot()?.channels.find(row => row.id === model().channelId));
-                return <>
-                  <ModelTest scope="settings" model={model()} channel={channel()}
-                    testing={props.testing} confirming={preview()?.id === model().id} onHistory={props.onTestHistory} onDetails={props.onTestDetails}
-                    setConfirming={open => confirming.set(open ? model() : null)} />
-                  <ModelPreflight model={model()} channel={channel()} blocked={props.testing.blocked()} onEditChannel={props.onEditChannel} />
-                </>;
-              }}
-            </Each>
-          </View>
-        </View>
-      </If>
-      <If when={props.snapshot()}>
-        {data => (
-          <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.testing.blocked()}
-            initializeCa={props.initializeCa} />
-        )}
-      </If>
-      <Diagnostics state={props.diagnostics} />
-      <View class="overflow-hidden rounded-[14px] border border-border bg-card">
-        <View class="h-11 justify-center border-b border-border bg-muted/50 px-[18px]">
-          <Text role="header" class="text-sm font-semibold text-foreground">{t("settings.storage")}</Text>
-        </View>
-        <View class="flex-row flex-wrap items-center justify-between gap-3 px-[18px] py-3.5">
-          <Text class="min-w-0 flex-1 text-[13px] text-muted-foreground">
-            {isInstalledBuild(appInfo()) ? t("settings.installed") : t("settings.independent")}
-          </Text>
-          <If when={props.snapshot()}>
-            {data => (
-              <Text role="text" testID="settings-records" class="text-[13px] tabular-nums text-foreground">
-                {t("settings.records", { calls: count(data().callCount), traces: count(data().traceCount) })}
-              </Text>
-            )}
-          </If>
-        </View>
-        <StoragePreview state={props.storage} />
-        <UpgradeBackups query={props.upgradeBackups} />
-      </View>
-      <If when={props.snapshot()}>
-        <Recording actions={props.recording} blocked={props.testing.blocked()} />
-      </If>
-      <If when={props.snapshot()}>
-        {data => <CommitSettings snapshot={data()} actions={props.commits} writing={props.writing} blocked={props.testing.blocked()} />}
-      </If>
-      <If when={props.snapshot()}>
-        <GlobalPricing actions={props.globalPricing} blocked={props.testing.blocked()} />
-      </If>
-      <LaunchAtLogin />
-      <View class="rounded-[14px] border border-border bg-card">
+        <View class="h-px bg-border" />
         <PreferenceRow title={t("settings.startup")} preference={startup} />
         <Text testID="settings-startup-hint" role="text" class="px-[18px] pb-3.5 text-xs text-muted-foreground">
           {t("settings.startupHint")}
         </Text>
       </View>
+      <LaunchAtLogin />
+      <If when={props.snapshot()}>
+        {data => (
+          <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
+            initializeCa={props.initializeCa} />
+        )}
+      </If>
       <If when={props.snapshot()}>
         {data => <ExternalApi current={data().externalApi} actions={props.externalApi} />}
       </If>
-      <View class="flex-row items-center justify-between gap-3 px-1">
-        <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{t("settings.privacy")}</Text>
-        <Text class="shrink-0 text-xs tabular-nums text-muted-foreground">{t("settings.version")} · {appInfo().version ?? "—"}</Text>
-      </View>
+      <If when={props.snapshot()}>
+        {data => (
+          <DefaultContext value={data().defaultContextWindow} blocked={props.blocked} select={props.setDefaultContextWindow} />
+        )}
+      </If>
+      <If when={props.snapshot()}>
+        <GlobalPricing actions={props.globalPricing} blocked={props.blocked} />
+      </If>
     </Scroll>
   );
 }
