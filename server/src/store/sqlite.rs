@@ -100,7 +100,7 @@ impl Store {
         if let Err(error) =
             migrations::run(&pool, &database_path, create, writable, &credentials).await
         {
-            pool.close().await;
+            close_pool(&pool).await;
             resolved_credentials.cleanup_created(&database_path);
             if file_backed && create {
                 migrations::cleanup_failed_fresh_init(&database_path, &database_lock);
@@ -149,7 +149,7 @@ impl Store {
     pub async fn close(&self) {
         self.pending_cancellations.close();
         self.pending_cancellations.wait().await;
-        self.pool.close().await;
+        close_pool(&self.pool).await;
         release_lock(&self.database_lock);
     }
 
@@ -175,6 +175,20 @@ fn release_lock(database_lock: &parking_lot::Mutex<Option<File>>) {
         if let Err(error) = lock.unlock() {
             tracing::warn!(%error, "failed to release database instance lock explicitly");
         }
+    }
+}
+
+/// SQLx's `Pool::close()` can return before popping a connection returned to
+/// `idle_conns` during its last permit wait. Loop until `pool.size() == 0` so
+/// every SQLite worker thread has dropped its file handle (required on Windows
+/// before renaming or deleting the database file).
+async fn close_pool(pool: &SqlitePool) {
+    loop {
+        pool.close().await;
+        if pool.size() == 0 {
+            break;
+        }
+        tokio::task::yield_now().await;
     }
 }
 
@@ -255,7 +269,7 @@ mod tests {
         )
         .await
         .is_err());
-        pool.close().await;
+        close_pool(&pool).await;
         migrations::cleanup_failed_fresh_init(&db_path, &database_lock);
         for name in [
             "fresh.db",
