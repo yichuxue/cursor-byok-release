@@ -10,7 +10,7 @@
     "check": "npm run types:check && npm run lint && npm run build"
   },
   "dependencies": {
-    "@fumadocs/language": "^0.2.4",
+    "@fumadocs/language": "^0.2.22",
     "fumadocs-core": "16.15.2",
     "fumadocs-mdx": "15.3.1",
     "fumadocs-ui": "npm:@fumadocs/base-ui@16.15.2",
@@ -20,14 +20,14 @@
     "react-dom": "^19.2.8"
   },
   "devDependencies": {
-    "@tailwindcss/postcss": "^4.3.3",
+    "@tailwindcss/postcss": "^4.3.5",
     "@types/mdx": "^2.0.14",
     "@types/node": "^26.3.0",
     "@types/react": "^19.2.18",
     "@types/react-dom": "^19.2.5",
     "eslint": "^9.39.4",
     "eslint-config-next": "16.3",
-    "postcss": "^8.5.26",
+    "postcss": "^8.5.35",
     "tailwindcss": "^4.3.3",
     "typescript": "^6.0.3"
   }
