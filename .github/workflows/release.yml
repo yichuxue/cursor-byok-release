@@ -115,7 +115,7 @@ jobs:
 
   build-macos:
     name: Build (${{ matrix.platform }})
-    needs: [prepare, checks]
+    needs: [prepare]
     permissions:
       contents: read
     timeout-minutes: 90
@@ -260,7 +260,7 @@ jobs:
 
   build-windows:
     name: Build (windows-x86_64)
-    needs: [prepare, checks]
+    needs: [prepare]
     permissions:
       contents: read
     timeout-minutes: 90
@@ -393,7 +393,7 @@ jobs:
 
   publish-oss:
     name: Publish release to Aliyun OSS
-    needs: [prepare, build-macos, build-windows]
+    needs: [prepare, checks, build-macos, build-windows]
     permissions:
       contents: read
     timeout-minutes: 30

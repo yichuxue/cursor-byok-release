@@ -29,10 +29,18 @@ finally {
     Pop-Location
 }
 
-$Packaged = Get-ChildItem -Path $OutDir -Filter "*.exe" -Recurse | Select-Object -First 1
-if (-not $Packaged) { throw "missing packaged Windows executable under $OutDir" }
+$ProductName = [string]$NshManifest.name
+$BundleDir = Join-Path $OutDir $ProductName
+if (-not (Test-Path -LiteralPath $BundleDir -PathType Container)) {
+    throw "missing packaged Windows app directory: $BundleDir"
+}
 
-$AppSourceDir = $Packaged.Directory.FullName
+$Packaged = Get-ChildItem -Path $BundleDir -Filter "*.exe" |
+    Where-Object { $_.Name -notlike "*-setup.exe" } |
+    Select-Object -First 1
+if (-not $Packaged) { throw "missing packaged Windows executable under $BundleDir" }
+
+$AppSourceDir = $BundleDir
 $StageAppDir = Join-Path $Root "target\release\windows-app"
 if (Test-Path -LiteralPath $StageAppDir) { Remove-Item -Recurse -Force -LiteralPath $StageAppDir }
 New-Item -ItemType Directory -Force -Path $StageAppDir | Out-Null
