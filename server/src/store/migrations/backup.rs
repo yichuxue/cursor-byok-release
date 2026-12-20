@@ -289,6 +289,7 @@ pub(in crate::store) fn prepare(
 
 fn directory(database: &Path) -> Result<PathBuf> {
     let path = sidecar_path(database, ".backups");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
@@ -332,7 +333,7 @@ pub(super) async fn create(writer: &mut SqliteConnection, version: i64) -> Resul
 
 async fn write_verified_backup(
     source: &str,
-    folder: &Path,
+    #[cfg_attr(not(unix), allow(unused_variables))] folder: &Path,
     partial: &Path,
     complete: &Path,
     version: i64,

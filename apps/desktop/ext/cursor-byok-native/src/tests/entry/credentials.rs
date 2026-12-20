@@ -38,14 +38,16 @@ fn a_blocked_credential_store_requires_an_explicit_startup_retry() -> Result<(),
     app.press("refresh")?;
     app.wait_for("overview-add-model")?;
     assert!(!app.screen().matches("desktop-error")?);
-    assert_eq!(fs::read(&key).unwrap().len(), 32);
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
 
+        assert_eq!(fs::read(&key).unwrap().len(), 32);
         let mode = fs::metadata(&key).unwrap().permissions().mode();
         assert_eq!(mode & 0o7777, 0o600);
     }
+    #[cfg(windows)]
+    assert!(!fs::read(&key).unwrap().is_empty());
     quit(app)
 }
 

@@ -26,6 +26,7 @@ async fn open(path: &Path) -> Store {
 
 fn folder(database: &Path) -> PathBuf {
     let path = sidecar_path(database, ".backups");
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = fs::DirBuilder::new();
     #[cfg(unix)]
     builder.mode(0o700);
