@@ -218,13 +218,16 @@ pub(super) fn load_or_create(db_path: &Path, writable: bool) -> Result<LoadOutco
     };
 
     use windows_sys::Win32::{
-        Foundation::{GetLastError, LocalFree, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS},
+        Foundation::{
+            GetLastError, LocalFree, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS,
+            ERROR_SHARING_VIOLATION,
+        },
         Security::Cryptography::{
             CryptProtectData, CryptUnprotectData, CRYPTPROTECT_UI_FORBIDDEN, CRYPT_INTEGER_BLOB,
         },
         Storage::FileSystem::{
             MoveFileExW, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_READ_ATTRIBUTES, FILE_SHARE_READ, FILE_SHARE_WRITE,
+            FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE,
         },
     };
 
@@ -320,20 +323,33 @@ pub(super) fn load_or_create(db_path: &Path, writable: bool) -> Result<LoadOutco
     }
 
     fn read_verified(path: &Path) -> std::result::Result<Zeroizing<[u8; KEY_LEN]>, ReadKeyError> {
-        let mut file = match File::options()
-            .read(true)
-            .share_mode(FILE_SHARE_READ)
-            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
-            .open(path)
-        {
-            Ok(file) => file,
-            Err(error) if error.kind() == ErrorKind::NotFound => {
-                return Err(ReadKeyError::NotFound)
+        const MAX_SHARE_RETRIES: usize = 20;
+        let mut file = {
+            let mut attempt = 0;
+            loop {
+                match File::options()
+                    .read(true)
+                    .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(path)
+                {
+                    Ok(file) => break file,
+                    Err(error) if error.kind() == ErrorKind::NotFound => {
+                        return Err(ReadKeyError::NotFound);
+                    }
+                    Err(error)
+                        if error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                            && attempt + 1 < MAX_SHARE_RETRIES =>
+                    {
+                        attempt += 1;
+                        std::thread::sleep(std::time::Duration::from_millis(5));
+                    }
+                    Err(error) if error.kind() == ErrorKind::PermissionDenied => {
+                        return Err(ReadKeyError::PermissionDenied);
+                    }
+                    Err(_) => return Err(ReadKeyError::Invalid),
+                }
             }
-            Err(error) if error.kind() == ErrorKind::PermissionDenied => {
-                return Err(ReadKeyError::PermissionDenied);
-            }
-            Err(_) => return Err(ReadKeyError::Invalid),
         };
         let info = inspect(&file, false).map_err(|_| ReadKeyError::Invalid)?;
         let file_len = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
@@ -354,10 +370,27 @@ pub(super) fn load_or_create(db_path: &Path, writable: bool) -> Result<LoadOutco
         unseal(&sealed)
     }
 
+    fn remove_temp(path: &Path) {
+        for attempt in 0..10 {
+            match std::fs::remove_file(path) {
+                Ok(()) => return,
+                Err(error) if error.kind() == ErrorKind::NotFound => return,
+                Err(error)
+                    if (error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+                        || error.kind() == ErrorKind::PermissionDenied)
+                        && attempt + 1 < 10 =>
+                {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => return,
+            }
+        }
+    }
+
     let parent = parent_dir(db_path)?;
     let directory = match File::options()
         .access_mode(FILE_READ_ATTRIBUTES)
-        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS)
         .open(parent)
     {
@@ -411,35 +444,54 @@ pub(super) fn load_or_create(db_path: &Path, writable: bool) -> Result<LoadOutco
     drop(file);
 
     if let Err(error) = written {
-        let _ = std::fs::remove_file(&tmp_path);
+        remove_temp(&tmp_path);
         return Err(error);
     }
 
-    let moved = (|| -> Result<std::result::Result<(), u32>> {
-        let tmp_wide = wide_null(&tmp_path)?;
-        let final_wide = wide_null(&path)?;
+    let (tmp_wide, final_wide) = match (wide_null(&tmp_path), wide_null(&path)) {
+        (Ok(tmp_wide), Ok(final_wide)) => (tmp_wide, final_wide),
+        _ => {
+            remove_temp(&tmp_path);
+            return Err(Error::CredentialsUnavailable);
+        }
+    };
+
+    const MAX_MOVE_RETRIES: usize = 20;
+    for attempt in 0..MAX_MOVE_RETRIES {
         let ok = unsafe { MoveFileExW(tmp_wide.as_ptr(), final_wide.as_ptr(), 0) };
         if ok != 0 {
-            Ok(Ok(()))
-        } else {
-            Ok(Err(unsafe { GetLastError() }))
+            return Ok(LoadOutcome::Created(key));
         }
-    })();
-
-    match moved {
-        Ok(Ok(())) => Ok(LoadOutcome::Created(key)),
-        Ok(Err(code)) if code == ERROR_ALREADY_EXISTS || code == ERROR_FILE_EXISTS => {
-            let _ = std::fs::remove_file(&tmp_path);
-            match read_verified(&path) {
-                Ok(existing) => Ok(LoadOutcome::Loaded(existing)),
-                Err(_) => Err(Error::CredentialsUnavailable),
+        let code = unsafe { GetLastError() };
+        match code {
+            ERROR_ALREADY_EXISTS | ERROR_FILE_EXISTS => {
+                remove_temp(&tmp_path);
+                return match read_verified(&path) {
+                    Ok(existing) => Ok(LoadOutcome::Loaded(existing)),
+                    Err(_) => Err(Error::CredentialsUnavailable),
+                };
+            }
+            ERROR_ACCESS_DENIED | ERROR_SHARING_VIOLATION => match read_verified(&path) {
+                Ok(existing) => {
+                    remove_temp(&tmp_path);
+                    return Ok(LoadOutcome::Loaded(existing));
+                }
+                Err(ReadKeyError::NotFound) if attempt + 1 < MAX_MOVE_RETRIES => {
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                Err(_) => {
+                    remove_temp(&tmp_path);
+                    return Err(Error::CredentialsUnavailable);
+                }
+            },
+            _ => {
+                remove_temp(&tmp_path);
+                return Err(Error::CredentialsUnavailable);
             }
         }
-        Ok(Err(_)) | Err(_) => {
-            let _ = std::fs::remove_file(&tmp_path);
-            Err(Error::CredentialsUnavailable)
-        }
     }
+    remove_temp(&tmp_path);
+    Err(Error::CredentialsUnavailable)
 }
 
 #[cfg(test)]
