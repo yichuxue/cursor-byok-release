@@ -73,4 +73,4 @@ windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Securit
 
 [target.'cfg(target_os = "macos")'.dependencies]
 security-framework = "3.7"
-system-configuration = "0.7"
+system-configuration = "0.8"
