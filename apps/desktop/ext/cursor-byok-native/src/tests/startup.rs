@@ -40,6 +40,21 @@ async fn queries_and_observers_cannot_initialize_storage_before_start() {
             .await
             .is_err()
     );
+    assert_eq!(
+        runtime.remote_ssh_hosts().await.unwrap_err(),
+        "gateway not started"
+    );
+    assert_eq!(
+        runtime
+            .configure_remote_ssh("host".into())
+            .await
+            .unwrap_err(),
+        "gateway not started"
+    );
+    assert_eq!(
+        runtime.remove_remote_ssh("host".into()).await.unwrap_err(),
+        "gateway not started"
+    );
     assert!(runtime.subscribe().is_none());
     let (observed, updates) = watch::channel(Status {
         state: "running",
@@ -55,6 +70,21 @@ async fn queries_and_observers_cannot_initialize_storage_before_start() {
     assert!(runtime.set_cursor_enabled(true, None).await.is_err());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
     runtime.shutdown().await;
+    assert_eq!(
+        runtime.remote_ssh_hosts().await.unwrap_err(),
+        "gateway closed"
+    );
+    assert_eq!(
+        runtime
+            .configure_remote_ssh("host".into())
+            .await
+            .unwrap_err(),
+        "gateway closed"
+    );
+    assert_eq!(
+        runtime.remove_remote_ssh("host".into()).await.unwrap_err(),
+        "gateway closed"
+    );
     assert!(runtime.start().await.is_err());
     assert_eq!(std::fs::read_dir(directory.path()).unwrap().count(), 0);
 }
@@ -92,6 +122,21 @@ async fn failed_start_requires_an_explicit_retry_and_concurrent_starts_share_one
     assert!(stopped.is_cancelled());
     assert!(runtime.subscribe().is_none());
     assert!(runtime.initialize_ca().await.is_err());
+    assert_eq!(
+        runtime.remote_ssh_hosts().await.unwrap_err(),
+        "gateway closed"
+    );
+    assert_eq!(
+        runtime
+            .configure_remote_ssh("host".into())
+            .await
+            .unwrap_err(),
+        "gateway closed"
+    );
+    assert_eq!(
+        runtime.remove_remote_ssh("host".into()).await.unwrap_err(),
+        "gateway closed"
+    );
     assert!(runtime.start().await.is_err());
 }
 

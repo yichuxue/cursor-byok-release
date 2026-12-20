@@ -1,7 +1,7 @@
 {
   "name": "Cursor BYOK",
   "id": "dev.cursorbyok.desktop",
-  "version": "2.0.3",
+  "version": "2.0.4",
   "build": 1,
   "singleInstance": true,
   "window": {

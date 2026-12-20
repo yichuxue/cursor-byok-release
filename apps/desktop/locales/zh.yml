@@ -449,6 +449,44 @@ cursorProxy:
   settingsApplied: Cursor 代理设置已生效
   settingsPending: Cursor 代理设置未生效
 
+remoteSsh:
+  title: 远程 SSH 代理
+  refresh: 刷新
+  hint: 为 ~/.ssh/config 中的远程 Linux 主机配置反向隧道、本地根证书与条件环境变量，使 Cursor Remote-SSH 与 Agents 窗口经本机代理接入自定义模型。
+  requireProxy: 请先初始化并信任根证书，再开启底栏 Cursor 接管开关以获取本地代理端口。
+  search: 搜索 SSH 主机名或地址
+  loading: 正在读取 ~/.ssh/config…
+  loadFailed: 无法读取 ~/.ssh/config，请检查文件权限后重试。
+  empty: 未在 ~/.ssh/config 中发现可配置的 SSH 主机。
+  noMatch: 没有匹配的 SSH 主机
+  cursorBadge: Cursor
+  statusConfigured: 已配置
+  statusConfiguredPort: "已配置 :%{port}"
+  statusOutdated: 配置需更新
+  statusOutdatedPort: "端口过期 :%{port}"
+  statusUnconfigured: 未配置
+  configure: 配置
+  update: 更新
+  reconfigure: 重配
+  remove: 移除
+  configuring: 配置中…
+  removing: 移除中…
+  configureNamed: "配置 %{host}"
+  updateNamed: "更新 %{host}"
+  reconfigureNamed: "重配 %{host}"
+  removeNamed: "移除 %{host}"
+  configuredToast: "已配置 %{host}，请在 Cursor 中重连该 SSH 主机生效。"
+  removedToast: "已移除 %{host} 的远程代理配置。"
+  removedLocalOnlyToast: "已清理 %{host} 的本地 SSH 配置，远端离线未清理。"
+  errorProxyUnavailable: "无法配置 %{host}：本地根证书或代理端口尚未就绪。"
+  errorHostNotFound: "未在 ~/.ssh/config 中找到主机 %{host}。"
+  errorNotInstalled: "无法配置 %{host}：当前系统未找到 ssh 命令。"
+  errorAuthFailed: "无法免密登录 %{host}，请先配置 SSH 公钥并完成主机指纹确认。"
+  errorEnvRejected: "无法配置 %{host}：远端 sshd 未放行 LC_* 环境变量，请在 /etc/ssh/sshd_config 中开启 AcceptEnv LANG LC_*。"
+  errorTimeout: "连接 %{host} 超时，请检查网络或 SSH 配置。"
+  errorFailed: "配置 %{host} 失败，请检查 SSH 连接状态后重试。"
+  removeFailed: "移除 %{host} 失败，请检查 ~/.ssh/config 权限后重试。"
+
 settings:
   launchAtLogin: 登录时启动
   startup: 启动方式

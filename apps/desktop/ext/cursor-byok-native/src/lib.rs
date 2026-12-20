@@ -6,6 +6,7 @@ mod limits;
 mod model_test;
 mod overview;
 mod pricing;
+mod remote_ssh;
 mod runtime;
 #[cfg(test)]
 mod tests;
@@ -20,6 +21,7 @@ pub use model_test::{ModelTestMetrics, ModelTestReceipt};
 use nsh_core::prelude::*;
 use overview::Usage;
 pub use pricing::{ModelPricing, ModelPricingSnapshot};
+pub use remote_ssh::{RemoteSshHost, RemoteSshRemoveResult};
 use runtime::{DataDirectory, Runtime};
 
 #[derive(JsObject)]
@@ -352,6 +354,37 @@ impl Gateway {
             .await?;
         }
         Ok(())
+    }
+
+    #[doc = "Lists concrete SSH hosts from ~/.ssh/config along with their managed Cursor BYOK RemoteForward and SetEnv LC_CURSOR_BYOK status."]
+    pub async fn remote_ssh_hosts(this: Instance<Self>) -> Result<Vec<RemoteSshHost>, String> {
+        run(
+            this,
+            |runtime| async move { runtime.remote_ssh_hosts().await },
+        )
+        .await
+    }
+
+    #[doc = "Probes remote sshd AcceptEnv LC_* support, installs an isolated per-client CA bundle and conditional shell profile gated by LC_CURSOR_BYOK on the remote host, and writes RemoteForward plus SetEnv LC_CURSOR_BYOK to ~/.ssh/config."]
+    pub async fn configure_remote_ssh(
+        this: Instance<Self>,
+        alias: String,
+    ) -> Result<RemoteSshHost, String> {
+        run(this, |runtime| async move {
+            runtime.configure_remote_ssh(alias).await
+        })
+        .await
+    }
+
+    #[doc = "Removes this client's managed RemoteForward and SetEnv LC_CURSOR_BYOK block from ~/.ssh/config and cleans up only this client's remote CA/profile artifacts when reachable, preserving other clients on shared accounts."]
+    pub async fn remove_remote_ssh(
+        this: Instance<Self>,
+        alias: String,
+    ) -> Result<RemoteSshRemoveResult, String> {
+        run(this, |runtime| async move {
+            runtime.remove_remote_ssh(alias).await
+        })
+        .await
     }
 
     #[doc = "Configures, starts or stops the persistent loopback external API listener."]

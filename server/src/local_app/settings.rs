@@ -30,6 +30,10 @@ fn desktop_values(url: &str) -> Settings {
             "cursor.experimental.startupConnectTransport".into(),
             json!(false),
         ),
+        (
+            "cursorAgentHost.remoteInferenceRoute".into(),
+            json!("always"),
+        ),
     ])
 }
 
@@ -45,9 +49,9 @@ fn uses_real_home(home: &Path) -> bool {
     dirs::home_dir().as_deref() == Some(home)
 }
 
-fn desktop_settings_path(home: &Path) -> Result<PathBuf> {
+pub(super) fn cursor_user_root(home: &Path) -> Result<PathBuf> {
     match std::env::consts::OS {
-        "macos" => Ok(home.join("Library/Application Support/Cursor/User/settings.json")),
+        "macos" => Ok(home.join("Library/Application Support/Cursor")),
         "windows" => {
             let root = if uses_real_home(home) {
                 std::env::var_os("APPDATA")
@@ -57,7 +61,7 @@ fn desktop_settings_path(home: &Path) -> Result<PathBuf> {
             } else {
                 home.join("AppData/Roaming")
             };
-            Ok(root.join("Cursor/User/settings.json"))
+            Ok(root.join("Cursor"))
         }
         "linux" => {
             let root = if uses_real_home(home) {
@@ -68,12 +72,16 @@ fn desktop_settings_path(home: &Path) -> Result<PathBuf> {
             } else {
                 home.join(".config")
             };
-            Ok(root.join("Cursor/User/settings.json"))
+            Ok(root.join("Cursor"))
         }
         platform => Err(Error::Config(format!(
             "Cursor settings are unsupported on {platform}"
         ))),
     }
+}
+
+fn desktop_settings_path(home: &Path) -> Result<PathBuf> {
+    Ok(cursor_user_root(home)?.join("User/settings.json"))
 }
 
 fn cursor_server_present(home: &Path) -> bool {
@@ -118,6 +126,26 @@ fn is_valid_proxy_subset(settings: &Settings, values: fn(&str) -> Settings) -> b
                 && settings
                     .iter()
                     .all(|(key, value)| expected.get(key) == Some(value))
+        })
+}
+
+fn is_valid_pending_prior(
+    prior: &Settings,
+    original: &Settings,
+    values: fn(&str) -> Settings,
+) -> bool {
+    prior
+        .get("http.proxy")
+        .and_then(Value::as_str)
+        .is_some_and(|url| {
+            if !valid_proxy_address(url) {
+                return false;
+            }
+            let expected = values(url);
+            !prior.is_empty()
+                && prior.iter().all(|(key, value)| {
+                    expected.get(key) == Some(value) || original.get(key) == Some(value)
+                })
         })
 }
 
@@ -175,7 +203,7 @@ impl Owned {
         if self.path != path
             || !valid_proxy(&self.written)
             || self.pending_from.as_ref().is_some_and(|prior| {
-                prior != &self.original && !is_valid_proxy_subset(prior, values)
+                prior != &self.original && !is_valid_pending_prior(prior, &self.original, values)
             })
             || self
                 .original
@@ -425,17 +453,8 @@ impl IsolatedEditorProfile {
         #[cfg(not(target_os = "macos"))]
         let root = directory.tempdir();
         let root = root.map_err(Error::from)?;
-        let settings_path = desktop_settings_path(root.path())?;
-        let user_data_dir = match std::env::consts::OS {
-            "macos" => root.path().join("Library/Application Support/Cursor"),
-            "windows" => root.path().join("AppData/Roaming/Cursor"),
-            "linux" => root.path().join(".config/Cursor"),
-            _ => {
-                return Err(Error::Config(
-                    "Cursor settings are unsupported on this platform".into(),
-                ));
-            }
-        };
+        let user_data_dir = cursor_user_root(root.path())?;
+        let settings_path = user_data_dir.join("User/settings.json");
         if let Some(parent) = settings_path.parent() {
             std::fs::create_dir_all(parent)?;
         }
@@ -652,6 +671,7 @@ mod tests {
             applied["cursor.experimental.startupConnectTransport"],
             false
         );
+        assert_eq!(applied["cursorAgentHost.remoteInferenceRoute"], "always");
         assert_eq!(applied["http.proxy"], PROXY);
         let receipt = fs::read_to_string(&manager.receipt).unwrap();
         assert!(!receipt.contains("unmanaged"));
@@ -1021,5 +1041,121 @@ mod tests {
         assert!(!cleared.contains_key("http.proxyKerberosServicePrincipal"));
         assert!(!cleared.contains_key("http.proxySupport"));
         assert!(!cleared.contains_key("cursor.general.disableHttp2"));
+        assert!(!cleared.contains_key("cursorAgentHost.remoteInferenceRoute"));
+    }
+
+    #[test]
+    fn upgrades_legacy_receipt_and_restores_existing_remote_inference_route() {
+        let root = tempfile::tempdir().unwrap();
+        let desktop = desktop_settings_path(root.path()).unwrap();
+        let manager = settings(root.path());
+
+        let legacy_written = Settings::from([
+            ("http.proxy".into(), json!(PROXY)),
+            ("http.proxyKerberosServicePrincipal".into(), json!(PROXY)),
+            ("http.proxySupport".into(), json!("on")),
+            ("cursor.general.disableHttp2".into(), json!(true)),
+            ("http.experimental.systemCertificatesV2".into(), json!(true)),
+            (
+                "cursor.experimental.startupConnectTransport".into(),
+                json!(false),
+            ),
+        ]);
+        let legacy_receipt = Ownership {
+            desktop: Owned {
+                path: desktop.clone(),
+                original: Settings::new(),
+                written: legacy_written.clone(),
+                pending_from: None,
+            },
+            machine: None,
+        };
+        let mut on_disk = legacy_written;
+        on_disk.insert(
+            "cursorAgentHost.remoteInferenceRoute".into(),
+            json!("never"),
+        );
+        write(&desktop, &serde_json::to_string(&on_disk).unwrap());
+        write(
+            &manager.receipt,
+            &serde_json::to_string(&legacy_receipt).unwrap(),
+        );
+
+        assert!(!manager.matches(PROXY).unwrap());
+        manager.apply(PROXY).unwrap();
+        assert!(manager.matches(PROXY).unwrap());
+        assert_eq!(
+            read(&desktop)["cursorAgentHost.remoteInferenceRoute"],
+            "always"
+        );
+
+        manager.clear().unwrap();
+        let restored = read(&desktop);
+        assert_eq!(restored["cursorAgentHost.remoteInferenceRoute"], "never");
+        assert!(!restored.contains_key("http.proxy"));
+        assert!(!manager.receipt.exists());
+    }
+
+    #[test]
+    fn interrupted_legacy_receipt_upgrade_recovers_on_apply_and_clear() {
+        let legacy_written = Settings::from([
+            ("http.proxy".into(), json!(PROXY)),
+            ("http.proxyKerberosServicePrincipal".into(), json!(PROXY)),
+            ("http.proxySupport".into(), json!("on")),
+            ("cursor.general.disableHttp2".into(), json!(true)),
+            ("http.experimental.systemCertificatesV2".into(), json!(true)),
+            (
+                "cursor.experimental.startupConnectTransport".into(),
+                json!(false),
+            ),
+        ]);
+
+        for completed in [1, 2] {
+            for resume_with_apply in [true, false] {
+                let root = tempfile::tempdir().unwrap();
+                let desktop = desktop_settings_path(root.path()).unwrap();
+                let manager = settings(root.path());
+                let legacy_receipt = Ownership {
+                    desktop: Owned {
+                        path: desktop.clone(),
+                        original: Settings::new(),
+                        written: legacy_written.clone(),
+                        pending_from: None,
+                    },
+                    machine: None,
+                };
+                let mut on_disk = legacy_written.clone();
+                on_disk.insert(
+                    "cursorAgentHost.remoteInferenceRoute".into(),
+                    json!("never"),
+                );
+                write(&desktop, &serde_json::to_string(&on_disk).unwrap());
+                write(
+                    &manager.receipt,
+                    &serde_json::to_string(&legacy_receipt).unwrap(),
+                );
+
+                let mut pending = manager.plan_apply(PROXY).unwrap();
+                pending.truncate(completed);
+                commit(pending).unwrap();
+
+                let restarted = settings(root.path());
+                assert!(!restarted.matches(PROXY).unwrap());
+                if resume_with_apply {
+                    restarted.apply(PROXY).unwrap();
+                    assert!(restarted.matches(PROXY).unwrap());
+                    assert_eq!(
+                        read(&desktop)["cursorAgentHost.remoteInferenceRoute"],
+                        "always"
+                    );
+                }
+
+                restarted.clear().unwrap();
+                let restored = read(&desktop);
+                assert_eq!(restored["cursorAgentHost.remoteInferenceRoute"], "never");
+                assert!(!restored.contains_key("http.proxy"));
+                assert!(!restarted.receipt.exists());
+            }
+        }
     }
 }

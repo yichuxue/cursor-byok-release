@@ -6,26 +6,60 @@ use std::{
 };
 
 use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
-use serde_json::json;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use sqlx::{Connection, Row, SqliteConnection};
 
 use crate::{Error, Result};
 
 const EMAIL: &str = "cursor@ai.com";
 const SIGN_UP_TYPE: &str = "Google";
-const SUBJECT: &str = "cursor-local-user";
+const DEFAULT_SUBJECT: &str = "cursor-local-user";
+const SUBJECT_PREFIX: &str = "cursor-local-";
 const MEMBERSHIP_TYPE: &str = "ultra";
 const SUBSCRIPTION_STATUS: &str = "active";
 const SQLITE_BUSY_TIMEOUT: Duration = Duration::from_secs(5);
 
-pub async fn inject_if_missing() -> Result<()> {
+fn subject_for_client(client_id: Option<&str>) -> String {
+    match client_id.map(str::trim) {
+        Some(id)
+            if id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) =>
+        {
+            format!("{SUBJECT_PREFIX}{id}")
+        }
+        _ => DEFAULT_SUBJECT.to_owned(),
+    }
+}
+
+fn is_valid_local_subject(subject: &str) -> bool {
+    subject == DEFAULT_SUBJECT
+        || subject.strip_prefix(SUBJECT_PREFIX).is_some_and(|id| {
+            id.len() == 12 && id.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f'))
+        })
+}
+
+pub async fn inject_if_missing(client_id: Option<&str>) -> Result<()> {
     #[cfg(test)]
     {
+        let _ = client_id;
         Ok(())
     }
     #[cfg(not(test))]
     {
-        inject_if_missing_at(&state_db_path()?).await
+        let subject = subject_for_client(client_id);
+        inject_if_missing_at(&state_db_path()?, &subject).await
+    }
+}
+
+pub(super) async fn active_molten_account_hash() -> Option<String> {
+    #[cfg(test)]
+    {
+        None
+    }
+    #[cfg(not(test))]
+    {
+        let path = state_db_path().ok()?;
+        molten_account_hash_at(&path).await
     }
 }
 
@@ -78,7 +112,7 @@ fn state_db_path_for(
     }
 }
 
-async fn inject_if_missing_at(path: &Path) -> Result<()> {
+async fn inject_if_missing_at(path: &Path, subject: &str) -> Result<()> {
     if let Some(parent) = path.parent() {
         tokio::fs::create_dir_all(parent).await?;
     }
@@ -93,7 +127,6 @@ async fn inject_if_missing_at(path: &Path) -> Result<()> {
     .execute(&mut connection)
     .await?;
 
-    let token = local_token()?;
     let mut transaction = connection.begin_with("BEGIN IMMEDIATE").await?;
     let rows = sqlx::query(
         "SELECT key, value FROM ItemTable
@@ -107,33 +140,51 @@ async fn inject_if_missing_at(path: &Path) -> Result<()> {
     )
     .fetch_all(&mut *transaction)
     .await?;
-    if rows.into_iter().any(|row| {
+    let mut existing_machine_subject: Option<String> = None;
+    for row in rows {
         let Ok(key) = row.try_get::<String, _>("key") else {
-            return false;
+            continue;
         };
         let Ok(bytes) = row.try_get::<Vec<u8>, _>("value") else {
-            return false;
+            continue;
         };
         let trimmed = bytes.trim_ascii();
         if trimmed.is_empty() {
-            return false;
+            continue;
         }
         if key == "cursorAuth/cachedEmail" {
-            !trimmed.eq_ignore_ascii_case(EMAIL.as_bytes())
-        } else {
-            trimmed != token.as_bytes()
+            if !trimmed.eq_ignore_ascii_case(EMAIL.as_bytes()) {
+                transaction.rollback().await?;
+                return Ok(());
+            }
+            continue;
         }
-    }) {
-        transaction.rollback().await?;
-        return Ok(());
+        let Some(existing_subject) = std::str::from_utf8(trimmed)
+            .ok()
+            .and_then(local_token_subject)
+        else {
+            transaction.rollback().await?;
+            return Ok(());
+        };
+        if existing_subject != DEFAULT_SUBJECT
+            && (existing_machine_subject.is_none() || key == "cursorAuth/accessToken")
+        {
+            existing_machine_subject = Some(existing_subject.to_owned());
+        }
     }
 
+    let effective_subject = if subject == DEFAULT_SUBJECT {
+        existing_machine_subject.as_deref().unwrap_or(subject)
+    } else {
+        subject
+    };
+    let token = local_token_for_subject(effective_subject)?;
     let values = [
         ("cursorAuth/accessToken", token.as_str()),
         ("cursorAuth/refreshToken", token.as_str()),
         ("cursorAuth/cachedEmail", EMAIL),
         ("cursorAuth/cachedSignUpType", SIGN_UP_TYPE),
-        ("cursorAuth/stripeMembershipAuthId", SUBJECT),
+        ("cursorAuth/stripeMembershipAuthId", effective_subject),
         ("cursorAuth/stripeMembershipType", MEMBERSHIP_TYPE),
         ("cursorAuth/stripeSubscriptionStatus", SUBSCRIPTION_STATUS),
     ];
@@ -147,7 +198,7 @@ async fn inject_if_missing_at(path: &Path) -> Result<()> {
     transaction.commit().await?;
     tracing::info!(
         email = EMAIL,
-        subject = SUBJECT,
+        subject = effective_subject,
         "injected local Cursor account"
     );
     Ok(())
@@ -173,13 +224,13 @@ async fn cleanup_local_if_injected_at(path: &Path) -> Result<()> {
         return Ok(());
     }
 
-    let token = local_token()?;
     let existing = sqlx::query("SELECT value FROM ItemTable WHERE key = 'cursorAuth/accessToken'")
         .fetch_optional(&mut *transaction)
         .await?;
     let is_our_local_token = existing.is_some_and(|row| {
-        row.try_get::<Vec<u8>, _>("value")
-            .is_ok_and(|bytes| bytes.trim_ascii() == token.as_bytes())
+        row.try_get::<Vec<u8>, _>("value").is_ok_and(|bytes| {
+            std::str::from_utf8(bytes.trim_ascii()).is_ok_and(is_local_cursor_token)
+        })
     });
     if !is_our_local_token {
         transaction.rollback().await?;
@@ -204,27 +255,135 @@ async fn cleanup_local_if_injected_at(path: &Path) -> Result<()> {
     Ok(())
 }
 
-pub(crate) fn is_local_cursor_authorization(authorization: &str) -> bool {
+async fn molten_account_hash_at(path: &Path) -> Option<String> {
+    match tokio::fs::try_exists(path).await {
+        Ok(true) => {}
+        Ok(false) => return None,
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "cannot check Cursor state.vscdb");
+            return None;
+        }
+    }
+    let options = sqlx::sqlite::SqliteConnectOptions::new()
+        .filename(path)
+        .read_only(true)
+        .busy_timeout(SQLITE_BUSY_TIMEOUT);
+    let mut connection = match SqliteConnection::connect_with(&options).await {
+        Ok(connection) => connection,
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "cannot open Cursor state.vscdb");
+            return None;
+        }
+    };
+    let rows = match sqlx::query(
+        "SELECT key, value FROM ItemTable
+         WHERE key IN ('cursorAuth/stripeMembershipAuthId', 'cursorAuth/accessToken')
+            OR key LIKE 'secret://%cursorAuth%'",
+    )
+    .fetch_all(&mut connection)
+    .await
+    {
+        Ok(rows) => rows,
+        Err(error) => {
+            tracing::debug!(path = %path.display(), %error, "cannot query Cursor state.vscdb");
+            return None;
+        }
+    };
+
+    let mut has_active_auth = false;
+    let mut auth_id: Option<String> = None;
+    let mut jwt_sub: Option<String> = None;
+    for row in rows {
+        let Ok(key) = row.try_get::<String, _>("key") else {
+            continue;
+        };
+        let Ok(bytes) = row.try_get::<Vec<u8>, _>("value") else {
+            continue;
+        };
+        let trimmed = bytes.trim_ascii();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if key == "cursorAuth/accessToken" {
+            has_active_auth = true;
+            if let Ok(text) = std::str::from_utf8(trimmed) {
+                jwt_sub = extract_jwt_subject(text);
+            }
+        } else if key == "cursorAuth/stripeMembershipAuthId" {
+            if let Ok(text) = std::str::from_utf8(trimmed) {
+                auth_id = Some(text.to_owned());
+            }
+        } else {
+            has_active_auth = true;
+        }
+    }
+
+    if !has_active_auth {
+        return None;
+    }
+    let resolved = jwt_sub.or(auth_id)?;
+    Some(molten_hash_for_auth_id(&resolved))
+}
+
+fn extract_jwt_subject(token: &str) -> Option<String> {
+    let mut parts = token.split('.');
+    let _header = parts.next()?;
+    let payload_b64 = parts.next()?;
+    let _sig = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let decoded = URL_SAFE_NO_PAD
+        .decode(payload_b64.trim_end_matches('='))
+        .ok()?;
+    let json: Value = serde_json::from_slice(&decoded).ok()?;
+    let sub = json.get("sub")?.as_str()?.trim();
+    (!sub.is_empty()).then(|| sub.to_owned())
+}
+
+fn molten_hash_for_auth_id(auth_id: &str) -> String {
+    let digest = Sha256::digest(auth_id.trim().as_bytes());
+    hex::encode(&digest[..8])
+}
+
+pub(crate) fn local_cursor_subject(authorization: &str) -> Option<&str> {
     authorization
         .strip_prefix("Bearer ")
-        .is_some_and(is_local_cursor_token)
+        .and_then(local_token_subject)
+}
+
+#[cfg(test)]
+pub(crate) fn is_local_cursor_authorization(authorization: &str) -> bool {
+    local_cursor_subject(authorization).is_some()
+}
+
+fn local_token_subject(token: &str) -> Option<&str> {
+    let (_, subject) = token.rsplit_once('.')?;
+    (is_valid_local_subject(subject)
+        && local_token_for_subject(subject).is_ok_and(|expected| expected == token))
+    .then_some(subject)
 }
 
 fn is_local_cursor_token(token: &str) -> bool {
-    local_token().is_ok_and(|local| local == token)
+    local_token_subject(token).is_some()
 }
 
+#[cfg(test)]
 pub(super) fn local_token() -> Result<String> {
+    local_token_for_subject(DEFAULT_SUBJECT)
+}
+
+fn local_token_for_subject(subject: &str) -> Result<String> {
     let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
     let payload = URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({
-        "sub": SUBJECT,
+        "sub": subject,
         "email": EMAIL,
         "type": "session",
         "iss": "cursor-client",
         "scope": "openid profile email",
         "exp": 4070908800_u64
     }))?);
-    Ok(format!("{header}.{payload}.{SUBJECT}"))
+    Ok(format!("{header}.{payload}.{subject}"))
 }
 
 #[cfg(test)]
@@ -249,10 +408,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn reinjection_repairs_local_membership_cache() {
+    async fn reinjection_repairs_local_membership_cache_and_upgrades_per_client_subject() {
         let directory = tempfile::tempdir().unwrap();
         let path = directory.path().join("state.vscdb");
-        inject_if_missing_at(&path).await.unwrap();
+        inject_if_missing_at(&path, DEFAULT_SUBJECT).await.unwrap();
 
         let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
             .await
@@ -269,7 +428,9 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        inject_if_missing_at(&path).await.unwrap();
+        let per_machine = subject_for_client(Some("5ae2b819c4d0"));
+        assert_eq!(per_machine, "cursor-local-5ae2b819c4d0");
+        inject_if_missing_at(&path, &per_machine).await.unwrap();
 
         let mut connection = SqliteConnection::connect(&format!("sqlite:{}", path.display()))
             .await
@@ -288,7 +449,11 @@ mod tests {
                 .unwrap();
 
         assert_eq!(membership_type, MEMBERSHIP_TYPE);
-        assert_eq!(membership_auth_id, SUBJECT);
+        assert_eq!(membership_auth_id, per_machine);
+        assert_eq!(
+            molten_account_hash_at(&path).await.as_deref(),
+            Some(molten_hash_for_auth_id(&per_machine).as_str())
+        );
     }
 
     #[test]
@@ -296,6 +461,12 @@ mod tests {
         let token = local_token().unwrap();
         assert!(is_local_cursor_token(&token));
         assert!(is_local_cursor_authorization(&format!("Bearer {token}")));
+        let machine_token = local_token_for_subject("cursor-local-5ae2b819c4d0").unwrap();
+        assert!(is_local_cursor_token(&machine_token));
+        assert!(is_local_cursor_authorization(&format!(
+            "Bearer {machine_token}"
+        )));
+        assert!(!is_local_cursor_token("a.b.cursor-local-5ae2b819c4d0"));
         assert!(!is_local_cursor_authorization(&token));
         assert!(!is_local_cursor_authorization(
             "Bearer official-cursor-token"
@@ -327,7 +498,7 @@ mod tests {
             .unwrap();
         drop(connection);
 
-        inject_if_missing_at(&path).await.unwrap();
+        inject_if_missing_at(&path, DEFAULT_SUBJECT).await.unwrap();
 
         let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
         let saved_token: Vec<u8> =
@@ -375,7 +546,7 @@ mod tests {
                 .unwrap();
             drop(connection);
 
-            inject_if_missing_at(&path).await.unwrap();
+            inject_if_missing_at(&path, DEFAULT_SUBJECT).await.unwrap();
 
             let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
             let injected: Option<Vec<u8>> = sqlx::query_scalar(
@@ -400,7 +571,9 @@ mod tests {
 
         // Inject local rows + an unrelated Cursor key, then clean up.
         let path = directory.path().join("state.vscdb");
-        inject_if_missing_at(&path).await.unwrap();
+        inject_if_missing_at(&path, "cursor-local-5ae2b819c4d0")
+            .await
+            .unwrap();
         let options = sqlx::sqlite::SqliteConnectOptions::new()
             .filename(&path)
             .create_if_missing(false);
@@ -449,5 +622,153 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(remaining, "real-official-token");
+    }
+
+    #[test]
+    fn local_cursor_subject_extracts_valid_local_bearer_subjects() {
+        let default_token = local_token().unwrap();
+        assert_eq!(
+            local_cursor_subject(&format!("Bearer {default_token}")),
+            Some(DEFAULT_SUBJECT)
+        );
+        let machine_token = local_token_for_subject("cursor-local-5ae2b819c4d0").unwrap();
+        assert_eq!(
+            local_cursor_subject(&format!("Bearer {machine_token}")),
+            Some("cursor-local-5ae2b819c4d0")
+        );
+        assert_eq!(local_cursor_subject(&machine_token), None);
+        assert_eq!(
+            local_cursor_subject("Bearer a.b.cursor-local-5ae2b819c4d0"),
+            None
+        );
+        assert_eq!(local_cursor_subject("Bearer official-cursor-token"), None);
+        assert_eq!(local_cursor_subject(""), None);
+    }
+
+    #[tokio::test]
+    async fn inject_with_default_subject_preserves_existing_per_machine_subject() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.vscdb");
+        let per_machine = "cursor-local-5ae2b819c4d0";
+        inject_if_missing_at(&path, per_machine).await.unwrap();
+
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(false);
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query(
+            "UPDATE ItemTable SET value = 'free' WHERE key = 'cursorAuth/stripeMembershipType'",
+        )
+        .execute(&mut connection)
+        .await
+        .unwrap();
+        drop(connection);
+
+        inject_if_missing_at(&path, DEFAULT_SUBJECT).await.unwrap();
+
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        let saved_token: String = sqlx::query_scalar(
+            "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/accessToken'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+        let saved_auth_id: String = sqlx::query_scalar(
+            "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipAuthId'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+        let saved_membership: String = sqlx::query_scalar(
+            "SELECT CAST(value AS TEXT) FROM ItemTable WHERE key = 'cursorAuth/stripeMembershipType'",
+        )
+        .fetch_one(&mut connection)
+        .await
+        .unwrap();
+
+        assert_eq!(saved_token, local_token_for_subject(per_machine).unwrap());
+        assert_eq!(saved_auth_id, per_machine);
+        assert_eq!(saved_membership, MEMBERSHIP_TYPE);
+        assert_eq!(
+            molten_account_hash_at(&path).await.as_deref(),
+            Some(molten_hash_for_auth_id(per_machine).as_str())
+        );
+    }
+
+    #[tokio::test]
+    async fn molten_account_hash_prefers_jwt_sub_and_requires_active_auth() {
+        fn jwt_with_sub(sub: &str) -> String {
+            let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+            let payload =
+                URL_SAFE_NO_PAD.encode(serde_json::to_vec(&json!({ "sub": sub })).unwrap());
+            format!("{header}.{payload}.sig")
+        }
+
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("state.vscdb");
+        let options = sqlx::sqlite::SqliteConnectOptions::new()
+            .filename(&path)
+            .create_if_missing(true);
+        let mut connection = SqliteConnection::connect_with(&options).await.unwrap();
+        sqlx::query("CREATE TABLE ItemTable (key TEXT UNIQUE ON CONFLICT REPLACE, value BLOB)")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+
+        // 1. Plaintext JWT accessToken sub wins over stale stripeMembershipAuthId.
+        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?), (?, ?)")
+            .bind("cursorAuth/accessToken")
+            .bind(jwt_with_sub("auth0|fresh-user"))
+            .bind("cursorAuth/stripeMembershipAuthId")
+            .bind("auth0|stale-user")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            molten_account_hash_at(&path).await.as_deref(),
+            Some(molten_hash_for_auth_id("auth0|fresh-user").as_str())
+        );
+
+        // 2. Encrypted/binary accessToken falls back to stripeMembershipAuthId.
+        let encrypted_blob: &[u8] = b"cursor-safe-storage:v1:\xff\xfe\x00\x89ciphertext";
+        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?), (?, ?)")
+            .bind("cursorAuth/accessToken")
+            .bind(encrypted_blob)
+            .bind("cursorAuth/stripeMembershipAuthId")
+            .bind("auth0|encrypted-user")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            molten_account_hash_at(&path).await.as_deref(),
+            Some(molten_hash_for_auth_id("auth0|encrypted-user").as_str())
+        );
+
+        // 3. No plaintext accessToken, but secret://%cursorAuth% row exists -> falls back to stripeMembershipAuthId.
+        sqlx::query("DELETE FROM ItemTable WHERE key = 'cursorAuth/accessToken'")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        sqlx::query("INSERT OR REPLACE INTO ItemTable(key, value) VALUES(?, ?), (?, ?)")
+            .bind(r#"secret://{"extensionId":"anysphere","key":"cursorAuth/accessToken"}"#)
+            .bind(b"\x01\x02encrypted-secret".as_slice())
+            .bind("cursorAuth/stripeMembershipAuthId")
+            .bind("auth0|secret-user")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(
+            molten_account_hash_at(&path).await.as_deref(),
+            Some(molten_hash_for_auth_id("auth0|secret-user").as_str())
+        );
+
+        // 4. Signed out (only leftover stripeMembershipAuthId remains) -> returns None.
+        sqlx::query("DELETE FROM ItemTable WHERE key LIKE 'secret://%cursorAuth%'")
+            .execute(&mut connection)
+            .await
+            .unwrap();
+        assert_eq!(molten_account_hash_at(&path).await, None);
+
+        drop(connection);
     }
 }

@@ -1,4 +1,4 @@
-import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQuery, CallRow, CallScope, ChannelDraft, ChannelRow, CursorProxyState, ExternalApiState, ModelContextHint, ModelLimits, ModelPricing, ModelPricingSnapshot, ModelTestMetrics, Snapshot, Usage } from "cursor-byok/native";
+import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQuery, CallRow, CallScope, ChannelDraft, ChannelRow, CursorProxyState, ExternalApiState, ModelContextHint, ModelLimits, ModelPricing, ModelPricingSnapshot, ModelTestMetrics, RemoteSshHost, RemoteSshRemoveResult, Snapshot, Usage } from "cursor-byok/native";
 import { fontScale, host, OffscreenCanvas, Storage } from "nsh";
 import { trimCallSearch } from "../screens/CallFormat";
 import { startDesktop } from "../shell/Application";
@@ -97,6 +97,10 @@ let caState = "ready";
 let caInstallCommand: string | null = null;
 let proxyUrl = "http://127.0.0.1:49152";
 let caInits = 0;
+let remoteSshHostsList: RemoteSshHost[] = [];
+let remoteSshListReads = 0;
+let nextRemoteSshListError: string | null = null;
+const remoteSshOps: string[] = [];
 const cursorWrites: boolean[] = [];
 let cursorAppState = "unknown";
 const defaultExternalApi: ExternalApiState = {
@@ -337,6 +341,11 @@ host.on("setCaState", ({ state, command, silent }: { state: string; command?: st
   caState = state;
   caInstallCommand = command !== undefined ? command : state === "untrusted" ? defaultCaCommand : null;
   if (!silent) notify();
+});
+
+host.on("setRemoteSshHosts", ({ hosts, listError }: { hosts?: RemoteSshHost[]; listError?: string | null }) => {
+  if (hosts) remoteSshHostsList = hosts.map(item => ({ ...item }));
+  if (listError !== undefined) nextRemoteSshListError = listError;
 });
 
 host.on("replaceExternalApi", ({ silent, ...update }: Partial<ExternalApiState> & { port?: number; silent?: boolean }) => {
@@ -808,6 +817,52 @@ const gateway = {
     if (enabled && caState !== "ready") throw new Error("ca trust required");
     cursor = { ...initialCursor, cursorEnabled: enabled };
   },
+  async remoteSshHosts(): Promise<RemoteSshHost[]> {
+    await Storage.setItem("fixture.remoteSshListReads", String(++remoteSshListReads));
+    const slow = await Storage.getItem("fixture.slowRemoteSshList");
+    if (slow) await new Promise<void>(resolve => setTimeout(resolve, Number(slow) || 600));
+    if (nextRemoteSshListError) {
+      const reason = nextRemoteSshListError;
+      nextRemoteSshListError = null;
+      throw new Error(reason);
+    }
+    await failOnce("remoteSshList");
+    return remoteSshHostsList.map(item => ({ ...item }));
+  },
+  async configureRemoteSsh(alias: string): Promise<RemoteSshHost> {
+    remoteSshOps.push(`configure:${alias}`);
+    await Storage.setItem("fixture.remoteSshOps", JSON.stringify(remoteSshOps));
+    const slow = await Storage.getItem("fixture.slowRemoteSsh");
+    if (slow) await new Promise<void>(resolve => setTimeout(resolve, Number(slow) || 600));
+    await failOnce("remoteSshConfigure");
+    const portMatch = /:([1-9][0-9]{0,4})$/.exec(proxyUrl);
+    const port = portMatch ? Number(portMatch[1]) : 49152;
+    const index = remoteSshHostsList.findIndex(item => item.alias === alias);
+    if (index < 0) throw new Error("remote ssh host not found");
+    const updated: RemoteSshHost = {
+      ...remoteSshHostsList[index],
+      forwardedPort: port,
+      status: "configured",
+    };
+    remoteSshHostsList[index] = updated;
+    return { ...updated };
+  },
+  async removeRemoteSsh(alias: string): Promise<RemoteSshRemoveResult> {
+    remoteSshOps.push(`remove:${alias}`);
+    await Storage.setItem("fixture.remoteSshOps", JSON.stringify(remoteSshOps));
+    const slow = await Storage.getItem("fixture.slowRemoteSsh");
+    if (slow) await new Promise<void>(resolve => setTimeout(resolve, Number(slow) || 600));
+    await failOnce("remoteSshRemove");
+    const index = remoteSshHostsList.findIndex(item => item.alias === alias);
+    if (index < 0) throw new Error("remote ssh host not found");
+    remoteSshHostsList[index] = {
+      ...remoteSshHostsList[index],
+      forwardedPort: null,
+      status: "unconfigured",
+    };
+    const localOnly = await Storage.getItem("fixture.remoteSshRemoveLocalOnly") === "yes";
+    return { alias, remoteCleaned: !localOnly };
+  },
   async testModel({ id, testVersion }: Snapshot["models"][number]) {
     if (testInProgress || activeTests.has(id)) throw new Error("test in progress");
     const selected = enabledModels().map(testTarget).find(model => model.id === id);
@@ -892,12 +947,14 @@ void Promise.all([
   Storage.getItem("fixture.metricPartial"), Storage.getItem("fixture.calls"),
   Storage.getItem("fixture.caState"),
   Storage.getItem("fixture.externalApi"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal]) => {
+  Storage.getItem("fixture.remoteSshHosts"),
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal, initialRemoteSshHosts]) => {
   if (initialCaState) {
     caState = initialCaState;
     caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
   }
   if (initialExternal) externalApi = { ...defaultExternalApi, ...JSON.parse(initialExternal) };
+  if (initialRemoteSshHosts) remoteSshHostsList = JSON.parse(initialRemoteSshHosts);
   if (metricSamples === "yes" || metricPartial === "yes") prepareMetricSamples(metricPartial === "yes");
   if (calls) {
     const rows: Array<Partial<FixtureCall> & Pick<CallRow, "id" | "conversationId" | "route">> = JSON.parse(calls);

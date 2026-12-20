@@ -8,6 +8,7 @@ import { ExternalApi, type ExternalApiActions } from "./ExternalApi";
 import { GlobalPricing, type GlobalPricingActions } from "./GlobalPricing";
 import { LaunchAtLogin } from "./LaunchAtLogin";
 import { preference } from "./Preferences";
+import { RemoteSsh, type RemoteSshActions } from "./RemoteSsh";
 
 const system = { value: "system", label: () => t("settings.system") } as const;
 const languages = [
@@ -288,6 +289,7 @@ export function Settings(props: {
   snapshot: () => Snapshot | undefined;
   blocked: boolean;
   externalApi: ExternalApiActions;
+  remoteSsh: RemoteSshActions;
   globalPricing: GlobalPricingActions;
   setDefaultContextWindow: (preset: string) => void;
   caRequired: number;
@@ -310,6 +312,16 @@ export function Settings(props: {
         {data => (
           <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
             initializeCa={props.initializeCa} />
+        )}
+      </If>
+      <If when={props.snapshot()}>
+        {data => (
+          <RemoteSsh
+            proxyUrl={data().cursorProxy.proxyUrl}
+            caState={data().cursorProxy.caState}
+            blocked={props.blocked}
+            actions={props.remoteSsh}
+          />
         )}
       </If>
       <If when={props.snapshot()}>

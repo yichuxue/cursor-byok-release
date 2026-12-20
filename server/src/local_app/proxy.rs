@@ -309,6 +309,10 @@ impl HttpHandler for CursorRelay {
         }
 
         let original = request.uri().clone();
+        if original.scheme().is_none() || original.authority().is_none() {
+            tracing::debug!(uri = %original, "rejected non-proxy relative request on proxy port");
+            return Self::rejected(StatusCode::BAD_REQUEST).into();
+        }
         let host = original.host().unwrap_or_default();
         let default_port = if original.scheme_str() == Some("https") {
             443
@@ -774,6 +778,41 @@ mod tests {
         assert_eq!(&data, b"direct-ok");
 
         target_task.await.unwrap();
+        runtime.stop().await;
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn direct_relative_http_request_returns_bad_request() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = test_store(&dir).await;
+        let clients = NetworkClients::new(store.clone());
+        let mut runtime = ProxyRuntime::default();
+        let (_url, port) = runtime
+            .start(
+                SocketAddr::from(([127, 0, 0, 1], 1)),
+                test_ca(&dir),
+                0,
+                Arc::new(RwLock::new(TabMode::Direct)),
+                store.clone(),
+                clients,
+            )
+            .await
+            .unwrap();
+
+        let mut client = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let req = format!("GET / HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n");
+        client.write_all(req.as_bytes()).await.unwrap();
+        let mut response = Vec::new();
+        client.read_to_end(&mut response).await.unwrap();
+        let text = String::from_utf8_lossy(&response);
+        assert!(
+            text.starts_with("HTTP/1.1 400"),
+            "expected 400 Bad Request, got {text:?}"
+        );
+
         runtime.stop().await;
         store.close().await;
     }

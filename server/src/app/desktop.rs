@@ -19,6 +19,7 @@ use tokio_util::sync::CancellationToken;
 mod external;
 
 pub use crate::calls::CursorWindow;
+pub use crate::local_app::{RemoteSshHost, RemoteSshRemoveResult, RemoteSshStatus};
 use crate::{
     api::cursor::{self, CursorApi},
     control::ControlService,
@@ -218,6 +219,18 @@ impl DesktopGateway {
         }
         self.store.call_changes.send_replace(());
         Ok(status)
+    }
+
+    pub async fn remote_ssh_hosts(&self) -> Result<Vec<RemoteSshHost>> {
+        self.harness.remote_ssh_hosts().await
+    }
+
+    pub async fn configure_remote_ssh(&self, alias: &str) -> Result<RemoteSshHost> {
+        self.harness.configure_remote_ssh(alias).await
+    }
+
+    pub async fn remove_remote_ssh(&self, alias: &str) -> Result<RemoteSshRemoveResult> {
+        self.harness.remove_remote_ssh(alias).await
     }
 
     pub async fn set_cursor_enabled(&self, enabled: bool) -> Result<CursorHarnessStatus> {

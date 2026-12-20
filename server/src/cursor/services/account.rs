@@ -198,9 +198,12 @@ pub async fn get_me(
     Extension(upstream): Extension<proxy::CursorProxy>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
+    let auth_id = local_app::request_local_cursor_subject(request.headers())
+        .unwrap_or(LOCAL_AUTH_ID)
+        .to_owned();
     local_or_forward(upstream, request, || {
         proto(GetMeResponse {
-            auth_id: LOCAL_AUTH_ID.into(),
+            auth_id,
             user_id: 1,
             email: Some(LOCAL_EMAIL.into()),
             first_name: Some("Cursor".into()),
@@ -296,8 +299,11 @@ pub async fn stripe_profile(
     Extension(free_entitlements): Extension<FreeEntitlementCache>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
-    if local_app::request_uses_local_cursor_token(request.headers()) {
-        return local_stripe_profile(request.headers().get(header::ORIGIN).cloned());
+    if let Some(subject) = local_app::request_local_cursor_subject(request.headers()) {
+        return local_stripe_profile(
+            request.headers().get(header::ORIGIN).cloned(),
+            Some(subject),
+        );
     }
 
     let request_headers = request.headers().clone();
@@ -306,7 +312,7 @@ pub async fn stripe_profile(
         Ok(response) => response,
         Err(error) if free_entitlements.is_confirmed_free(&request_headers) => {
             tracing::warn!(%error, "using cached Free entitlement after Stripe upstream failure");
-            return local_stripe_profile(origin);
+            return local_stripe_profile(origin, None);
         }
         Err(error) => return Err(error),
     };
@@ -320,7 +326,7 @@ pub async fn stripe_profile(
                 status = %upstream_response.status,
                 "using cached Free entitlement after Stripe upstream failure"
             );
-            return local_stripe_profile(origin);
+            return local_stripe_profile(origin, None);
         }
         return Ok(upstream_response.into_response());
     }
@@ -330,7 +336,7 @@ pub async fn stripe_profile(
     };
     let observed = free_entitlements.observe_membership(&request_headers, &membership_type);
     if observed && membership_type.eq_ignore_ascii_case("free") {
-        return local_stripe_profile(origin);
+        return local_stripe_profile(origin, None);
     }
 
     Ok(upstream_response.into_response())
@@ -350,8 +356,11 @@ fn membership_type(body: &[u8]) -> Option<String> {
     (!membership_type.is_empty()).then(|| membership_type.to_owned())
 }
 
-fn local_stripe_profile(origin: Option<HeaderValue>) -> Result<Response<Body>> {
-    let mut response = json(ultra_profile())?;
+fn local_stripe_profile(
+    origin: Option<HeaderValue>,
+    payment_id: Option<&str>,
+) -> Result<Response<Body>> {
+    let mut response = json(ultra_profile(payment_id.unwrap_or(LOCAL_AUTH_ID)))?;
     if let Some(origin) = origin {
         response
             .headers_mut()
@@ -426,7 +435,7 @@ fn response(content_type: &'static str, body: Vec<u8>) -> Result<Response<Body>>
     Ok(response)
 }
 
-fn ultra_profile() -> Value {
+fn ultra_profile(payment_id: &str) -> Value {
     serde_json::json!({
         "membershipType": "ultra",
         "individualMembershipType": "ultra",
@@ -434,7 +443,7 @@ fn ultra_profile() -> Value {
         "lastPaymentFailed": false,
         "pendingCancellationDate": null,
         "daysRemainingOnTrial": 0,
-        "paymentId": LOCAL_AUTH_ID,
+        "paymentId": payment_id,
         "isTeamMember": false
     })
 }
@@ -501,7 +510,7 @@ mod tests {
     #[test]
     fn local_stripe_profile_allows_the_cursor_app_origin() {
         let origin = HeaderValue::from_static("vscode-file://vscode-app");
-        let response = local_stripe_profile(Some(origin.clone())).unwrap();
+        let response = local_stripe_profile(Some(origin.clone()), None).unwrap();
         assert_eq!(
             response.headers().get(header::ACCESS_CONTROL_ALLOW_ORIGIN),
             Some(&origin)
@@ -520,5 +529,67 @@ mod tests {
             response.headers().get(header::CONTENT_TYPE),
             Some(&HeaderValue::from_static("application/json"))
         );
+    }
+
+    fn local_authorization_for(subject: &str) -> String {
+        use base64::{engine::general_purpose::URL_SAFE_NO_PAD, Engine};
+
+        let header = URL_SAFE_NO_PAD.encode(br#"{"alg":"HS256","typ":"JWT"}"#);
+        let payload = URL_SAFE_NO_PAD.encode(
+            serde_json::to_vec(&serde_json::json!({
+                "sub": subject,
+                "email": LOCAL_EMAIL,
+                "type": "session",
+                "iss": "cursor-client",
+                "scope": "openid profile email",
+                "exp": 4070908800_u64
+            }))
+            .unwrap(),
+        );
+        format!("Bearer {header}.{payload}.{subject}")
+    }
+
+    #[tokio::test]
+    async fn per_machine_local_token_echoes_subject_in_get_me_and_stripe_profile() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = crate::store::Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("account.db").display()
+        ))
+        .await
+        .unwrap();
+        let proxy = proxy::CursorProxy::with_upstream(
+            crate::network::NetworkClients::new(store.clone()),
+            "http://127.0.0.1:0",
+        );
+        let subject = "cursor-local-5ae2b819c4d0";
+        let authorization = local_authorization_for(subject);
+
+        let me_req = Request::post("/aiserver.v1.DashboardService/GetMe")
+            .header(header::AUTHORIZATION, &authorization)
+            .body(Body::empty())
+            .unwrap();
+        let me_resp = get_me(Extension(proxy.clone()), me_req).await.unwrap();
+        let me_body = to_bytes(me_resp.into_body(), 4096).await.unwrap();
+        let me = GetMeResponse::decode(me_body).unwrap();
+        assert_eq!(me.auth_id, subject);
+
+        let stripe_req = Request::get("/auth/full_stripe_profile")
+            .header(header::AUTHORIZATION, &authorization)
+            .body(Body::empty())
+            .unwrap();
+        let stripe_resp = stripe_profile(
+            Extension(proxy),
+            Extension(FreeEntitlementCache::default()),
+            stripe_req,
+        )
+        .await
+        .unwrap();
+        let stripe_body = to_bytes(stripe_resp.into_body(), 4096).await.unwrap();
+        let profile: Value = serde_json::from_slice(&stripe_body).unwrap();
+        assert_eq!(profile["paymentId"], subject);
+        assert_eq!(ultra_profile(LOCAL_AUTH_ID)["paymentId"], LOCAL_AUTH_ID);
+
+        store.close().await;
     }
 }

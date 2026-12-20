@@ -15,6 +15,7 @@ import { createModelFilters, createModelView, ModelActions, Models, type ModelTe
 import { ModelTestDetails } from "../screens/ModelTestDetails";
 import { Overview } from "../screens/Overview";
 import { type DatedScope, type RangeFilter, RangeSelector } from "../screens/Range";
+import type { RemoteSshActions, RemoteSshBusy } from "../screens/RemoteSsh";
 import { Settings } from "../screens/Settings";
 import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
 import { createToastController, DEFAULT_TOAST_TIMEOUT, ToastContext, ToastViewport } from "../ui/Toast";
@@ -166,6 +167,26 @@ export function createDesktopState(
   const globalPricing: GlobalPricingActions = {
     load: () => gateway.globalPricing(),
     save: (value, dialogOpen) => run(() => gateway.setGlobalPricing(value), { blocked: blocked(), handlesError: dialogOpen }),
+  };
+  const remoteSshBusy = signal<RemoteSshBusy | null>(null);
+  async function mutateRemoteSsh<Result>(
+    alias: string,
+    action: RemoteSshBusy["action"],
+    operation: () => Promise<Result>,
+  ): Promise<Result | undefined> {
+    if (!active || remoteSshBusy()) return undefined;
+    remoteSshBusy.set({ alias, action });
+    try {
+      return await operation();
+    } finally {
+      if (active) remoteSshBusy.set(null);
+    }
+  }
+  const remoteSsh: RemoteSshActions = {
+    busy: () => remoteSshBusy(),
+    list: () => gateway.remoteSshHosts(),
+    configure: alias => mutateRemoteSsh(alias, "configuring", () => gateway.configureRemoteSsh(alias)),
+    remove: alias => mutateRemoteSsh(alias, "removing", () => gateway.removeRemoteSsh(alias)),
   };
 
   effect(() => {
@@ -652,7 +673,7 @@ export function createDesktopState(
 
   return {
     toast, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
-    externalApi,
+    externalApi, remoteSsh,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
     channelApiKey, discoverChannel, saveChannel, pricing, limits, globalPricing, initializeCa, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
@@ -777,6 +798,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
             </If>
           }>
             <Settings snapshot={snapshot} blocked={testing.blocked()} externalApi={props.state.externalApi}
+              remoteSsh={props.state.remoteSsh}
               globalPricing={props.state.globalPricing} setDefaultContextWindow={setDefaultContextWindow}
               caRequired={caRequired()} initializeCa={initializeCa} />
           </If>

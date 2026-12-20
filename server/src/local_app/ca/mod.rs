@@ -75,6 +75,34 @@ impl CaManager {
         })
     }
 
+    pub(super) fn read_cert_pem(&self) -> Result<String> {
+        let cert = fs::read_to_string(self.cert_path()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::Config("local CA certificate is missing".into())
+            } else {
+                Error::from(error)
+            }
+        })?;
+        let key = fs::read_to_string(self.key_path()).map_err(|error| {
+            if error.kind() == std::io::ErrorKind::NotFound {
+                Error::Config("local CA private key is missing".into())
+            } else {
+                Error::from(error)
+            }
+        })?;
+        let mut blocks = pem::parse_many(&cert)
+            .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))?;
+        if blocks.len() != 1 || blocks[0].tag() != "CERTIFICATE" {
+            return Err(Error::Config("invalid local CA certificate PEM".into()));
+        }
+        let _ = parse_issuer(&cert, &key)?;
+        let parsed = blocks.pop().expect("checked single PEM block");
+        Ok(pem::encode_config(
+            &pem::Pem::new("CERTIFICATE", parsed.into_contents()),
+            pem::EncodeConfig::new().set_line_ending(pem::LineEnding::LF),
+        ))
+    }
+
     pub fn install_command(&self) -> Option<String> {
         let path = self.cert_path().to_string_lossy().replace('\'', "'\\''");
         match std::env::consts::OS {
@@ -328,5 +356,30 @@ mod tests {
         trust.set_anchor_certificates(&[ca_sec]).unwrap();
         trust.set_trust_anchor_certificates_only(true).unwrap();
         assert!(trust.evaluate_with_error().is_ok());
+    }
+
+    #[test]
+    fn read_cert_pem_rejects_multi_block_pems_and_normalizes_crlf() {
+        let dir = tempfile::tempdir().unwrap();
+        let manager = CaManager::in_directory(dir.path().join("ca"));
+        manager.initialize_local().unwrap();
+
+        let original = fs::read_to_string(manager.cert_path()).unwrap();
+        let normalized_lf = original.replace("\r\n", "\n");
+
+        let crlf = normalized_lf.replace('\n', "\r\n");
+        fs::write(manager.cert_path(), &crlf).unwrap();
+        let read_back = manager.read_cert_pem().unwrap();
+        assert!(!read_back.contains('\r'));
+        assert!(read_back.starts_with("-----BEGIN CERTIFICATE-----\n"));
+        assert!(read_back.ends_with("-----END CERTIFICATE-----\n"));
+        assert_eq!(
+            pem::parse(&read_back).unwrap().contents(),
+            pem::parse(&original).unwrap().contents()
+        );
+
+        let multi = format!("{normalized_lf}\n{normalized_lf}");
+        fs::write(manager.cert_path(), &multi).unwrap();
+        assert!(manager.read_cert_pem().is_err());
     }
 }

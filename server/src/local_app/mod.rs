@@ -2,7 +2,10 @@
 mod account;
 mod ca;
 mod proxy;
+mod remote_ssh;
 mod settings;
+
+pub use remote_ssh::{RemoteSshHost, RemoteSshRemoveResult, RemoteSshStatus};
 
 #[cfg(feature = "editor-test")]
 pub use settings::IsolatedEditorProfile;
@@ -34,11 +37,15 @@ pub(crate) fn proxy_host_allowed(host: &str) -> bool {
     proxy::is_cursor_host(host)
 }
 
-pub(crate) fn request_uses_local_cursor_token(headers: &axum::http::HeaderMap) -> bool {
+pub(crate) fn request_local_cursor_subject(headers: &axum::http::HeaderMap) -> Option<&str> {
     headers
         .get(axum::http::header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
-        .is_some_and(account::is_local_cursor_authorization)
+        .and_then(account::local_cursor_subject)
+}
+
+pub(crate) fn request_uses_local_cursor_token(headers: &axum::http::HeaderMap) -> bool {
+    request_local_cursor_subject(headers).is_some()
 }
 
 #[cfg(test)]
@@ -290,6 +297,76 @@ impl CursorHarness {
         Ok(saved)
     }
 
+    async fn effective_proxy_port(&self) -> Result<Option<u16>> {
+        if let Some(port) = self.proxy_port().await.filter(|&port| port != 0) {
+            return Ok(Some(port));
+        }
+        let persisted = self.inner.store.port_settings().await?.proxy_port;
+        Ok((persisted != 0).then_some(persisted))
+    }
+
+    async fn client_identity(&self) -> Option<remote_ssh::ClientIdentity> {
+        let ca = self.inner.ca.clone();
+        let pem = match tokio::task::spawn_blocking(move || ca.read_cert_pem()).await {
+            Ok(Ok(pem)) => pem,
+            Ok(Err(error)) => {
+                tracing::debug!(%error, "local CA unavailable while resolving client identity");
+                return None;
+            }
+            Err(error) => {
+                tracing::warn!(%error, "CA read task failed while resolving client identity");
+                return None;
+            }
+        };
+        match remote_ssh::ClientIdentity::from_ca_pem(&pem) {
+            Ok(identity) => Some(identity),
+            Err(error) => {
+                tracing::warn!(%error, "failed to derive client identity from local CA PEM");
+                None
+            }
+        }
+    }
+
+    pub async fn remote_ssh_hosts(&self) -> Result<Vec<RemoteSshHost>> {
+        let expected_port = self.effective_proxy_port().await?;
+        let client = self.client_identity().await;
+        tokio::task::spawn_blocking(move || remote_ssh::list_hosts(expected_port, client.as_ref()))
+            .await
+            .map_err(|error| Error::Store(format!("remote SSH host scan failed: {error}")))?
+    }
+
+    pub async fn configure_remote_ssh(&self, alias: &str) -> Result<RemoteSshHost> {
+        let Some(proxy_port) = self.proxy_port().await.filter(|&port| port != 0) else {
+            return Err(Error::Config("remote ssh proxy unavailable".into()));
+        };
+        if !matches!(self.ca_state().await?, CaState::Ready) {
+            return Err(Error::Config("remote ssh proxy unavailable".into()));
+        }
+        let ca = self.inner.ca.clone();
+        let ca_pem = tokio::task::spawn_blocking(move || ca.read_cert_pem())
+            .await
+            .map_err(|error| Error::Store(format!("CA read failed: {error}")))?
+            .map_err(|error| {
+                tracing::warn!(%error, "local CA certificate unreadable during remote SSH setup");
+                Error::Config("remote ssh proxy unavailable".into())
+            })?;
+        let account_hash = account::active_molten_account_hash().await;
+        remote_ssh::configure_host(alias, proxy_port, &ca_pem, account_hash.as_deref()).await
+    }
+
+    pub async fn remove_remote_ssh(&self, alias: &str) -> Result<RemoteSshRemoveResult> {
+        let expected_port = self.effective_proxy_port().await?;
+        let client = self.client_identity().await;
+        let account_hash = account::active_molten_account_hash().await;
+        remote_ssh::remove_host(
+            alias,
+            expected_port,
+            client.as_ref(),
+            account_hash.as_deref(),
+        )
+        .await
+    }
+
     async fn enable_with_verified_ca(&self, proxy: &mut ProxyRuntime) -> Result<()> {
         let backend_addr = self
             .inner
@@ -366,7 +443,8 @@ impl CursorHarness {
 
     async fn apply_cursor_configuration(&self, proxy_url: &str) -> Result<()> {
         self.inner.settings.apply(proxy_url)?;
-        if let Err(error) = account::inject_if_missing().await {
+        let client_id = self.client_identity().await.map(|c| c.client_id);
+        if let Err(error) = account::inject_if_missing(client_id.as_deref()).await {
             if let Err(clear_error) = self.inner.settings.clear() {
                 tracing::warn!(%clear_error, "failed to roll back Cursor settings after account injection error");
             }

@@ -11,6 +11,7 @@ import { createDesktopState, Desktop } from "./Desktop";
 
 export type DesktopGateway = Pick<Gateway,
   "start" | "snapshot" | "onChange" | "shutdown" | "initializeCa" | "setCursorEnabled" |
+  "remoteSshHosts" | "configureRemoteSsh" | "removeRemoteSsh" |
   "configureExternalApi" | "setDefaultContextWindow" |
   "callPage" | "callAttempts" | "exportCalls" | "cancelExport" | "overview" | "cancelOverview" |
   "globalPricing" | "setGlobalPricing" |

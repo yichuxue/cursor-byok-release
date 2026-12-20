@@ -449,6 +449,44 @@ cursorProxy:
   settingsApplied: Cursor settings applied
   settingsPending: Cursor settings not applied
 
+remoteSsh:
+  title: Remote SSH proxy
+  refresh: Refresh
+  hint: Configures SSH reverse forwarding, the local CA certificate, and conditional login environment variables for remote Linux hosts in ~/.ssh/config so Cursor Remote-SSH and Agents windows route through your local proxy.
+  requireProxy: Initialize and trust the local CA, then turn on Cursor takeover in the status bar to assign the local proxy port.
+  search: Search SSH host or address
+  loading: Reading ~/.ssh/config…
+  loadFailed: Could not read ~/.ssh/config. Check file permissions and retry.
+  empty: No configurable SSH hosts found in ~/.ssh/config.
+  noMatch: No matching SSH hosts
+  cursorBadge: Cursor
+  statusConfigured: Configured
+  statusConfiguredPort: "Configured :%{port}"
+  statusOutdated: Update needed
+  statusOutdatedPort: "Port outdated :%{port}"
+  statusUnconfigured: Not configured
+  configure: Configure
+  update: Update
+  reconfigure: Sync
+  remove: Remove
+  configuring: Configuring…
+  removing: Removing…
+  configureNamed: "Configure %{host}"
+  updateNamed: "Update %{host}"
+  reconfigureNamed: "Sync %{host}"
+  removeNamed: "Remove %{host}"
+  configuredToast: "Configured %{host}. Reconnect this SSH host in Cursor to apply."
+  removedToast: "Removed remote proxy configuration for %{host}."
+  removedLocalOnlyToast: "Removed local SSH config for %{host}; remote host was unreachable."
+  errorProxyUnavailable: "Could not configure %{host}: local CA or proxy port is not ready."
+  errorHostNotFound: "Host %{host} was not found in ~/.ssh/config."
+  errorNotInstalled: "Could not configure %{host}: ssh command was not found."
+  errorAuthFailed: "Key-based SSH login to %{host} failed. Set up public-key auth and verify the host key first."
+  errorEnvRejected: "Could not configure %{host}: remote sshd blocked LC_* variables. Enable AcceptEnv LANG LC_* in /etc/ssh/sshd_config."
+  errorTimeout: "Connection to %{host} timed out. Check network or SSH settings."
+  errorFailed: "Remote SSH setup for %{host} failed. Check SSH connectivity and try again."
+  removeFailed: "Could not remove %{host}. Check ~/.ssh/config permissions and try again."
+
 settings:
   launchAtLogin: Launch at login
   startup: Startup behavior
