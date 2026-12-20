@@ -29,7 +29,7 @@ image = { version = "0.25", default-features = false, features = ["jpeg", "png",
 json5 = "1.3"
 lru = "0.16"
 parking_lot = "0.12"
-pem = "3"
+pem = "4"
 prost = "0.14"
 prost-types = "0.14"
 reqwest = { version = "0.12", default-features = false, features = ["brotli", "deflate", "gzip", "json", "native-tls", "socks", "stream", "system-proxy", "zstd"] }
