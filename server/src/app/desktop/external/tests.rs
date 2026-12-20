@@ -28,6 +28,7 @@ fn code() -> String {
 fn client() -> Client {
     Client::builder()
         .no_proxy()
+        .pool_max_idle_per_host(0)
         .redirect(reqwest::redirect::Policy::none())
         .timeout(LIMIT)
         .build()
