@@ -19,7 +19,11 @@ pub(crate) struct LockHolder {
 
 /// An active file lock released automatically by the OS when dropped.
 pub(crate) struct FileLock {
-    _file: File,
+    #[cfg_attr(
+        not(test),
+        expect(dead_code, reason = "kept open for the lifetime of the OS file lock")
+    )]
+    file: File,
     path: PathBuf,
 }
 
@@ -74,7 +78,7 @@ impl FileLock {
                 file.write_all(&payload)?;
                 file.flush()?;
                 Ok(LockOutcome::Acquired(Self {
-                    _file: file,
+                    file,
                     path: path.to_path_buf(),
                 }))
             }
@@ -105,6 +109,16 @@ pub(crate) fn describe_holder(holder: Option<&LockHolder>) -> String {
 }
 
 #[cfg(test)]
+impl FileLock {
+    fn read_contents(&mut self) -> io::Result<String> {
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut contents = String::new();
+        self.file.read_to_string(&mut contents)?;
+        Ok(contents)
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -114,12 +128,14 @@ mod tests {
         let lock_path = dir.path().join("locks").join("test.lock");
         let data_dir = dir.path().join("data");
 
-        let first = match FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap() {
+        let mut first = match FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap() {
             LockOutcome::Acquired(lock) => lock,
             LockOutcome::HeldByOther(_) => panic!("first acquisition must succeed"),
         };
 
-        let raw = fs::read_to_string(&lock_path).unwrap();
+        // Read through the owning handle because Windows mandatory byte-range
+        // locking rejects reads from a second handle while the lock is held.
+        let raw = first.read_contents().unwrap();
         let recorded: LockHolder = serde_json::from_str(&raw).unwrap();
         assert_eq!(recorded.pid, std::process::id());
         assert_eq!(
@@ -141,10 +157,14 @@ mod tests {
         }
 
         // The failed attempt must not truncate the holder's metadata.
-        let raw_after = fs::read_to_string(&lock_path).unwrap();
+        let raw_after = first.read_contents().unwrap();
         assert_eq!(raw_after, raw);
 
         drop(first);
+
+        // Once the lock is released, a fresh handle can read the file on every OS.
+        let raw_after_drop = fs::read_to_string(&lock_path).unwrap();
+        assert_eq!(raw_after_drop, raw);
 
         let reacquired = FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap();
         assert!(
