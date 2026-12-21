@@ -1,7 +1,7 @@
 {
   "name": "Cursor BYOK",
   "id": "dev.cursorbyok.desktop",
-  "version": "2.0.4",
+  "version": "2.0.5",
   "build": 1,
   "singleInstance": true,
   "window": {
@@ -14,8 +14,13 @@
   },
   "capabilities": {
     "application": true,
+    "openUrl": { "schemes": ["https"] },
     "statusBar": true,
     "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 }
+  },
+  "updater": {
+    "url": "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json",
+    "publicKey": "kP1nW73s6c/ls/HHgGyKvKZriCAkjeb6gAWjRbm4Uus="
   },
   "theme": "theme.json",
   "locales": ["zh-CN", "en-US"]

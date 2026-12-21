@@ -147,13 +147,18 @@ class FakeOss:
                     outer.objects[key] = {
                         "Cache-Control": self.headers.get("Cache-Control"),
                         "md5": hashlib.md5(body).hexdigest().upper(),
+                        "body": body,
                     }
                     status = 200
                 elif self.command == "GET":
                     status = outer.status_for_get if key in outer.objects else 404
                 else:
                     status = 200 if key in outer.objects else 404
-                payload = json.dumps({"version": "1.2.3"}).encode() if self.command == "GET" and status == 200 else b""
+                payload = (
+                    outer.objects[key].get("body", b"")
+                    if self.command == "GET" and status == 200 and key in outer.objects
+                    else b""
+                )
                 self.send_response(status)
                 self.send_header("ETag", f'"{outer.objects.get(key, {}).get("md5", "missing")}"')
                 self.send_header("x-oss-request-id", "test")
@@ -205,8 +210,8 @@ class ReleaseTestCase(unittest.TestCase):
             secret_material = "secret"
             dummy_pub = b"Ed" + (b"\x00" * 40)
             for fn, replacement in (
-                ("verify_signature", lambda *args: None),
-                ("sign_artifact", self._fake_sign_artifact),
+                ("verify_manifest_signature", lambda *args: None),
+                ("sign_manifest", self._fake_sign_manifest),
                 ("derive_minisign_public_key", lambda *args: (dummy_pub, "configured-key")),
                 ("decode_minisign_public_key", lambda *args: dummy_pub),
             ):
@@ -252,15 +257,15 @@ class ReleaseTestCase(unittest.TestCase):
             environment.start()
             self.addCleanup(environment.stop)
 
-    def _fake_sign_artifact(self, artifact: Path, _key_path: Path, _version: str) -> Path:
-        sig = artifact.with_name(artifact.name + ".sig")
-        write(sig, "fake-sig")
+    def _fake_sign_manifest(self, manifest_path: Path, _key_path: Path) -> Path:
+        sig = manifest_path.with_name(manifest_path.name + ".sig")
+        write(sig, "fake-sig\n")
         return sig
 
-    def sign(self, data: bytes, comment: str = "timestamp:0\tfile:x") -> str:
+    def sign_manifest_bytes(self, data: bytes) -> str:
         if self.signing_key is None:
-            return "fake-sig"
-        return signature_b64(self.signing_key, data, self.key_id, comment)
+            return "fake-sig\n"
+        return base64.b64encode(self.signing_key.sign(release.NSH_MANIFEST_CONTEXT + data)).decode() + "\n"
 
     def stage_signing_material(self) -> Path:
         directory = self.root / "signing"
@@ -290,9 +295,7 @@ class ReleaseTestCase(unittest.TestCase):
         self.stage_artifact(WINDOWS_ARTIFACT)
 
     def stage_artifact(self, name: str) -> Path:
-        artifact = write(self.version_dir / name, name)
-        write(self.version_dir / f"{name}.sig", self.sign(name.encode("utf-8")))
-        return artifact
+        return write(self.version_dir / name, name)
 
 
 class AppleSigningTests(ReleaseTestCase):
@@ -448,8 +451,8 @@ class BuildMacosTests(ReleaseTestCase):
         patcher.start()
         self.addCleanup(patcher.stop)
 
-    def test_packages_nsh_app_bundle_tarball_signature_and_dmg(self):
-        release.build_macos(self.key, stage=self.stage)
+    def test_packages_nsh_app_bundle_tarball_and_dmg(self):
+        release.build_macos(stage=self.stage)
         bundle_out = self.root / "target/aarch64-apple-darwin/release/bundle/macos"
         self.assertEqual(
             self.commands[0][1],
@@ -461,7 +464,7 @@ class BuildMacosTests(ReleaseTestCase):
         self.assertEqual(self.commands[0][2], self.root / "apps/desktop")
         self.assertEqual(
             sorted(path.name for path in self.version_dir.iterdir()),
-            [MACOS_ARTIFACT, f"{MACOS_ARTIFACT}.sig", "cursor-byok-1.2.3-macos-arm64.dmg"],
+            [MACOS_ARTIFACT, "cursor-byok-1.2.3-macos-arm64.dmg"],
         )
         with tarfile.open(self.version_dir / MACOS_ARTIFACT, "r:gz") as tar:
             members = set(tar.getnames())
@@ -473,8 +476,15 @@ class BuildMacosTests(ReleaseTestCase):
             self.assertEqual(plist["CFBundleShortVersionString"], "1.2.3")
             self.assertEqual(plist["CFBundleExecutable"], "CursorBYOK")
 
+        written = release.write_manifests(self.stage, BASE_URL, key=self.key)
+        self.assertEqual([path.name for path in written], ["latest.json", "latest.json.sig"])
+        manifest = json.loads((self.stage / "latest.json").read_text(encoding="utf-8"))
+        self.assertEqual(manifest["id"], "dev.cursorbyok.desktop")
+        self.assertEqual(manifest["version"], "1.2.3")
+        self.assertIn("macos-aarch64", manifest["platforms"])
         self.assertEqual(
-            [path.name for path in release.write_manifests(self.stage, BASE_URL)], ["latest.json"]
+            manifest["platforms"]["macos-aarch64"]["sha256"],
+            hashlib.sha256((self.version_dir / MACOS_ARTIFACT).read_bytes()).hexdigest(),
         )
         self.verified.assert_called_once_with(
             self.version_dir / MACOS_ARTIFACT,
@@ -485,7 +495,7 @@ class BuildMacosTests(ReleaseTestCase):
     def test_signing_material_notarizes_app_and_dmg(self):
         self.stage_signing_material()
         with mock.patch.object(release, "security", side_effect=self.security):
-            release.build_macos(self.key, stage=self.stage)
+            release.build_macos(stage=self.stage)
         self.assertEqual(self.notarized_paths, ["Cursor BYOK.app", "cursor-byok-1.2.3-macos-arm64.dmg"])
         self.verified.assert_called_once_with(
             self.version_dir / MACOS_ARTIFACT,
@@ -494,11 +504,11 @@ class BuildMacosTests(ReleaseTestCase):
         )
 
     def test_installer_can_be_skipped(self):
-        release.build_macos(self.key, installer=None, stage=self.stage)
+        release.build_macos(installer=None, stage=self.stage)
         self.assertFalse((self.version_dir / "cursor-byok-1.2.3-macos-arm64.dmg").exists())
 
     def test_an_intel_target_gets_its_own_platform_and_installer_names(self):
-        release.build_macos(self.key, target="x86_64-apple-darwin", stage=self.stage)
+        release.build_macos(target="x86_64-apple-darwin", stage=self.stage)
         bundle_out = self.root / "target/x86_64-apple-darwin/release/bundle/macos"
         self.assertIn(
             [
@@ -512,47 +522,33 @@ class BuildMacosTests(ReleaseTestCase):
             [
                 "cursor-byok-1.2.3-macos-x64.dmg",
                 "cursor-byok-1.2.3-macos-x86_64.app.tar.gz",
-                "cursor-byok-1.2.3-macos-x86_64.app.tar.gz.sig",
             ],
         )
-
-    @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
-    def test_mismatched_signing_key_fails_build_before_packaging_and_on_signature_verification(self):
-        other_key = write(
-            self.root / "sign/other.key",
-            secret_key_b64(Ed25519PrivateKey.generate(), os.urandom(8)),
-        )
-        # Even a forged matching .pub next to the wrong private key must not pass.
-        write(self.root / "sign/other.key.pub", self.public_key)
-        with self.assertRaisesRegex(release.ReleaseError, "does not belong to"):
-            release.build_macos(other_key, stage=self.stage)
-        self.assertEqual(self.commands, [])
-
-        # Even if keycheck is bypassed, build_macos verifies the generated .sig against channel.json.
-        with mock.patch.object(release, "keycheck"):
-            with self.assertRaisesRegex(release.ReleaseError, "different key"):
-                release.build_macos(other_key, stage=self.stage)
 
 
 @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
 class BuildWindowsTests(ReleaseTestCase):
-    """build-windows using pure-Python minisign signing."""
+    """build-windows packages a single-root NSH updater zip and NSIS installer."""
 
     def setUp(self):
         super().setUp()
         self.exe = write(self.root / "from-windows/cursor-byok-desktop.exe", "MZ fake executable")
 
-    def test_packages_and_signs_windows_zip_in_pure_python(self):
+    def test_packages_windows_zip_under_single_app_folder(self):
         setup = write(self.root / "from-windows/Cursor BYOK_1.2.3_x64-setup.exe", "setup")
-        release.build_windows(self.exe, setup, self.key, self.stage)
+        release.build_windows(self.exe, setup, self.stage)
         with zipfile.ZipFile(self.version_dir / WINDOWS_ARTIFACT) as archive:
-            self.assertEqual(sorted(archive.namelist()), sorted(release.WINDOWS_PAYLOAD))
-            self.assertEqual(archive.read("cursor-byok-desktop.exe"), b"MZ fake executable")
-        self.assertTrue((self.version_dir / f"{WINDOWS_ARTIFACT}.sig").is_file())
+            self.assertEqual(
+                sorted(archive.namelist()),
+                sorted(f"Cursor BYOK/{name}" for name in release.WINDOWS_PAYLOAD),
+            )
+            self.assertEqual(archive.read("Cursor BYOK/cursor-byok-desktop.exe"), b"MZ fake executable")
         self.assertEqual((self.version_dir / "cursor-byok-1.2.3-windows-x64-setup.exe").read_text(), "setup")
 
-        written = release.write_manifests(self.stage, BASE_URL)
-        self.assertEqual([path.name for path in written], ["portable-latest.json"])
+        written = release.write_manifests(self.stage, BASE_URL, key=self.key)
+        self.assertEqual([path.name for path in written], ["latest.json", "latest.json.sig"])
+        manifest = json.loads((self.stage / "latest.json").read_text(encoding="utf-8"))
+        self.assertIn("windows-x86_64", manifest["platforms"])
 
     def test_packages_nsh_windows_bundle_siblings_and_rebuilds_when_bundle_changes(self):
         bundle_dir = self.root / "from-windows-nsh"
@@ -562,28 +558,27 @@ class BuildWindowsTests(ReleaseTestCase):
         write(bundle_dir / "nsh/app.json", '{"name":"Cursor BYOK"}')
         setup = write(self.root / "from-windows/setup.exe", "setup")
 
-        release.build_windows(exe, setup, self.key, self.stage)
+        release.build_windows(exe, setup, self.stage)
         archive_path = self.version_dir / WINDOWS_ARTIFACT
         with zipfile.ZipFile(archive_path) as archive:
             self.assertEqual(
                 sorted(archive.namelist()),
                 [
-                    "LICENSE",
-                    "THIRD-PARTY-LICENSES.md",
-                    "cursor-byok-desktop.exe",
-                    "dxcompiler.dll",
-                    "nsh/app.json",
-                    "nsh/bundle.nshc",
+                    "Cursor BYOK/LICENSE",
+                    "Cursor BYOK/THIRD-PARTY-LICENSES.md",
+                    "Cursor BYOK/cursor-byok-desktop.exe",
+                    "Cursor BYOK/dxcompiler.dll",
+                    "Cursor BYOK/nsh/app.json",
+                    "Cursor BYOK/nsh/bundle.nshc",
                 ],
             )
-            self.assertEqual(archive.read("nsh/bundle.nshc"), b"bytecode-v1")
+            self.assertEqual(archive.read("Cursor BYOK/nsh/bundle.nshc"), b"bytecode-v1")
 
-        # Updating bundle bytecode must rebuild and re-sign the zip instead of reusing stale cache.
+        # Updating bundle bytecode must rebuild the zip instead of reusing stale cache.
         write(bytecode, "bytecode-v2")
-        release.build_windows(exe, setup, self.key, self.stage)
+        release.build_windows(exe, setup, self.stage)
         with zipfile.ZipFile(archive_path) as archive:
-            self.assertEqual(archive.read("nsh/bundle.nshc"), b"bytecode-v2")
-        release.verify_signature(archive_path, self.version_dir / f"{WINDOWS_ARTIFACT}.sig", self.public_key)
+            self.assertEqual(archive.read("Cursor BYOK/nsh/bundle.nshc"), b"bytecode-v2")
 
     def test_windows_nsis_installer_script_includes_nsh_bundle_files_and_uninstall_dirs(self):
         bundle_dir = self.root / "from-windows-nsis"
@@ -621,48 +616,40 @@ class BuildWindowsTests(ReleaseTestCase):
 
     def test_a_missing_executable_is_reported_before_anything_is_built(self):
         with self.assertRaisesRegex(release.ReleaseError, "--exe: no such file"):
-            release.build_windows(self.root / "nowhere.exe", key=self.key, stage=self.stage)
-
-    def test_mismatched_signing_key_fails_windows_build_immediately(self):
-        other_key = write(
-            self.root / "sign/other-win.key",
-            secret_key_b64(Ed25519PrivateKey.generate(), os.urandom(8)),
-        )
-        write(self.root / "sign/other-win.key.pub", self.public_key)
-        with self.assertRaisesRegex(release.ReleaseError, "does not belong to"):
-            release.build_windows(self.exe, key=other_key, stage=self.stage)
-
-        with mock.patch.object(release, "keycheck"):
-            with self.assertRaisesRegex(release.ReleaseError, "different key"):
-                release.build_windows(self.exe, key=other_key, stage=self.stage)
+            release.build_windows(self.root / "nowhere.exe", stage=self.stage)
 
 
 @unittest.skipUnless(Ed25519PrivateKey, "cryptography is not installed")
 class SignatureTests(ReleaseTestCase):
     def setUp(self):
         super().setUp()
-        self.artifact = write(self.root / "artifact.app.tar.gz", "the update bundle")
-        self.signature = self.root / "artifact.app.tar.gz.sig"
+        self.manifest_file = write(self.root / "latest.json", '{"id":"dev.cursorbyok.desktop","version":"1.2.3"}\n')
 
-    def verify(self, signature_text: str, public_key: str = None):
-        write(self.signature, signature_text)
-        release.verify_signature(self.artifact, self.signature, public_key or self.public_key)
-
-    def test_sign_artifact_roundtrips_with_verify_signature_and_keygen(self):
+    def test_sign_manifest_roundtrips_with_verify_and_keygen(self):
         gen_key = self.root / "generated/test.key"
         _, pub_b64 = release.generate_keypair(gen_key)
-        sig_path = release.sign_artifact(self.artifact, gen_key, "1.2.3")
-        release.verify_signature(self.artifact, sig_path, pub_b64)
+        sig_path = release.sign_manifest(self.manifest_file, gen_key)
+        release.verify_manifest_signature(
+            self.manifest_file.read_bytes(), sig_path.read_text(encoding="utf-8"), pub_b64
+        )
+        self.assertEqual(len(base64.b64decode(release.nsh_public_key(pub_b64))), 32)
 
-    def test_signature_by_another_key_is_rejected_before_hashing(self):
+    def test_signature_by_another_key_is_rejected(self):
         other = Ed25519PrivateKey.generate()
-        with self.assertRaisesRegex(release.ReleaseError, "different key"):
-            self.verify(signature_b64(other, b"the update bundle", os.urandom(8)))
-
-    def test_signature_of_a_modified_artifact_is_rejected(self):
-        self.artifact.write_text("the update bundle, altered")
+        other_sig = base64.b64encode(
+            other.sign(release.NSH_MANIFEST_CONTEXT + self.manifest_file.read_bytes())
+        ).decode()
         with self.assertRaisesRegex(release.ReleaseError, "does not match"):
-            self.verify(self.sign(b"the update bundle"))
+            release.verify_manifest_signature(
+                self.manifest_file.read_bytes(), other_sig, self.public_key
+            )
+
+    def test_signature_of_modified_manifest_is_rejected(self):
+        sig_path = release.sign_manifest(self.manifest_file, self.key)
+        with self.assertRaisesRegex(release.ReleaseError, "does not match"):
+            release.verify_manifest_signature(
+                b'{"version":"9.9.9"}\n', sig_path.read_text(encoding="utf-8"), self.public_key
+            )
 
 
 class ChannelTests(ReleaseTestCase):
@@ -742,7 +729,7 @@ class PlanTests(ReleaseTestCase):
     def stage_everything(self) -> None:
         self.stage_macos()
         self.stage_windows()
-        release.write_manifests(self.stage, BASE_URL)
+        release.write_manifests(self.stage, BASE_URL, key=self.key)
 
     def test_manifests_are_revalidated_and_artifacts_cached_forever(self):
         self.stage_everything()
@@ -751,12 +738,10 @@ class PlanTests(ReleaseTestCase):
             [(upload.key, upload.cache_control) for upload in uploads],
             [
                 ("latest.json", release.REVALIDATE),
-                ("portable-latest.json", release.REVALIDATE),
+                ("latest.json.sig", release.REVALIDATE),
                 (f"1.2.3/{MACOS_ARTIFACT}", release.IMMUTABLE),
-                (f"1.2.3/{MACOS_ARTIFACT}.sig", release.IMMUTABLE),
                 ("1.2.3/cursor-byok-1.2.3-macos-arm64.dmg", release.IMMUTABLE),
                 (f"1.2.3/{WINDOWS_ARTIFACT}", release.IMMUTABLE),
-                (f"1.2.3/{WINDOWS_ARTIFACT}.sig", release.IMMUTABLE),
             ],
         )
 
@@ -769,13 +754,17 @@ class PublishTests(ReleaseTestCase):
         self.addCleanup(self.oss.close)
 
     def publish(self, **options):
+        options.setdefault("key", self.key)
         release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), **options)
 
     def test_publish_uploads_everything_with_cache_rules_then_verifies_public_reads(self):
         self.stage_macos()
         self.stage_windows()
         self.publish()
+        self.assertIn(f"uploaded {self.oss.channel.base_url}/latest.json.sig", self.stdout.getvalue())
         self.assertIn(f"uploaded {self.oss.channel.base_url}/latest.json", self.stdout.getvalue())
+        put_keys = [key for _, key in self.oss.uploads()]
+        self.assertEqual(put_keys[-2:], ["latest.json.sig", "latest.json"])
 
     def test_open_bucket_loads_credentials_from_signing_oss_env_when_env_unset(self):
         signing = self.root / "signing"

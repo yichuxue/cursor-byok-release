@@ -261,6 +261,13 @@ models:
   setDefault: 设为默认
   settingsAction: 模型设置
   settingsNamed: "模型设置 · %{name}"
+  deleteAction: 删除模型
+  deleteNamed: "删除 %{name}"
+  deleteTitle: 删除模型
+  deleteConfirm: "确定删除模型「%{name}」吗？历史调用记录会保留。"
+  deleted: 已删除模型
+  deleteFailed: 删除模型失败，请重试。
+  deleting: 删除中…
   contextBadge: "上下文 %{value}"
   contextDefaultBadge: "默认上下文 %{value}"
   savedKeyNote: API Key 将加密保存在本地数据库中，不会以明文存储。
@@ -323,6 +330,12 @@ channels:
   create: 添加渠道
   edit: 编辑渠道
   editAction: 编辑
+  deleteAction: 删除渠道
+  deleteNamed: "删除渠道 %{name}"
+  deleteTitle: 删除渠道
+  deleteConfirm: "确定删除渠道「%{name}」吗？将同时移除该渠道下的所有模型及已保存密钥，历史调用记录会保留。"
+  deleted: 已删除渠道
+  deleteFailed: 删除渠道失败，请重试。
   close: 关闭
   saveFailed: 无法保存渠道，请检查配置
   savedCursorRefresh: 已保存，在 Cursor 重载窗口即可刷新模型
@@ -533,3 +546,27 @@ settings:
   cancelled: 测试已取消
   ok: 测试成功
   failed: 测试失败
+
+updater:
+  title: 软件更新
+  currentVersion: "当前版本 v%{version}"
+  check: 检查更新
+  checking: 检查中…
+  upToDate: 已是最新版本
+  available: "发现新版本 v%{version}"
+  badge: "更新 v%{version}"
+  install: 立即更新
+  openDownload: 前往下载
+  downloading: 正在下载…
+  downloadingProgress: "正在下载 %{percent}%（%{received} / %{total}）"
+  downloadingBytes: "正在下载 %{received}"
+  installing: 正在安装并重启…
+  cancel: 取消下载
+  checkFailed: 检查更新失败，请检查网络后重试。
+  downloadFailed: 下载或安装更新失败，请重试。
+  devHint: 开发版不支持应用内更新，请在安装版中使用。
+  notes: 更新说明
+  noNotes: 暂无更新说明。
+  cannotAutoInstall: 当前安装目录不可写，请点击下方按钮手动下载。
+  close: 关闭
+  trayCheck: 检查更新…

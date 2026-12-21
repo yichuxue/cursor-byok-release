@@ -261,6 +261,13 @@ models:
   setDefault: Set as default
   settingsAction: Model settings
   settingsNamed: "Model settings · %{name}"
+  deleteAction: Delete model
+  deleteNamed: "Delete %{name}"
+  deleteTitle: Delete model
+  deleteConfirm: "Delete model “%{name}”? Historical request records will be kept."
+  deleted: Model deleted
+  deleteFailed: Could not delete the model. Try again.
+  deleting: Deleting…
   contextBadge: "Context %{value}"
   contextDefaultBadge: "Default context %{value}"
   savedKeyNote: Your API key is encrypted before being saved in the local database.
@@ -323,6 +330,12 @@ channels:
   create: Add channel
   edit: Edit channel
   editAction: Edit
+  deleteAction: Delete channel
+  deleteNamed: "Delete channel %{name}"
+  deleteTitle: Delete channel
+  deleteConfirm: "Delete channel “%{name}”? All models and saved credentials under this channel will be removed, while historical request records are kept."
+  deleted: Channel deleted
+  deleteFailed: Could not delete the channel. Try again.
   close: Close
   saveFailed: Could not save the channel. Check settings.
   savedCursorRefresh: Saved. Reload Cursor to refresh models.
@@ -533,3 +546,27 @@ settings:
   cancelled: Test canceled
   ok: Test passed
   failed: Test failed
+
+updater:
+  title: Software updates
+  currentVersion: "Current version v%{version}"
+  check: Check for updates
+  checking: Checking…
+  upToDate: You’re up to date
+  available: "Update available: v%{version}"
+  badge: "Update v%{version}"
+  install: Install update
+  openDownload: Download update
+  downloading: Downloading…
+  downloadingProgress: "Downloading %{percent}% (%{received} / %{total})"
+  downloadingBytes: "Downloading %{received}"
+  installing: Installing and restarting…
+  cancel: Cancel download
+  checkFailed: Could not check for updates. Check your network and try again.
+  downloadFailed: Could not download or install the update. Try again.
+  devHint: In-app updates are only available in installed builds.
+  notes: Release notes
+  noNotes: No release notes provided.
+  cannotAutoInstall: This install directory is not writable. Download the update manually below.
+  close: Close
+  trayCheck: Check for updates…

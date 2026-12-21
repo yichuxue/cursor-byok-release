@@ -380,6 +380,71 @@ impl Store {
         self.commit_channel(guards, transaction, cancel).await
     }
 
+    pub async fn delete_channel(&self, id: &str, revision: &str) -> Result<()> {
+        let id = id.trim();
+        let revision = revision.trim();
+        if id.is_empty() {
+            return Err(Error::Config("unknown channel".into()));
+        }
+        if revision.is_empty() {
+            return Err(Error::Config(
+                "expected the original channel revision".into(),
+            ));
+        }
+        let (guards, mut transaction) = self.channel_transaction().await?;
+        channel_revision(&mut transaction, id)
+            .await?
+            .require_revision(revision)?;
+        let model_hashes: Vec<String> =
+            sqlx::query_scalar("SELECT model_hash FROM channel_models WHERE channel_id = ?")
+                .bind(id)
+                .fetch_all(&mut *transaction)
+                .await?;
+        let mut candidate_refs: Vec<String> = sqlx::query_scalar(
+            "SELECT DISTINCT credential_ref FROM channel_grants WHERE channel_id = ?",
+        )
+        .bind(id)
+        .fetch_all(&mut *transaction)
+        .await?;
+        for hash in &model_hashes {
+            if let Some(model_ref) = sqlx::query_scalar::<_, String>(
+                "SELECT credential_ref FROM model_configs WHERE model_hash = ?",
+            )
+            .bind(hash)
+            .fetch_optional(&mut *transaction)
+            .await?
+            {
+                if !model_ref.is_empty() {
+                    candidate_refs.push(model_ref);
+                }
+            }
+        }
+        sqlx::query("DELETE FROM channel_models WHERE channel_id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        for hash in &model_hashes {
+            sqlx::query("DELETE FROM model_configs WHERE model_hash = ?")
+                .bind(hash)
+                .execute(&mut *transaction)
+                .await?;
+        }
+        sqlx::query("DELETE FROM model_channels WHERE channel_id = ?")
+            .bind(id)
+            .execute(&mut *transaction)
+            .await?;
+        candidate_refs.sort();
+        candidate_refs.dedup();
+        for old_ref in candidate_refs {
+            self.credentials
+                .delete_if_unreferenced_on(&mut transaction, &old_ref)
+                .await?;
+        }
+        selection::reconcile_default_model(&mut transaction, now_ms()).await?;
+        self.commit_channel(guards, transaction, Some(id.to_owned()))
+            .await
+    }
+
     pub(super) async fn binding_on(
         connection: &mut SqliteConnection,
         id: &str,
@@ -1235,6 +1300,81 @@ mod tests {
                 .context_window_tokens,
             Some(131_072)
         );
+        store.close().await;
+    }
+
+    #[tokio::test]
+    async fn delete_channel_removes_models_credentials_and_reconciles_default() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::connect(&format!(
+            "sqlite://{}",
+            dir.path().join("delete-channel.db").display()
+        ))
+        .await
+        .unwrap();
+        let mut first_input = channel_input(None);
+        first_input.name = "Primary".into();
+        first_input.api_key = "primary-secret".into();
+        store
+            .save_channel(first_input, &["m-a".into(), "m-b".into()])
+            .await
+            .unwrap();
+
+        let mut second_input = channel_input(None);
+        second_input.name = "Backup".into();
+        second_input.base_url = "https://backup.example/v1".into();
+        second_input.api_key = "backup-secret".into();
+        store
+            .save_channel(second_input, &["m-c".into()])
+            .await
+            .unwrap();
+
+        let (channels, models) = store.channel_catalog().await.unwrap();
+        assert_eq!(channels.len(), 2);
+        let primary = channels.iter().find(|c| c.name == "Primary").unwrap();
+        let backup_model = models.iter().find(|m| m.model_id == "m-c").unwrap();
+        assert!(models
+            .iter()
+            .any(|m| m.channel_id.as_deref() == Some(&primary.id) && m.is_default));
+
+        // Wrong revision must be rejected without modifying the channel.
+        assert!(store
+            .delete_channel(&primary.id, "stale-revision")
+            .await
+            .is_err());
+        assert_eq!(store.channel_catalog().await.unwrap().0.len(), 2);
+
+        // Correct revision deletes the channel, its models, and its grants, and moves default to Backup.
+        store
+            .delete_channel(&primary.id, &primary.revision)
+            .await
+            .unwrap();
+        let (remaining_channels, remaining_models) = store.channel_catalog().await.unwrap();
+        assert_eq!(remaining_channels.len(), 1);
+        assert_eq!(remaining_channels[0].name, "Backup");
+        assert_eq!(remaining_models.len(), 1);
+        assert_eq!(remaining_models[0].model_hash, backup_model.model_hash);
+        assert!(remaining_models[0].is_default);
+        let remaining_creds: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(remaining_creds, 1);
+
+        // Deleting the last channel clears default model and leaves 0 channels/models/credentials.
+        store
+            .delete_channel(&remaining_channels[0].id, &remaining_channels[0].revision)
+            .await
+            .unwrap();
+        let (channels_after, models_after) = store.channel_catalog().await.unwrap();
+        assert!(channels_after.is_empty());
+        assert!(models_after.is_empty());
+        assert_eq!(store.default_model_id().await.unwrap(), None);
+        let creds_after: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM credentials")
+            .fetch_one(store.pool())
+            .await
+            .unwrap();
+        assert_eq!(creds_after, 0);
         store.close().await;
     }
 }

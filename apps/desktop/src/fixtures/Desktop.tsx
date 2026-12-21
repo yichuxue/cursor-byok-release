@@ -2,6 +2,7 @@ import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQue
 import { fontScale, host, OffscreenCanvas, Storage } from "nsh";
 import { trimCallSearch } from "../screens/CallFormat";
 import { startDesktop } from "../shell/Application";
+import type { UpdaterDriver } from "../shell/Updater";
 
 if (host.params.trackIntervals) {
   const realSetInterval = globalThis.setInterval;
@@ -678,6 +679,39 @@ const gateway = {
     advanceRevision(channelId);
     notify();
   },
+  async deleteChannel(id: string, revision: string) {
+    await failOnce("deleteChannel");
+    const current = channels.find(channel => channel.id === id);
+    if (!current) throw new Error("channel delete failed");
+    if (revision !== channelRevision(id)) throw new Error("channel stale");
+    channels = channels.filter(channel => channel.id !== id);
+    models = models.filter(model => model.channelId !== id);
+    channelKeys.delete(id);
+    reconcileDefault();
+    notify();
+  },
+  async deleteModel(id: string, revision?: string | null) {
+    await failOnce("deleteModel");
+    const target = models.find(model => model.id === id);
+    if (!target) throw new Error("model delete failed");
+    if (target.channelId) {
+      if ((revision ?? "") !== channelRevision(target.channelId)) throw new Error("channel stale");
+      channels = channels.map(channel => channel.id !== target.channelId ? channel : {
+        ...channel,
+        models: channel.models.filter(entry => entry.id !== id),
+      });
+      const parent = channels.find(channel => channel.id === target.channelId);
+      if (parent && parent.models.length === 0) {
+        channels = channels.filter(channel => channel.id !== target.channelId);
+        channelKeys.delete(target.channelId);
+      } else {
+        advanceRevision(target.channelId);
+      }
+    }
+    models = models.filter(model => model.id !== id);
+    reconcileDefault();
+    notify();
+  },
   async setDefaultContextWindow(preset: string) {
     if (await Storage.getItem("fixture.slowDefaultContext")) await new Promise<void>(resolve => setTimeout(resolve, 750));
     await failOnce("defaultContext");
@@ -948,7 +982,8 @@ void Promise.all([
   Storage.getItem("fixture.caState"),
   Storage.getItem("fixture.externalApi"),
   Storage.getItem("fixture.remoteSshHosts"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal, initialRemoteSshHosts]) => {
+  Storage.getItem("fixture.updater"),
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal, initialRemoteSshHosts, initialUpdater]) => {
   if (initialCaState) {
     caState = initialCaState;
     caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
@@ -1069,5 +1104,54 @@ void Promise.all([
       editorUnsupportedMode: unsupported === "editor",
     };
   }
-  return startDesktop(gateway);
+  let updaterDriver: UpdaterDriver | undefined;
+  if (initialUpdater) {
+    const cfg = JSON.parse(initialUpdater) as {
+      installed?: boolean;
+      version?: string;
+      update?: { version: string; notes?: string | null; url: string; canInstall: boolean; shell?: boolean } | null;
+      checkError?: boolean;
+      downloadError?: boolean;
+    };
+    const ops: string[] = [];
+    const record = (entry: string) => {
+      ops.push(entry);
+      void Storage.setItem("fixture.updaterOps", JSON.stringify(ops));
+    };
+    updaterDriver = {
+      isInstalled: () => cfg.installed ?? true,
+      version: () => cfg.version ?? "2.0.4",
+      async check() {
+        record("check");
+        if (cfg.checkError || await Storage.getItem("fixture.updaterCheckError")) throw new Error("check failed");
+        const override = await Storage.getItem("fixture.updaterUpdate");
+        const next = override !== null ? JSON.parse(override) : cfg.update;
+        return next ? { shell: false, ...next } : null;
+      },
+      async download(onProgress, signal) {
+        record("download");
+        onProgress({ received: 5 * 1024 * 1024, total: 10 * 1024 * 1024 });
+        if (await Storage.getItem("fixture.slowUpdaterDownload")) {
+          await new Promise<void>((resolve, reject) => {
+            const timer = setTimeout(resolve, 1000);
+            signal.addEventListener("abort", () => {
+              clearTimeout(timer);
+              const err = new Error("aborted");
+              err.name = "AbortError";
+              reject(err);
+            }, { once: true });
+          });
+        }
+        if (cfg.downloadError || await Storage.getItem("fixture.updaterDownloadError")) throw new Error("download failed");
+        onProgress({ received: 10 * 1024 * 1024, total: 10 * 1024 * 1024 });
+      },
+      async installAndRestart() {
+        record("installAndRestart");
+      },
+      async openUrl(url: string) {
+        record(`openUrl:${url}`);
+      },
+    };
+  }
+  return startDesktop(gateway, updaterDriver);
 });

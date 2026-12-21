@@ -45,6 +45,18 @@ const pubkeyB64 = releaseChannel.updater_pubkey;
 assert.ok(typeof pubkeyB64 === "string" && pubkeyB64.length > 0, "support/release/channel.json must declare updater_pubkey");
 const publicKey = Buffer.from(pubkeyB64, "base64").toString("utf8");
 assert.match(publicKey, /^untrusted comment: .+\n[\w+/=]+\s*$/, "invalid updater public key");
+const minisignBytes = Buffer.from(publicKey.trim().split(/\r?\n/)[1].trim(), "base64");
+assert.equal(minisignBytes.length, 42, "updater_pubkey must decode to 42-byte Ed25519 minisign payload");
+assert.equal(minisignBytes.subarray(0, 2).toString("ascii"), "Ed", "updater_pubkey must use Ed25519");
+const expectedNshPublicKey = minisignBytes.subarray(10, 42).toString("base64");
+
+assert.ok(nsh.updater && typeof nsh.updater === "object", "apps/desktop/nsh.json must declare updater");
+assert.equal(nsh.updater.url, endpoints[0], "apps/desktop/nsh.json updater.url must match support/release/channel.json");
+assert.equal(nsh.updater.publicKey, expectedNshPublicKey, "apps/desktop/nsh.json updater.publicKey must match channel updater_pubkey");
+assert.ok(
+  Array.isArray(nsh.capabilities?.openUrl?.schemes) && nsh.capabilities.openUrl.schemes.includes("https"),
+  "apps/desktop/nsh.json capabilities.openUrl.schemes must allow https",
+);
 
 const bundleResources = releaseChannel.bundle_resources;
 assert.ok(Array.isArray(bundleResources), "support/release/channel.json must declare bundle_resources");

@@ -21,6 +21,7 @@ import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
 import { createToastController, DEFAULT_TOAST_TIMEOUT, ToastContext, ToastViewport } from "../ui/Toast";
 import type { DesktopGateway } from "./Application";
 import { StatusBar } from "./StatusBar";
+import { createUpdater, UpdateDialog, type UpdaterDriver } from "./Updater";
 
 const pages = [
   { id: "overview", title: () => t("nav.overview") },
@@ -76,8 +77,10 @@ const TEST_CONCURRENCY = 6;
 export function createDesktopState(
   gateway: DesktopGateway,
   visible: () => boolean,
+  updaterDriver?: UpdaterDriver,
 ) {
   const toast = createToastController(visible);
+  const updater = createUpdater(toast, updaterDriver);
   const startup = resource(() => gateway.start());
   const subscribed = signal(false);
   const cursorAppState = signal("unknown");
@@ -316,6 +319,72 @@ export function createDesktopState(
     }
     return saved;
   };
+  async function deleteChannel(id: string, revision: string) {
+    const affectedIds = channelModelIds(id);
+    const deleted = await run(() => gateway.deleteChannel(id, revision), {
+      blocked: blocked(),
+      handlesError: (issue, error) => {
+        invalidate();
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        toast.show({
+          id: "channel-delete-error",
+          testID: "channel-delete-error",
+          tone: "error",
+          message: () => issue ? t(issue) : reason === "channel stale" ? t("channels.stale") : t("channels.deleteFailed"),
+          timeout: DEFAULT_TOAST_TIMEOUT,
+        });
+        return true;
+      },
+    });
+    if (active && deleted) {
+      if (affectedIds.size > 0) {
+        testResults.update(previous => {
+          let changed = false;
+          const next = new Map(previous);
+          for (const modelId of affectedIds) {
+            if (next.delete(modelId)) changed = true;
+          }
+          return changed ? next : previous;
+        });
+      }
+      toast.show({
+        id: "channel-deleted",
+        testID: "channel-deleted-toast",
+        tone: "success",
+        message: () => t("channels.deleted"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    }
+    return deleted;
+  }
+  async function deleteModel(id: string, revision?: string) {
+    const deleted = await run(() => gateway.deleteModel(id, revision ?? null), {
+      blocked: blocked(),
+      handlesError: (issue, error) => {
+        invalidate();
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        toast.show({
+          id: "model-delete-error",
+          testID: "model-delete-error",
+          tone: "error",
+          message: () => issue ? t(issue) : reason === "channel stale" ? t("channels.stale") : t("models.deleteFailed"),
+          timeout: DEFAULT_TOAST_TIMEOUT,
+        });
+        return true;
+      },
+    });
+    if (active && deleted) {
+      clearTestOutcome(id);
+      toast.show({
+        id: "model-deleted",
+        testID: "model-deleted-toast",
+        tone: "success",
+        message: () => t("models.deleted"),
+        timeout: DEFAULT_TOAST_TIMEOUT,
+      });
+    }
+    return deleted;
+  }
   const pricing = {
     load: (id: string) => gateway.modelPricing(id),
     save: (id: string, value: ModelPricing, dialogOpen: () => boolean) =>
@@ -672,10 +741,10 @@ export function createDesktopState(
   }
 
   return {
-    toast, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
+    toast, updater, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
     externalApi, remoteSsh,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKey, discoverChannel, saveChannel, pricing, limits, globalPricing, initializeCa, caRequired,
+    channelApiKey, discoverChannel, saveChannel, deleteChannel, deleteModel, pricing, limits, globalPricing, initializeCa, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
   };
 }
@@ -683,7 +752,7 @@ export function createDesktopState(
 export function Desktop(props: { state: ReturnType<typeof createDesktopState> }) {
   const {
     toast, snapshot, writing, testRunning, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKey, discoverChannel, saveChannel, setDefault, setDefaultContextWindow,
+    channelApiKey, discoverChannel, saveChannel, deleteChannel, deleteModel, setDefault, setDefaultContextWindow,
     setCursorEnabled, testing, range, callView, cursorBusy, caRequired, initializeCa,
   } = props.state;
   const page = signal<Page>(pages[0]);
@@ -788,7 +857,8 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
                     <Models view={modelView} channels={data().channels} models={data().models} defaultContextWindow={data().defaultContextWindow}
                       testing={testing} pricing={props.state.pricing} limits={props.state.limits}
                       onTestDetails={testDetails.set}
-                      channelApiKey={channelApiKey} discoverChannel={discoverChannel} saveChannel={saveChannel} setDefault={setDefault} />
+                      channelApiKey={channelApiKey} discoverChannel={discoverChannel} saveChannel={saveChannel}
+                      deleteChannel={deleteChannel} deleteModel={deleteModel} setDefault={setDefault} />
                   </If>
                   <If when={page().id === "calls" && props.state.visible()}>
                     <Calls snapshot={data} query={props.state.callPage} queryAttempts={props.state.callAttempts} exporting={props.state.exporting} view={callView} />
@@ -800,7 +870,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
             <Settings snapshot={snapshot} blocked={testing.blocked()} externalApi={props.state.externalApi}
               remoteSsh={props.state.remoteSsh}
               globalPricing={props.state.globalPricing} setDefaultContextWindow={setDefaultContextWindow}
-              caRequired={caRequired()} initializeCa={initializeCa} />
+              caRequired={caRequired()} initializeCa={initializeCa} updater={props.state.updater} />
           </If>
         </View>
         <StatusBar
@@ -810,10 +880,12 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
           setCursorEnabled={toggleCursor}
           onModels={showModels}
           onSettings={showSettings}
+          updater={props.state.updater}
         />
         <If when={testDetails()}>
           {receipt => <ModelTestDetails receipt={receipt()} query={props.state.callAttempts} onHistory={showTestCall} close={() => testDetails.set(undefined)} />}
         </If>
+        <UpdateDialog updater={props.state.updater} />
         <ToastViewport />
       </View>
     </ToastContext.Provider>

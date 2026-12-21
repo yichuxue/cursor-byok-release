@@ -8,6 +8,7 @@ import manifest from "../../nsh.json";
 import { finishPreferenceWrites, restorePreferences } from "../screens/Settings";
 import { isInstalledBuild } from "./Build";
 import { createDesktopState, Desktop } from "./Desktop";
+import type { UpdaterDriver } from "./Updater";
 
 export type DesktopGateway = Pick<Gateway,
   "start" | "snapshot" | "onChange" | "shutdown" | "initializeCa" | "setCursorEnabled" |
@@ -15,14 +16,14 @@ export type DesktopGateway = Pick<Gateway,
   "configureExternalApi" | "setDefaultContextWindow" |
   "callPage" | "callAttempts" | "exportCalls" | "cancelExport" | "overview" | "cancelOverview" |
   "globalPricing" | "setGlobalPricing" |
-  "channelApiKey" | "discoverChannel" | "saveChannel" | "modelPricing" | "setModelPricing" |
+  "channelApiKey" | "discoverChannel" | "saveChannel" | "deleteChannel" | "deleteModel" | "modelPricing" | "setModelPricing" |
   "modelLimits" | "setModelLimits" | "setDefault" | "testModel" | "cancelTest">;
 
-function App(gateway: DesktopGateway, background: boolean) {
+function App(gateway: DesktopGateway, background: boolean, updaterDriver?: UpdaterDriver) {
   const shown = signal(!background);
   let awaitingFirstOpen = background;
   const quitting = signal(false);
-  const state = createDesktopState(gateway, () => shown() && !quitting());
+  const state = createDesktopState(gateway, () => shown() && !quitting(), updaterDriver);
   const title = () => isInstalledBuild(appInfo()) ? "Cursor BYOK" : `Cursor BYOK · ${t("nav.development")}`;
 
   function reopen() {
@@ -63,6 +64,7 @@ function App(gateway: DesktopGateway, background: boolean) {
       onClick: reopen,
       menu: [
         { label: t("nav.open"), onSelect: reopen },
+        { label: t("updater.trayCheck"), onSelect: () => { reopen(); void state.updater.checkNow({ openDialog: true }); } },
         { label: t("nav.quit"), onSelect: quit },
       ],
     });
@@ -78,7 +80,7 @@ function App(gateway: DesktopGateway, background: boolean) {
   );
 }
 
-export async function startDesktop(gateway: DesktopGateway) {
+export async function startDesktop(gateway: DesktopGateway, updaterDriver?: UpdaterDriver) {
   let wakeRequested = false;
   let quitting = false;
   const requestWake = () => { wakeRequested = true; };
@@ -90,7 +92,7 @@ export async function startDesktop(gateway: DesktopGateway) {
   });
   try {
     const background = await restorePreferences();
-    if (!quitting) mount(() => App(gateway, background && !wakeRequested));
+    if (!quitting) mount(() => App(gateway, background && !wakeRequested, updaterDriver));
   } finally {
     stopReopen();
     stopSecondInstance();

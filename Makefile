@@ -67,12 +67,12 @@ MACOS_INSTALLER ?= dmg
 RELEASE_TOOL := python3 -B support/release/release.py
 
 release-macos:
-	@$(RELEASE_TOOL) build-macos --key $(UPDATER_KEY) --target $(MACOS_TARGET) $(if $(MACOS_INSTALLER),,--no-installer)
+	@$(RELEASE_TOOL) build-macos --target $(MACOS_TARGET) $(if $(MACOS_INSTALLER),,--no-installer)
 
-# Packages an executable built on Windows and signs it here, so the private key never leaves this machine.
+# Packages an executable built on Windows into the staging directory.
 release-windows:
 	@test -n "$(WINDOWS_EXE)" || { echo "usage: make release-windows WINDOWS_EXE=/path/cursor-byok-desktop.exe [WINDOWS_SETUP=/path/to/setup.exe]" >&2; exit 1; }
-	@$(RELEASE_TOOL) build-windows --key $(UPDATER_KEY) --exe "$(WINDOWS_EXE)" $(if $(WINDOWS_SETUP),--setup "$(WINDOWS_SETUP)")
+	@$(RELEASE_TOOL) build-windows --exe "$(WINDOWS_EXE)" $(if $(WINDOWS_SETUP),--setup "$(WINDOWS_SETUP)")
 
 release-publish:
-	@$(RELEASE_TOOL) publish
+	@$(RELEASE_TOOL) publish --key $(UPDATER_KEY)

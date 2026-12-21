@@ -110,7 +110,7 @@ def staged_artifacts(root: Path, version: str, target: str) -> list[dict]:
     else:
         platform = "windows-x86_64" if target == WINDOWS else release.macos_platform(target)
         archive = prefix + release.ARTIFACT_SUFFIXES[platform]
-        required = {archive, archive + ".sig"}
+        required = {archive}
         if target == WINDOWS:
             optional.add(prefix + "-windows-x64-setup.exe")
         else:

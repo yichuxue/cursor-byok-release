@@ -144,11 +144,8 @@ class EvidenceTests(unittest.TestCase):
                 stage = root / "target/publish" / VERSION
                 stage.mkdir(parents=True)
                 (stage / (PREFIX + archive)).write_bytes(b"package")
-                with self.assertRaises(ValueError):
-                    evidence.staged_artifacts(root, VERSION, target)
-                (stage / (PREFIX + archive + ".sig")).write_bytes(b"public signature")
                 if target == evidence.WINDOWS:
-                    self.assertEqual(len(evidence.staged_artifacts(root, VERSION, target)), 2)
+                    self.assertEqual(len(evidence.staged_artifacts(root, VERSION, target)), 1)
                 else:
                     with self.assertRaises(ValueError):
                         evidence.staged_artifacts(root, VERSION, target)
@@ -205,12 +202,13 @@ class EvidenceTests(unittest.TestCase):
     def test_staging_cannot_change_during_the_last_digest(self):
         archive = self.staged / (PREFIX + "windows-amd64.zip")
         archive.write_bytes(b"fixture")
-        (self.staged / (archive.name + ".sig")).write_bytes(b"public signature")
+        installer = self.staged / (PREFIX + "windows-x64-setup.exe")
+        installer.write_bytes(b"installer")
         original = evidence.fingerprint
 
         def change_archive(*args, **kwargs):
             result = original(*args, **kwargs)
-            if result["path"].endswith(".sig"):
+            if result["path"].endswith(".exe"):
                 archive.write_bytes(b"updated package")
             return result
 

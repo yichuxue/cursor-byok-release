@@ -4,6 +4,7 @@ import { Button, Radio, RadioGroup } from "nsh/base";
 import { setLocale, t } from "nsh/i18n";
 import { scrollbar } from "../ui/Scrollbar";
 import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
+import { type UpdaterController, UpdaterSettingsCard } from "../shell/Updater";
 import { ExternalApi, type ExternalApiActions } from "./ExternalApi";
 import { GlobalPricing, type GlobalPricingActions } from "./GlobalPricing";
 import { LaunchAtLogin } from "./LaunchAtLogin";
@@ -294,6 +295,7 @@ export function Settings(props: {
   setDefaultContextWindow: (preset: string) => void;
   caRequired: number;
   initializeCa: () => void;
+  updater: UpdaterController;
 }) {
   return (
     <Scroll testID="settings-scroll" scrollbar={scrollbar(t("nav.settings"))} class="-mr-3 min-h-0 flex-1" contentClass="gap-4 pb-4 pr-3">
@@ -308,6 +310,7 @@ export function Settings(props: {
         </Text>
       </View>
       <LaunchAtLogin />
+      <UpdaterSettingsCard updater={props.updater} />
       <If when={props.snapshot()}>
         {data => (
           <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}

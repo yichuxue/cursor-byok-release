@@ -6,6 +6,7 @@ import moonIcon from "../../assets/mdi/moon.svg";
 import sunIcon from "../../assets/mdi/sun.svg";
 import { theme } from "../screens/Settings";
 import { isInstalledBuild } from "./Build";
+import type { UpdaterController } from "./Updater";
 import { UserGuide } from "./UserGuide";
 
 function cursorAppLabel(state: string) {
@@ -65,6 +66,7 @@ export function StatusBar(props: {
   setCursorEnabled: (enabled: boolean) => void;
   onModels: () => void;
   onSettings: () => void;
+  updater: UpdaterController;
 }) {
   const model = () => props.snapshot?.models.find(row => row.isDefault)?.name;
   const dark = () => colorScheme() === "dark";
@@ -117,9 +119,32 @@ export function StatusBar(props: {
         onPress={() => void theme.update(dark() ? "light" : "dark")} class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary">
         <Image src={dark() ? sunIcon : moonIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
       </Button>
-      <View selectable class="shrink-0">
-        <Text class="font-mono text-xs text-muted-foreground">v{appInfo().version}</Text>
-      </View>
+      <If when={props.updater.available()}>
+        {update => (
+          <Button
+            testID="status-update-available"
+            accessibilityLabel={t("updater.available", { version: update().version })}
+            onPress={() => props.updater.openDialog()}
+            class="h-[22px] shrink-0 cursor-pointer items-center justify-center rounded-full bg-action px-2.5 transition-colors duration-150 hover:opacity-90 active:opacity-75 focus-visible:ring-2 focus-visible:ring-primary"
+          >
+            <Text class="text-[11px] font-medium text-primary-foreground">
+              {t("updater.badge", { version: update().version })}
+            </Text>
+          </Button>
+        )}
+      </If>
+      <Button
+        testID="status-version"
+        accessibilityLabel={t("updater.check")}
+        tooltip={<Hint text={t("updater.check")} />}
+        onPress={() => {
+          if (props.updater.available()) props.updater.openDialog();
+          else void props.updater.checkNow({ openDialog: true });
+        }}
+        class="h-6 shrink-0 cursor-pointer items-center justify-center rounded-md px-1 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] focus-visible:ring-2 focus-visible:ring-primary"
+      >
+        <Text class="font-mono text-xs text-muted-foreground">v{props.updater.version()}</Text>
+      </Button>
     </View>
   );
 }

@@ -1,6 +1,6 @@
 import type { ChannelRow, Gateway, ModelRow, ModelTestReceipt } from "cursor-byok/native";
 import { cleanup, computed, Image, Scroll, signal, Text, token, View, type InputRef } from "nsh";
-import { Button, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tooltip } from "nsh/base";
+import { Button, Dialog, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import addIcon from "../../assets/mdi/add.svg";
 import checkIcon from "../../assets/mdi/check.svg";
@@ -13,6 +13,7 @@ import providerIcon from "../../assets/mdi/provider.svg";
 import searchIcon from "../../assets/mdi/search.svg";
 import settingsIcon from "../../assets/mdi/settings.svg";
 import rightIcon from "../../assets/mdi/chevron-right.svg";
+import trashIcon from "../../assets/mdi/trash.svg";
 import type { CredentialIssue } from "../ui/GatewayError";
 import { modelSetup } from "./ChannelAccess";
 import { ChannelForm, type SaveChannel } from "./ChannelForm";
@@ -55,10 +56,15 @@ export function createModelFilters() {
   return { search, collapsed, reset };
 }
 
+export type DeleteTarget =
+  | { kind: "channel"; id: string; revision: string; name: string }
+  | { kind: "model"; id: string; revision?: string; name: string };
+
 export function createModelView(filters: ReturnType<typeof createModelFilters>) {
   const editing = signal<string | null>(null);
   const settingsTarget = signal<ModelSettingsTarget>();
-  return { ...filters, editing, settingsTarget };
+  const deleteTarget = signal<DeleteTarget>();
+  return { ...filters, editing, settingsTarget, deleteTarget };
 }
 
 type ModelView = ReturnType<typeof createModelView>;
@@ -105,8 +111,8 @@ export function ModelActions(props: {
   testing: ModelTesting;
   empty: boolean;
 }) {
-  const { editing, search, collapsed, settingsTarget } = props.view;
-  const busy = () => props.testing.blocked() || editing() !== null || !!settingsTarget();
+  const { editing, search, collapsed, settingsTarget, deleteTarget } = props.view;
+  const busy = () => props.testing.blocked() || editing() !== null || !!settingsTarget() || !!deleteTarget();
   const visibleModels = computed(() => {
     const query = search().trim();
     const hidden = collapsed();
@@ -184,12 +190,13 @@ export function ModelActions(props: {
 const rowActionClass = "h-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 const rowStopClass = "h-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-destructive/40 bg-destructive/10 px-2.5 transition-colors duration-150 hover:bg-destructive/20 active:opacity-80 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 const iconActionClass = "size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-border bg-card transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const iconDangerClass = "size-7 shrink-0 cursor-pointer items-center justify-center rounded-[7px] border border-border bg-card transition-colors duration-150 hover:border-destructive/40 hover:bg-destructive/10 active:bg-destructive/20 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 
 const cols = {
   name: "min-w-0 flex-1",
   host: "w-[20%] min-w-[136px] shrink-0 px-2",
   status: "w-[146px] shrink-0 px-2",
-  actions: "w-[232px] shrink-0 px-2",
+  actions: "w-[258px] shrink-0 px-2",
 } as const;
 
 function formatContextLabel(tokens: number | null | undefined, fallbackPreset: string) {
@@ -287,6 +294,7 @@ function ChannelTable(props: {
   setDefault: (id: string) => void;
   onTestDetails: (receipt: ModelTestReceipt) => void;
   editSettings: (target: ModelSettingsTarget) => void;
+  requestDelete: (target: DeleteTarget) => void;
 }) {
   const expanded = (group: ChannelGroup) => !!props.query || !props.collapsed.has(group.id);
   return (
@@ -358,19 +366,31 @@ function ChannelTable(props: {
                         )}
                       </If>
                     </TableCell>
-                    <TableCell style={{ userSelect: "none" }} class={`${cols.actions} flex-row items-center`}>
+                    <TableCell style={{ userSelect: "none" }} class={`${cols.actions} flex-row items-center gap-1.5`}>
                       <If when={channel()}>
                         {value => (
-                          <Button
-                            testID={`channels-edit-${group().id}`}
-                            accessibilityLabel={t("channels.editNamed", { name: name() })}
-                            disabled={props.editDisabled}
-                            onPress={() => props.edit(value().id)}
-                            class="h-7 shrink-0 cursor-pointer flex-row items-center justify-center gap-1 rounded-[7px] border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-                          >
-                            <Image src={editIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
-                            <Text class="text-xs font-medium text-foreground">{t("channels.editAction")}</Text>
-                          </Button>
+                          <>
+                            <Button
+                              testID={`channels-edit-${group().id}`}
+                              accessibilityLabel={t("channels.editNamed", { name: name() })}
+                              disabled={props.editDisabled}
+                              onPress={() => props.edit(value().id)}
+                              class="h-7 shrink-0 cursor-pointer flex-row items-center justify-center gap-1 rounded-[7px] border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                            >
+                              <Image src={editIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
+                              <Text class="text-xs font-medium text-foreground">{t("channels.editAction")}</Text>
+                            </Button>
+                            <Button
+                              testID={`channels-delete-${group().id}`}
+                              accessibilityLabel={t("channels.deleteNamed", { name: name() })}
+                              tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{t("channels.deleteAction")}</Text></Tooltip>}
+                              disabled={props.editDisabled}
+                              onPress={() => props.requestDelete({ kind: "channel", id: value().id, revision: value().revision, name: value().name })}
+                              class={iconDangerClass}
+                            >
+                              <Image src={trashIcon} class="size-3.5" style={{ tintColor: token("destructive") }} />
+                            </Button>
+                          </>
                         )}
                       </If>
                     </TableCell>
@@ -394,6 +414,7 @@ function ChannelTable(props: {
                               <ModelLine row={row()} channel={channel()} defaultContextWindow={props.defaultContextWindow}
                                 testing={props.testing} outcome={outcome()}
                                 editSettings={props.editSettings} onTestDetails={props.onTestDetails}
+                                requestDelete={() => props.requestDelete({ kind: "model", id: row().id, revision: channel()?.revision, name: row().name })}
                                 disabled={props.editDisabled} dialogLocked={props.dialogLocked} switching={props.switching(row().id)}
                                 setDefault={() => props.setDefault(row().id)} test={() => props.testing.startSingle(row())} />
                             );
@@ -425,6 +446,7 @@ function ModelLine(props: {
   test: () => void;
   onTestDetails: (receipt: ModelTestReceipt) => void;
   editSettings: (target: ModelSettingsTarget) => void;
+  requestDelete: () => void;
 }) {
   const showId = () => props.row.model !== props.row.name;
   const modelName = () => [props.channel?.name, props.row.name, ...(showId() ? [props.row.model] : [])].join(" · ");
@@ -497,6 +519,16 @@ function ModelLine(props: {
             <Image src={settingsIcon} class="size-3.5" style={{ tintColor: token("foreground") }} />
           </Button>
         </If>
+        <Button
+          testID={`models-delete-${props.row.id}`}
+          accessibilityLabel={t("models.deleteNamed", { name: props.row.name })}
+          tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{t("models.deleteAction")}</Text></Tooltip>}
+          disabled={props.disabled}
+          onPress={props.requestDelete}
+          class={iconDangerClass}
+        >
+          <Image src={trashIcon} class="size-3.5" style={{ tintColor: token("destructive") }} />
+        </Button>
         <If when={isRowRunning()} else={
           <Button
             testID={`models-test-${props.row.id}`}
@@ -534,6 +566,69 @@ function ModelLine(props: {
   );
 }
 
+function DeleteConfirmDialog(props: {
+  target: DeleteTarget;
+  deleting: boolean;
+  confirm: () => void;
+  close: () => void;
+}) {
+  const title = () => props.target.kind === "channel" ? t("channels.deleteTitle") : t("models.deleteTitle");
+  const body = () => props.target.kind === "channel"
+    ? t("channels.deleteConfirm", { name: props.target.name })
+    : t("models.deleteConfirm", { name: props.target.name });
+  const action = () => props.deleting
+    ? t("models.deleting")
+    : props.target.kind === "channel" ? t("channels.deleteAction") : t("models.deleteAction");
+  return (
+    <Dialog
+      testID="models-delete-dialog"
+      accessibilityLabel={title()}
+      animation="fade"
+      backdropTestID="models-delete-backdrop"
+      backdropClass="bg-black/45"
+      closeOnBackdropPress={!props.deleting}
+      closeOnEscape={!props.deleting}
+      closeOnSwipe={false}
+      onOpenChange={() => { if (!props.deleting) props.close(); }}
+      class="m-auto w-[90%] max-w-[420px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl"
+    >
+      <View class="flex-row items-center justify-between gap-3 border-b border-border bg-muted/50 px-[18px] py-3">
+        <Text role="header" class="text-sm font-semibold text-foreground">{title()}</Text>
+        <Button
+          testID="models-delete-close"
+          accessibilityLabel={t("channels.close")}
+          disabled={props.deleting}
+          onPress={props.close}
+          class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-lg transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <Image src={closeIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
+        </Button>
+      </View>
+      <View selectable class="px-[18px] py-4">
+        <Text testID="models-delete-message" class="text-[13px] leading-relaxed text-muted-foreground">{body()}</Text>
+      </View>
+      <View style={{ userSelect: "none" }} class="flex-row items-center justify-end gap-2 border-t border-border px-[18px] py-3">
+        <Button
+          testID="models-delete-cancel"
+          disabled={props.deleting}
+          onPress={props.close}
+          class="h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+        >
+          <Text class="text-[13px] font-medium text-foreground">{t("models.cancel")}</Text>
+        </Button>
+        <Button
+          testID="models-delete-confirm"
+          disabled={props.deleting}
+          onPress={props.confirm}
+          class="h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg bg-destructive px-3 transition-colors duration-150 hover:opacity-90 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-destructive"
+        >
+          <Text class="text-[13px] font-medium text-white">{action()}</Text>
+        </Button>
+      </View>
+    </Dialog>
+  );
+}
+
 export function Models(props: {
   channels: ChannelRow[];
   models: ModelRow[];
@@ -546,19 +641,25 @@ export function Models(props: {
   channelApiKey: Gateway["channelApiKey"];
   discoverChannel: Gateway["discoverChannel"];
   saveChannel: SaveChannel;
+  deleteChannel: (id: string, revision: string) => Promise<boolean>;
+  deleteModel: (id: string, revision?: string) => Promise<boolean>;
   setDefault: (id: string) => Promise<boolean>;
 }) {
-  const { editing, search, collapsed, settingsTarget } = props.view;
+  const { editing, search, collapsed, settingsTarget, deleteTarget } = props.view;
   const switching = signal<string | null>(null);
+  const deleting = signal(false);
   const activeChannel = computed(() => editing() === null ? undefined : props.channels.find(item => item.id === editing()) ?? undefined);
   const groups = computed(() => filterChannelGroups(props.channels, props.models, ""));
   const filteredGroups = computed(() => filterChannelGroups(props.channels, props.models, search()));
-  const dialogLocked = () => editing() !== null || switching() !== null || !!settingsTarget();
+  const dialogLocked = () => editing() !== null || switching() !== null || !!settingsTarget() || !!deleteTarget() || deleting();
   const locked = () => props.testing.blocked() || dialogLocked();
+  let active = true;
 
   cleanup(() => {
+    active = false;
     editing.set(null);
     settingsTarget.set(undefined);
+    deleteTarget.set(undefined);
   });
 
   function toggleChannel(id: string) {
@@ -578,6 +679,30 @@ export function Models(props: {
       await props.setDefault(id);
     } finally {
       switching.set(null);
+    }
+  }
+
+  async function confirmDelete() {
+    const target = deleteTarget();
+    if (!target || deleting() || props.testing.blocked()) return;
+    deleting.set(true);
+    try {
+      const deleted = target.kind === "channel"
+        ? await props.deleteChannel(target.id, target.revision)
+        : await props.deleteModel(target.id, target.revision);
+      if (active && deleted) {
+        if (target.kind === "channel") {
+          collapsed.update(previous => {
+            if (!previous.has(target.id)) return previous;
+            const next = new Set(previous);
+            next.delete(target.id);
+            return next;
+          });
+        }
+        deleteTarget.set(undefined);
+      }
+    } finally {
+      if (active) deleting.set(false);
     }
   }
 
@@ -613,7 +738,7 @@ export function Models(props: {
               testing={props.testing}
               edit={editing.set} toggle={toggleChannel} switching={id => switching() === id}
               setDefault={id => void setDefault(id)} onTestDetails={props.onTestDetails}
-              editSettings={settingsTarget.set} />
+              editSettings={settingsTarget.set} requestDelete={deleteTarget.set} />
           </If>
         </Scroll>
       </View>
@@ -621,6 +746,16 @@ export function Models(props: {
         {target => <ModelSettingsForm target={target()} limits={props.limits} pricing={props.pricing} close={() => settingsTarget.set(undefined)}
           blocked={props.testing.blocked()}
           stale={!props.models.some(row => row.id === target().id && row.testVersion === target().version)} />}
+      </If>
+      <If when={deleteTarget()}>
+        {target => (
+          <DeleteConfirmDialog
+            target={target()}
+            deleting={deleting()}
+            confirm={() => void confirmDelete()}
+            close={() => deleteTarget.set(undefined)}
+          />
+        )}
       </If>
       <If when={editing() !== null}>
         <ChannelForm channel={activeChannel()} loadApiKey={props.channelApiKey} discover={props.discoverChannel} save={props.saveChannel} close={saved => {

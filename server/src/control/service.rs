@@ -333,6 +333,10 @@ impl ControlService {
             .await
     }
 
+    pub async fn delete_channel(&self, id: &str, revision: &str) -> Result<()> {
+        self.store.delete_channel(id, revision).await
+    }
+
     pub async fn delete_model(&self, model_hash: &str, revision: Option<&str>) -> Result<()> {
         self.store.delete_model(model_hash, revision).await
     }

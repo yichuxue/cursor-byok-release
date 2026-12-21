@@ -510,6 +510,30 @@ impl Gateway {
         .await
     }
 
+    #[doc = "Deletes a channel, its models, and its unreferenced credentials while preserving historical call records."]
+    pub async fn delete_channel(
+        this: Instance<Self>,
+        id: String,
+        revision: String,
+    ) -> Result<(), String> {
+        run(this, |runtime| async move {
+            runtime.delete_channel(id, revision).await
+        })
+        .await
+    }
+
+    #[doc = "Deletes a single model and reconciles the default model while preserving historical call records. Removes the parent channel if no models remain."]
+    pub async fn delete_model(
+        this: Instance<Self>,
+        id: String,
+        revision: Option<String>,
+    ) -> Result<(), String> {
+        run(this, |runtime| async move {
+            runtime.delete_model(id, revision).await
+        })
+        .await
+    }
+
     #[doc = "Updates the global default context window preset used for models without a custom override."]
     pub async fn set_default_context_window(
         this: Instance<Self>,

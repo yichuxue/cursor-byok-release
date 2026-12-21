@@ -51,12 +51,15 @@ DEFAULT_KEY = Path("~/.config/cursor-byok/updater-private.key").expanduser()
 MACOS_TARGET = "aarch64-apple-darwin"
 MACOS_INSTALLER = "dmg"
 BINARY_NAME = "cursor-byok-desktop"
-# Manifest file -> the platform keys it lists (matched by prefix).
-MANIFESTS = {"latest.json": ("darwin-",), "portable-latest.json": ("windows-x86_64",)}
-# Platform key -> suffix of the staged artifact built for it.
+# NSH updater manifest and its detached Ed25519 signature (framed with NSH_MANIFEST_CONTEXT).
+MANIFEST = "latest.json"
+MANIFEST_SIG = "latest.json.sig"
+MANIFEST_FILES = (MANIFEST, MANIFEST_SIG)
+NSH_MANIFEST_CONTEXT = b"nsh-updater-manifest\x00"
+# Platform key (matching nsh_updater::platform()) -> suffix of the staged artifact built for it.
 ARTIFACT_SUFFIXES = {
-    "darwin-aarch64": "-macos-aarch64.app.tar.gz",
-    "darwin-x86_64": "-macos-x86_64.app.tar.gz",
+    "macos-aarch64": "-macos-aarch64.app.tar.gz",
+    "macos-x86_64": "-macos-x86_64.app.tar.gz",
     "windows-x86_64": "-windows-amd64.zip",
 }
 # The Windows app replaces its own executable with the one in this archive.
@@ -214,6 +217,11 @@ def decode_minisign_public_key(public_key: str) -> bytes:
     if len(key_bytes) != 42 or key_bytes[:2] != b"Ed":
         raise ReleaseError("invalid updater_pubkey in release channel configuration")
     return key_bytes
+
+
+def nsh_public_key(public_key: str) -> str:
+    """Base64-encoded 32-byte raw Ed25519 public key expected by nsh-updater."""
+    return base64.b64encode(decode_minisign_public_key(public_key)[10:42]).decode("ascii")
 
 
 def derive_minisign_public_key(key_path: Path, password: str = "") -> tuple[bytes, str]:
@@ -376,36 +384,22 @@ def decode_minisign_secret_key(key_path: Path, password: str = "") -> tuple[byte
     return key_id, Ed25519PrivateKey.from_private_bytes(sk_64[:32])
 
 
-def sign_artifact(artifact: Path, key_path: Path, version: str) -> Path:
-    """Create a pre-hashed minisign `.sig` file (base64-encoded) next to ``artifact``."""
+def sign_manifest(manifest_path: Path, key_path: Path) -> Path:
+    """Create a detached base64 Ed25519 `.sig` file compatible with nsh-updater."""
     password = os.environ.get("TAURI_SIGNING_PRIVATE_KEY_PASSWORD", "")
-    key_id, priv = decode_minisign_secret_key(key_path, password)
-
-    digest = hashlib.blake2b(digest_size=64)
-    with artifact.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-
-    signature = priv.sign(digest.digest())
-    comment = f"timestamp:{int(time.time())}\tfile:{artifact.name}\tversion:{version}"
-    trusted = priv.sign(signature + comment.encode("utf-8"))
-    sig_text = (
-        "untrusted comment: signature from cursor-byok secret key\n"
-        + base64.b64encode(b"ED" + key_id + signature).decode("ascii")
-        + f"\ntrusted comment: {comment}\n"
-        + base64.b64encode(trusted).decode("ascii")
-        + "\n"
-    )
-    sig_b64 = base64.b64encode(sig_text.encode("utf-8")).decode("ascii")
-    sig_path = artifact.with_name(artifact.name + ".sig")
+    _, priv = decode_minisign_secret_key(key_path, password)
+    manifest_bytes = manifest_path.read_bytes()
+    signature = priv.sign(NSH_MANIFEST_CONTEXT + manifest_bytes)
+    sig_b64 = base64.b64encode(signature).decode("ascii") + "\n"
+    sig_path = manifest_path.with_name(manifest_path.name + ".sig")
     sig_path.write_text(sig_b64, encoding="utf-8")
     return sig_path
 
 
-def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> None:
-    """Check an updater signature the way the app does (minisign, pre-hashed):
-    Ed25519 over the BLAKE2b-512 digest of the file, plus Ed25519 over the signature
-    and trusted comment together. Raises ReleaseError unless the app would accept it."""
+def verify_manifest_signature(
+    manifest_bytes: bytes, signature_text: str, public_key: str
+) -> None:
+    """Verify an nsh-updater detached manifest signature against the Ed25519 public key."""
     try:
         from cryptography.exceptions import InvalidSignature
         from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
@@ -414,34 +408,29 @@ def verify_signature(artifact: Path, signature_path: Path, public_key: str) -> N
             "cryptography is required to verify signatures: pip3 install cryptography"
         ) from error
 
-    def lines(text: str) -> list[str]:
-        return base64.b64decode(text.strip()).decode("utf-8").strip().splitlines()
-
     key_bytes = decode_minisign_public_key(public_key)
     try:
-        signature_lines = lines(signature_path.read_text(encoding="utf-8"))
-        signed = base64.b64decode(signature_lines[1])
-        trusted = base64.b64decode(signature_lines[3])
-        comment = signature_lines[2].encode("utf-8")[len("trusted comment: ") :]
-    except (ValueError, IndexError, UnicodeDecodeError) as error:
-        raise ReleaseError(f"{signature_path} is not a valid updater signature") from error
-    if len(signed) != 74 or len(trusted) != 64:
-        raise ReleaseError(f"{signature_path} is not a valid updater signature")
-    if signed[2:10] != key_bytes[2:10]:
-        raise ReleaseError(
-            f"{signature_path} was made with a different key than updater_pubkey"
-        )
-    digest = hashlib.blake2b(digest_size=64)
-    with artifact.open("rb") as handle:
-        for chunk in iter(lambda: handle.read(1 << 20), b""):
-            digest.update(chunk)
-    signature = signed[10:74]
+        sig_bytes = base64.b64decode(signature_text.strip(), validate=True)
+    except ValueError as error:
+        raise ReleaseError("manifest signature is not valid base64") from error
+    if len(sig_bytes) != 64:
+        raise ReleaseError("manifest signature must be a 64-byte Ed25519 signature")
     key = Ed25519PublicKey.from_public_bytes(key_bytes[10:42])
     try:
-        key.verify(signature, digest.digest())
-        key.verify(trusted, signature + comment)
-    except InvalidSignature:
-        raise ReleaseError(f"{signature_path} does not match {artifact}")
+        key.verify(sig_bytes, NSH_MANIFEST_CONTEXT + manifest_bytes)
+    except InvalidSignature as error:
+        raise ReleaseError("manifest signature does not match updater_pubkey") from error
+
+
+def file_sha256(path: Path) -> tuple[str, int]:
+    """Return (hex sha256, size in bytes) for an artifact."""
+    digest = hashlib.sha256()
+    size = 0
+    with path.open("rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
 
 
 def run(
@@ -474,8 +463,8 @@ def check_database_upgrades() -> None:
 
 
 def macos_platform(target: str) -> str:
-    """aarch64-apple-darwin -> darwin-aarch64"""
-    return f"darwin-{target.partition('-')[0]}"
+    """aarch64-apple-darwin -> macos-aarch64"""
+    return f"macos-{target.partition('-')[0]}"
 
 
 def security(*arguments: str) -> str:
@@ -676,12 +665,11 @@ def codesign_path(path: Path, identity: str) -> None:
 
 
 def build_macos(
-    key: Path = DEFAULT_KEY,
     target: str = MACOS_TARGET,
     installer: str | None = MACOS_INSTALLER,
     stage: Path | None = None,
 ) -> None:
-    """Package, sign, and where material allows notarize the macOS NSH app bundle
+    """Package, code-sign, and where material allows notarize the macOS NSH app bundle
     and optionally the DMG, then stage and verify them."""
     stage = stage or STAGE
     if installer not in (None, MACOS_INSTALLER):
@@ -692,7 +680,6 @@ def build_macos(
         raise ReleaseError(f"unsupported macOS target {target!r}")
     check_database_upgrades()
     server_version()
-    keycheck(key)
     meta = read_desktop_metadata()
     version = app_version()
     product_name = meta.get("product_name", "Cursor BYOK")
@@ -733,9 +720,6 @@ def build_macos(
         with tarfile.open(archive_path, "w:gz") as tar:
             tar.add(app_dir, arcname=app_dir.name)
         print(f"staged {archive_path.name}")
-        sig_path = sign_artifact(archive_path, key.expanduser().resolve(), version)
-        verify_signature(archive_path, sig_path, updater_public_key())
-        print(f"signed {archive_path.name}.sig")
 
         dmg = None
         if installer:
@@ -904,14 +888,11 @@ SectionEnd
 
 def _existing_windows_zip_matches(
     artifact: Path,
-    sig: Path,
     entries: list[tuple[str, Path]],
-    public_key: str,
 ) -> bool:
-    if not (artifact.is_file() and sig.is_file()):
+    if not artifact.is_file():
         return False
     try:
-        verify_signature(artifact, sig, public_key)
         with zipfile.ZipFile(artifact, "r") as zf:
             expected_names = sorted(name for name, _ in entries)
             if sorted(zf.namelist()) != expected_names:
@@ -930,36 +911,31 @@ def _existing_windows_zip_matches(
 def build_windows(
     exe: Path,
     setup: Path | None = None,
-    key: Path = DEFAULT_KEY,
     stage: Path | None = None,
 ) -> None:
-    """Package an executable built on Windows and sign it here, so the private key
-    never leaves this machine."""
+    """Package a Windows NSH bundle into an nsh-updater-compatible zip (with a single
+    top-level folder) and optional NSIS setup.exe installer."""
     stage = stage or STAGE
     for option, path in (("--exe", exe), ("--setup", setup)):
         if path is not None and not path.is_file():
             raise ReleaseError(f"{option}: no such file: {path}")
     check_database_upgrades()
     server_version()
-    keycheck(key)
     meta = read_desktop_metadata()
     version = meta["version"]
+    product_name = meta.get("product_name", "Cursor BYOK")
     out = stage / version
     out.mkdir(parents=True, exist_ok=True)
     artifact = out / f"cursor-byok-{version}{ARTIFACT_SUFFIXES['windows-x86_64']}"
-    sig_path = artifact.with_name(artifact.name + ".sig")
     entries = _windows_bundle_entries(exe)
-    if _existing_windows_zip_matches(artifact, sig_path, entries, updater_public_key()):
-        print(f"keeping existing signed {artifact.name}")
+    zip_entries = [(f"{product_name}/{arcname}", src) for arcname, src in entries]
+    if _existing_windows_zip_matches(artifact, zip_entries):
+        print(f"keeping existing {artifact.name}")
     else:
         with zipfile.ZipFile(artifact, "w", zipfile.ZIP_DEFLATED) as archive:
-            for arcname, src in entries:
+            for arcname, src in zip_entries:
                 archive.write(src, arcname)
         print(f"packaged {artifact.name}")
-        signature = sign_artifact(artifact, key.expanduser().resolve(), version)
-        if not signature.is_file():
-            raise ReleaseError(f"signing did not produce {signature}")
-        verify_signature(artifact, signature, updater_public_key())
 
     setup_out = out / f"cursor-byok-{version}-windows-x64-setup.exe"
     if setup is not None:
@@ -976,32 +952,28 @@ def build_manifest(
     platforms,
     base_url: str,
     notes_path: Path,
-    public_key: str,
+    app_id: str = "dev.cursorbyok.desktop",
 ) -> dict:
     if version != app_version():
         raise ReleaseError(f"version {version} does not match apps/desktop/nsh.json")
     if not notes_path.is_file():
         raise ReleaseError(f"missing release notes {notes_path}")
     entries = {}
-    for platform in platforms:
+    for platform in sorted(platforms):
         name = f"cursor-byok-{version}{ARTIFACT_SUFFIXES[platform]}"
         artifact = directory / name
-        signature_path = artifact.with_name(name + ".sig")
         if not artifact.is_file():
             raise ReleaseError(f"missing artifact {artifact}")
-        if not signature_path.is_file():
-            raise ReleaseError(f"missing {signature_path}; the artifact was not signed")
-        verify_signature(artifact, signature_path, public_key)
+        sha256_hex, size = file_sha256(artifact)
         entries[platform] = {
-            "signature": signature_path.read_text(encoding="utf-8"),
             "url": f"{base_url}/{version}/{name}",
+            "sha256": sha256_hex,
+            "size": size,
         }
     return {
+        "id": app_id,
         "version": version,
         "notes": notes_path.read_text(encoding="utf-8"),
-        "pub_date": datetime.now(timezone.utc).isoformat(timespec="seconds").replace(
-            "+00:00", "Z"
-        ),
         "platforms": entries,
     }
 
@@ -1020,75 +992,80 @@ def write_manifests(
     base_url: str | None = None,
     public_key: str | None = None,
     version: str | None = None,
+    key: Path | None = None,
 ) -> list[Path]:
-    """Regenerate the update manifests from whatever signed artifacts are staged."""
+    """Regenerate latest.json (and sign latest.json.sig when key is given) from staged artifacts."""
     stage = stage or STAGE
-    version = version or app_version()
+    meta = read_desktop_metadata()
+    version = version or meta["version"]
     base_url = base_url if base_url is not None else load_channel().base_url
     public_key = public_key or updater_public_key()
     directory = stage / version
     artifacts = staged_platforms(directory, version)
     if not artifacts:
         raise ReleaseError(
-            f"no signed artifacts in {directory}; run build-macos or build-windows first"
+            f"no staged artifacts in {directory}; run build-macos or build-windows first"
         )
     notes = RELEASE_NOTES / f"{version}.md"
-    written = []
-    for manifest, prefixes in MANIFESTS.items():
-        platforms = [platform for platform in artifacts if platform.startswith(prefixes)]
-        if not platforms:
-            continue
-        payload = build_manifest(
-            version, directory, platforms, base_url, notes, public_key
+    payload = build_manifest(
+        version,
+        directory,
+        artifacts.keys(),
+        base_url,
+        notes,
+        app_id=meta["identifier"],
+    )
+    manifest_path = stage / MANIFEST
+    manifest_text = json.dumps(payload, indent=2, ensure_ascii=False) + "\n"
+    manifest_path.write_text(manifest_text, encoding="utf-8")
+    written = [manifest_path]
+    if key is not None:
+        keycheck(key)
+        sig_path = sign_manifest(manifest_path, key.expanduser().resolve())
+        verify_manifest_signature(
+            manifest_path.read_bytes(), sig_path.read_text(encoding="utf-8"), public_key
         )
-        path = stage / manifest
-        path.write_text(
-            json.dumps(payload, indent=2, ensure_ascii=False) + "\n", encoding="utf-8"
-        )
-        written.append(path)
+        written.append(sig_path)
         print(
-            f"wrote {path.name} for {', '.join(sorted(platforms))}; "
-            "signatures verified against the app's public key"
+            f"wrote {manifest_path.name} and {sig_path.name} for "
+            f"{', '.join(sorted(artifacts))}; signature verified against updater_pubkey"
         )
+    else:
+        print(f"wrote {manifest_path.name} for {', '.join(sorted(artifacts))}")
     return written
 
 
 def plan_uploads(stage: Path, version: str, base_url: str) -> list[Upload]:
-    """What publish uploads for ``version``: its staged artifacts and the manifests of
-    the platforms staged for it."""
-    platforms = staged_platforms(stage / version, version)
-    uploads = []
-    for manifest, prefixes in MANIFESTS.items():
-        path = stage / manifest
-        if not path.is_file():
-            continue
-        described = read_json(path)["version"]
-        if described != version:
-            if any(platform.startswith(prefixes) for platform in platforms):
-                raise ReleaseError(f"{path} describes version {described!r}, not {version}")
-            print(f"leaving {manifest} as it is, it describes version {described!r}")
-            continue
-        uploads.append(Upload(manifest, path, REVALIDATE))
+    """What publish uploads for ``version``: latest.json, latest.json.sig (when present),
+    and all versioned immutable artifacts."""
+    manifest_path = stage / MANIFEST
+    if not manifest_path.is_file():
+        raise ReleaseError(f"{stage} must hold {MANIFEST} and a {version}/ directory of artifacts")
+    manifest = read_json(manifest_path)
+    described = manifest.get("version")
+    if described != version:
+        raise ReleaseError(f"{manifest_path} describes version {described!r}, not {version}")
+    uploads = [Upload(MANIFEST, manifest_path, REVALIDATE)]
+    sig_path = stage / MANIFEST_SIG
+    if sig_path.is_file():
+        uploads.append(Upload(MANIFEST_SIG, sig_path, REVALIDATE))
     version_dir = stage / version
     artifacts = sorted(path for path in version_dir.rglob("*") if path.is_file())
-    if not uploads or not artifacts:
+    if not artifacts:
         raise ReleaseError(
-            f"{stage} must hold a manifest and a {version}/ directory of artifacts"
+            f"{stage} must hold {MANIFEST} and a {version}/ directory of artifacts"
         )
     uploads += [
         Upload(f"{version}/{path.relative_to(version_dir).as_posix()}", path, IMMUTABLE)
         for path in artifacts
     ]
     staged = {upload.key for upload in uploads}
-    for upload in uploads:
-        if upload.key in MANIFESTS:
-            manifest = read_json(upload.path)
-            for platform, entry in manifest["platforms"].items():
-                if entry["url"] not in {f"{base_url}/{key}" for key in staged}:
-                    raise ReleaseError(
-                        f"{upload.path} lists {platform} at {entry['url']}, "
-                        "which is not staged for upload"
-                    )
+    for platform, entry in manifest.get("platforms", {}).items():
+        if entry["url"] not in {f"{base_url}/{key}" for key in staged}:
+            raise ReleaseError(
+                f"{manifest_path} lists {platform} at {entry['url']}, "
+                "which is not staged for upload"
+            )
     return uploads
 
 
@@ -1126,12 +1103,18 @@ def file_md5(path: Path) -> str:
     return digest.hexdigest()
 
 
-def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) -> None:
+def verify_public(
+    channel: Channel,
+    uploads,
+    open_url=urllib.request.urlopen,
+    public_key: str | None = None,
+) -> None:
     """Fetch every object the way the app does: anonymously, over HTTPS."""
+    fetched: dict[str, bytes] = {}
     for upload in uploads:
         url = f"{channel.base_url}/{upload.key}"
-        manifest = upload.key in MANIFESTS
-        request = urllib.request.Request(url, method="GET" if manifest else "HEAD")
+        is_manifest_file = upload.key in MANIFEST_FILES
+        request = urllib.request.Request(url, method="GET" if is_manifest_file else "HEAD")
         try:
             with open_url(request, timeout=30) as response:
                 body = response.read()
@@ -1144,8 +1127,16 @@ def verify_public(channel: Channel, uploads, open_url=urllib.request.urlopen) ->
             raise ReleaseError(f"{url} is not publicly readable (HTTP {error.code}){hint}")
         except OSError as error:
             raise ReleaseError(f"{url} is not reachable: {error}")
-        if manifest and json.loads(body)["version"] != read_json(upload.path)["version"]:
+        if is_manifest_file:
+            fetched[upload.key] = body
+        if upload.key == MANIFEST and json.loads(body)["version"] != read_json(upload.path)["version"]:
             raise ReleaseError(f"{url} does not serve the manifest that was just uploaded")
+    if MANIFEST in fetched and MANIFEST_SIG in fetched:
+        verify_manifest_signature(
+            fetched[MANIFEST],
+            fetched[MANIFEST_SIG].decode("utf-8"),
+            public_key or updater_public_key(),
+        )
     print(f"verified {len(uploads)} public objects under {channel.base_url}")
 
 
@@ -1155,19 +1146,21 @@ def publish(
     channel: Channel | None = None,
     bucket=None,
     open_url=urllib.request.urlopen,
+    key: Path = DEFAULT_KEY,
 ) -> None:
-    """Upload a staged release and verify public readability."""
+    """Sign latest.json, upload a staged release, and verify public readability."""
     check_database_upgrades()
     stage = stage or STAGE
     channel = channel or load_channel()
     version = app_version()
-    write_manifests(stage, channel.base_url, updater_public_key(), version)
+    pubkey = updater_public_key()
+    write_manifests(stage, channel.base_url, pubkey, version, key=key)
     uploads = plan_uploads(stage, version, channel.base_url)
     bucket = bucket or open_bucket(channel)
     try:
         unchanged, conflicts = [], []
         for upload in uploads:
-            if upload.key in MANIFESTS or not bucket.object_exists(upload.key):
+            if upload.key in MANIFEST_FILES or not bucket.object_exists(upload.key):
                 continue
             remote = bucket.head_object(upload.key).etag.strip('"').lower()
             if remote == file_md5(upload.path):
@@ -1180,9 +1173,10 @@ def publish(
                 f"version {version}; a published version is never replaced. "
                 "Bump the version, or pass --force to replace it"
             )
-        # Upload versioned immutable artifacts first so manifests only point at
-        # objects that are already live on OSS.
-        ordered = sorted(uploads, key=lambda u: u.key in MANIFESTS)
+        # Upload immutable versioned artifacts first, then latest.json.sig, then latest.json
+        # so the live manifest only ever points at objects already on OSS.
+        upload_order = lambda u: (2 if u.key == MANIFEST else 1 if u.key == MANIFEST_SIG else 0)
+        ordered = sorted(uploads, key=upload_order)
         for upload in ordered:
             url = f"{channel.base_url}/{upload.key}"
             if upload.key in unchanged:
@@ -1212,7 +1206,7 @@ def publish(
                 f"{getattr(error, 'message', '') or error}"
             ) from error
         raise
-    verify_public(channel, uploads, open_url)
+    verify_public(channel, uploads, open_url, public_key=pubkey)
 
 
 def main(argv=None) -> int:
@@ -1224,11 +1218,10 @@ def main(argv=None) -> int:
     check = commands.add_parser("keycheck", help="fail unless a signing key matches channel.json")
     check.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
-    gen = commands.add_parser("keygen", help="generate a new minisign updater keypair")
+    gen = commands.add_parser("keygen", help="generate a new updater keypair")
     gen.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
-    macos = commands.add_parser("build-macos", help="build, sign and stage the macOS update")
-    macos.add_argument("--key", type=Path, default=DEFAULT_KEY)
+    macos = commands.add_parser("build-macos", help="build, code-sign and stage the macOS update")
     macos.add_argument("--target", default=MACOS_TARGET, help="Rust target triple")
     macos.add_argument(
         "--no-installer",
@@ -1237,17 +1230,17 @@ def main(argv=None) -> int:
     )
 
     windows = commands.add_parser(
-        "build-windows", help="package a Windows executable, sign and stage it"
+        "build-windows", help="package a Windows executable and stage it"
     )
     windows.add_argument("--exe", type=Path, required=True, help="cursor-byok-desktop.exe built on Windows")
     windows.add_argument("--setup", type=Path, help="the NSIS setup.exe built on Windows")
-    windows.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
     plan = commands.add_parser("plan", help="show what publish would upload, without touching OSS")
     plan.add_argument("--dir", type=Path, default=STAGE)
 
-    upload = commands.add_parser("publish", help="upload a staged release and verify it")
+    upload = commands.add_parser("publish", help="sign manifest, upload a staged release and verify it")
     upload.add_argument("--dir", type=Path, default=STAGE)
+    upload.add_argument("--key", type=Path, default=DEFAULT_KEY)
     upload.add_argument(
         "--force",
         action="store_true",
@@ -1260,18 +1253,22 @@ def main(argv=None) -> int:
             keycheck(args.key.expanduser())
         elif args.command == "keygen":
             _, pub = generate_keypair(args.key.expanduser())
-            print(f"wrote {args.key} and {args.key}.pub\nupdater_pubkey = {json.dumps(pub)}")
+            print(
+                f"wrote {args.key} and {args.key}.pub\n"
+                f"updater_pubkey = {json.dumps(pub)}\n"
+                f"nsh updater.publicKey = {json.dumps(nsh_public_key(pub))}"
+            )
         elif args.command == "build-macos":
-            build_macos(args.key.expanduser(), args.target, None if args.no_installer else MACOS_INSTALLER)
+            build_macos(args.target, None if args.no_installer else MACOS_INSTALLER)
         elif args.command == "build-windows":
-            build_windows(args.exe.expanduser(), args.setup and args.setup.expanduser(), args.key.expanduser())
+            build_windows(args.exe.expanduser(), args.setup and args.setup.expanduser())
         elif args.command == "plan":
             channel = load_channel()
             write_manifests(args.dir, channel.base_url, updater_public_key())
-            for upload in plan_uploads(args.dir, app_version(), channel.base_url):
-                print(f"{upload.cache_control:<42} {upload.key}")
+            for item in plan_uploads(args.dir, app_version(), channel.base_url):
+                print(f"{item.cache_control:<42} {item.key}")
         elif args.command == "publish":
-            publish(args.dir, force=args.force)
+            publish(args.dir, force=args.force, key=args.key.expanduser())
     except ReleaseError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

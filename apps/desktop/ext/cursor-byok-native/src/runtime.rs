@@ -470,6 +470,38 @@ impl Runtime {
             .map_err(|error| gateway_error(error, "channel save failed").into())
     }
 
+    pub async fn delete_channel(&self, id: String, revision: String) -> Result<(), String> {
+        let gateway = self.gateway().await?;
+        gateway
+            .control()
+            .delete_channel(&id, &revision)
+            .await
+            .map_err(|error| match error {
+                cursor_server::Error::Config(message) if message.contains("channel changed") => {
+                    "channel stale".into()
+                }
+                other => gateway_error(other, "channel delete failed").into(),
+            })
+    }
+
+    pub async fn delete_model(&self, id: String, revision: Option<String>) -> Result<(), String> {
+        let gateway = self.gateway().await?;
+        let trimmed = revision
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty());
+        gateway
+            .control()
+            .delete_model(&id, trimmed)
+            .await
+            .map_err(|error| match error {
+                cursor_server::Error::Config(message) if message.contains("channel changed") => {
+                    "channel stale".into()
+                }
+                other => gateway_error(other, "model delete failed").into(),
+            })
+    }
+
     pub async fn set_default_context_window(&self, preset: String) -> Result<(), String> {
         self.gateway()
             .await?
