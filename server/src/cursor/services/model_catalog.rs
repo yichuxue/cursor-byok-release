@@ -383,6 +383,7 @@ pub async fn available_models(
 pub async fn usable_models(
     State(store): State<Store>,
     Extension(proxy): Extension<CursorProxy>,
+    Extension(catalog): Extension<super::official_catalog::OfficialCatalog>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     let models = store.models().await?;
@@ -402,11 +403,14 @@ pub async fn usable_models(
         consume_body(request).await?;
         return Ok(local_response(local));
     }
+    let token = super::official_catalog::OfficialCatalog::token_key(request.headers());
+    let has_real_cursor_auth = request.headers().contains_key(header::AUTHORIZATION)
+        || request.headers().contains_key(header::COOKIE);
     match proxy::forward_buffered(&proxy, request).await {
-        Ok(upstream) => merge_response(upstream, local),
+        Ok(upstream) => merge_usable_models(upstream, local, &catalog, token, has_real_cursor_auth),
         Err(error) => {
-            tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable; using local catalog");
-            Ok(local_response(local))
+            tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable");
+            Ok(fallback_usable_models(&catalog, token, local))
         }
     }
 }
@@ -514,6 +518,18 @@ fn default_model_nudge_response(models: &[ModelConfig]) -> DefaultModelNudgeData
     }
 }
 
+fn is_auth_rejection(status: StatusCode) -> bool {
+    matches!(status, StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN)
+}
+
+fn is_transient_catalog_status(status: StatusCode) -> bool {
+    status.is_server_error()
+        || matches!(
+            status,
+            StatusCode::REQUEST_TIMEOUT | StatusCode::TOO_MANY_REQUESTS
+        )
+}
+
 fn merge_available_models(
     upstream: proxy::BufferedResponse,
     extra: Vec<u8>,
@@ -523,9 +539,28 @@ fn merge_available_models(
     has_real_cursor_auth: bool,
 ) -> Result<Response<Body>> {
     if !upstream.status.is_success() {
+        if is_auth_rejection(upstream.status) {
+            catalog.forget_token(token);
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor AvailableModels upstream rejected credentials; evicted cached official catalog"
+            );
+            return if has_real_cursor_auth {
+                Ok(upstream.into_response())
+            } else {
+                Ok(local_response(extra))
+            };
+        }
+        if !is_transient_catalog_status(upstream.status) {
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor AvailableModels upstream returned non-transient error; passing through"
+            );
+            return Ok(upstream.into_response());
+        }
         tracing::warn!(
             status = %upstream.status,
-            "Cursor AvailableModels upstream rejected request"
+            "Cursor AvailableModels upstream transiently rejected request"
         );
         return fallback_available_models(catalog, token, byok_hashes, extra, has_real_cursor_auth);
     }
@@ -591,10 +626,38 @@ fn missing_catalog_error() -> Error {
     )
 }
 
-fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<Response<Body>> {
+fn merge_usable_models(
+    upstream: proxy::BufferedResponse,
+    extra: Vec<u8>,
+    catalog: &super::official_catalog::OfficialCatalog,
+    token: super::official_catalog::TokenKey,
+    has_real_cursor_auth: bool,
+) -> Result<Response<Body>> {
     if !upstream.status.is_success() {
-        tracing::warn!(status = %upstream.status, "Cursor model catalog upstream rejected request; using local catalog");
-        return Ok(local_response(extra));
+        if is_auth_rejection(upstream.status) {
+            catalog.forget_token(token);
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor GetUsableModels upstream rejected credentials; evicted cached official catalog"
+            );
+            return if has_real_cursor_auth {
+                Ok(upstream.into_response())
+            } else {
+                Ok(local_response(extra))
+            };
+        }
+        if !is_transient_catalog_status(upstream.status) {
+            tracing::warn!(
+                status = %upstream.status,
+                "Cursor GetUsableModels upstream returned non-transient error; passing through"
+            );
+            return Ok(upstream.into_response());
+        }
+        tracing::warn!(
+            status = %upstream.status,
+            "Cursor GetUsableModels upstream transiently rejected request"
+        );
+        return Ok(fallback_usable_models(catalog, token, extra));
     }
     let (framed, payload) = match unary_payload(&upstream.body) {
         Ok(value) => value,
@@ -606,8 +669,29 @@ fn merge_response(upstream: proxy::BufferedResponse, extra: Vec<u8>) -> Result<R
             return Ok(upstream.into_response());
         }
     };
+    if super::official_catalog::has_usable_models(&payload) {
+        catalog.remember_usable_models_payload(token, &payload);
+    }
     let body = append_catalog_bytes(framed, &payload, &extra);
     Ok(upstream.with_body(body))
+}
+
+fn fallback_usable_models(
+    catalog: &super::official_catalog::OfficialCatalog,
+    token: super::official_catalog::TokenKey,
+    local: Vec<u8>,
+) -> Response<Body> {
+    if let Some(official) = catalog.cached_usable_models_payload(token) {
+        tracing::warn!(
+            official_bytes = official.len(),
+            local_bytes = local.len(),
+            "serving cached official Cursor usable models merged with live BYOK models"
+        );
+        let merged = append_catalog_bytes(false, &official, &local);
+        return local_response(merged.to_vec());
+    }
+    tracing::warn!("Cursor GetUsableModels using local catalog");
+    local_response(local)
 }
 
 fn append_catalog_bytes(framed: bool, payload: &[u8], extra: &[u8]) -> Bytes {
@@ -1169,7 +1253,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_response_decompresses_gzip_upstream_and_appends_byok() {
+    async fn merge_usable_models_decompresses_gzip_upstream_and_appends_byok() {
+        let catalog = super::super::official_catalog::OfficialCatalog::new();
         let upstream_payload = UpstreamModelsStub {
             model_id: "official-model".into(),
         }
@@ -1180,7 +1265,7 @@ mod tests {
             body: gzip_connect_body(&upstream_payload),
         };
         let local = b"byok-tail".to_vec();
-        let response = merge_response(upstream, local).unwrap();
+        let response = merge_usable_models(upstream, local, &catalog, [1u8; 32], true).unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
@@ -1191,19 +1276,213 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn merge_response_fails_open_on_unknown_connect_flags() {
+    async fn merge_usable_models_fails_open_on_unknown_connect_flags() {
+        let catalog = super::super::official_catalog::OfficialCatalog::new();
         let upstream_body = Bytes::from(vec![0x04, 0, 0, 0, 2, 0x0a, 0x7b]);
         let upstream = proxy::BufferedResponse {
             status: StatusCode::OK,
             headers: Default::default(),
             body: upstream_body.clone(),
         };
-        let response = merge_response(upstream, vec![9, 8, 7]).unwrap();
+        let response =
+            merge_usable_models(upstream, vec![9, 8, 7], &catalog, [1u8; 32], true).unwrap();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
             .unwrap();
         assert_eq!(body, upstream_body);
+    }
+
+    #[tokio::test]
+    async fn usable_models_replays_persisted_official_catalog_on_5xx_and_evicts_on_401_or_403() {
+        assert!(!super::super::official_catalog::has_usable_models(
+            b"\x0a\x00"
+        ));
+
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let official_payload = UsableModelsAddition {
+            models: vec![agent::ModelDetails {
+                model_id: "claude-4-sonnet".into(),
+                display_name: "Claude 4 Sonnet".into(),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+
+        let first_run = super::super::official_catalog::OfficialCatalog::with_cache_path(Some(
+            cache_path.clone(),
+        ));
+        let ok_upstream = proxy::BufferedResponse {
+            status: StatusCode::OK,
+            headers: Default::default(),
+            body: Bytes::copy_from_slice(&official_payload),
+        };
+        merge_usable_models(
+            ok_upstream,
+            b"old-byok".to_vec(),
+            &first_run,
+            [1u8; 32],
+            true,
+        )
+        .unwrap();
+
+        let restarted = super::super::official_catalog::OfficialCatalog::with_cache_path(Some(
+            cache_path.clone(),
+        ));
+        // Transient 503 replays persisted official usable models merged with live BYOK models.
+        let transient = proxy::BufferedResponse {
+            status: StatusCode::SERVICE_UNAVAILABLE,
+            headers: Default::default(),
+            body: Bytes::new(),
+        };
+        let replayed =
+            merge_usable_models(transient, b"new-byok".to_vec(), &restarted, [1u8; 32], true)
+                .unwrap();
+        let replayed_body = axum::body::to_bytes(replayed.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        let mut expected = official_payload.clone();
+        expected.extend_from_slice(b"new-byok");
+        assert_eq!(replayed_body.as_ref(), expected.as_slice());
+
+        // Non-transient 400 passes through rather than masking protocol errors with cached 200.
+        let bad_req = proxy::BufferedResponse {
+            status: StatusCode::BAD_REQUEST,
+            headers: Default::default(),
+            body: Bytes::from_static(b"bad-req"),
+        };
+        let passed =
+            merge_usable_models(bad_req, b"local-only".to_vec(), &restarted, [1u8; 32], true)
+                .unwrap();
+        assert_eq!(passed.status(), StatusCode::BAD_REQUEST);
+
+        // Different account token does not receive another account's cached catalog.
+        let other = fallback_usable_models(&restarted, [2u8; 32], b"local-only".to_vec());
+        let other_body = axum::body::to_bytes(other.into_body(), usize::MAX)
+            .await
+            .unwrap();
+        assert_eq!(other_body.as_ref(), b"local-only");
+
+        // 401/403 passes through for real auth, serves local-only when unauthenticated,
+        // and evicts memory + disk cache so subsequent 503 cannot replay revoked models.
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            restarted.remember_usable_models_payload([1u8; 32], &official_payload);
+            let rejected = proxy::BufferedResponse {
+                status,
+                headers: Default::default(),
+                body: Bytes::from_static(b"auth-denied"),
+            };
+            let resp = merge_usable_models(
+                rejected,
+                b"local-only".to_vec(),
+                &restarted,
+                [1u8; 32],
+                true,
+            )
+            .unwrap();
+            assert_eq!(resp.status(), status);
+            assert!(restarted.cached_usable_models_payload([1u8; 32]).is_none());
+
+            let after_restart = super::super::official_catalog::OfficialCatalog::with_cache_path(
+                Some(cache_path.clone()),
+            );
+            assert!(after_restart
+                .cached_usable_models_payload([1u8; 32])
+                .is_none());
+
+            let unauth_rejected = proxy::BufferedResponse {
+                status,
+                headers: Default::default(),
+                body: Bytes::new(),
+            };
+            let local_resp = merge_usable_models(
+                unauth_rejected,
+                b"local-only".to_vec(),
+                &restarted,
+                [1u8; 32],
+                false,
+            )
+            .unwrap();
+            assert_eq!(local_resp.status(), StatusCode::OK);
+            let body = axum::body::to_bytes(local_resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"local-only");
+        }
+    }
+
+    #[tokio::test]
+    async fn available_models_evicts_cache_on_401_and_403_and_passes_through_400() {
+        let directory = tempfile::tempdir().unwrap();
+        let cache_path = directory
+            .path()
+            .join("cache")
+            .join("cursor-available-models.pb");
+        let catalog = super::super::official_catalog::OfficialCatalog::with_cache_path(Some(
+            cache_path.clone(),
+        ));
+        let official_payload = AvailableModelsAddition {
+            composer_model_config: None,
+            model_names: vec!["claude-4-sonnet".into()],
+            models: vec![AvailableModel {
+                name: "claude-4-sonnet".into(),
+                default_on: true,
+                supports_agent: Some(true),
+                ..Default::default()
+            }],
+        }
+        .encode_to_vec();
+        catalog.remember_available_models_payload([1u8; 32], &official_payload);
+
+        let bad_req = proxy::BufferedResponse {
+            status: StatusCode::BAD_REQUEST,
+            headers: Default::default(),
+            body: Bytes::from_static(b"bad-req"),
+        };
+        let passed = merge_available_models(
+            bad_req,
+            b"local-only".to_vec(),
+            &catalog,
+            [1u8; 32],
+            &Default::default(),
+            true,
+        )
+        .unwrap();
+        assert_eq!(passed.status(), StatusCode::BAD_REQUEST);
+
+        for status in [StatusCode::UNAUTHORIZED, StatusCode::FORBIDDEN] {
+            catalog.remember_available_models_payload([1u8; 32], &official_payload);
+            let rejected = proxy::BufferedResponse {
+                status,
+                headers: Default::default(),
+                body: Bytes::from_static(b"auth-denied"),
+            };
+            let resp = merge_available_models(
+                rejected,
+                b"local-only".to_vec(),
+                &catalog,
+                [1u8; 32],
+                &Default::default(),
+                true,
+            )
+            .unwrap();
+            assert_eq!(resp.status(), status);
+            let body = axum::body::to_bytes(resp.into_body(), usize::MAX)
+                .await
+                .unwrap();
+            assert_eq!(body.as_ref(), b"auth-denied");
+            assert!(catalog.cached_available_models_payload([1u8; 32]).is_none());
+            let after_restart = super::super::official_catalog::OfficialCatalog::with_cache_path(
+                Some(cache_path.clone()),
+            );
+            assert!(after_restart
+                .cached_available_models_payload([1u8; 32])
+                .is_none());
+        }
     }
 
     #[tokio::test]
@@ -1367,9 +1646,14 @@ mod tests {
             )
             .body(Body::from(b"request-body".to_vec()))
             .unwrap();
-        let usable_resp = usable_models(State(store.clone()), Extension(proxy.clone()), usable_req)
-            .await
-            .unwrap();
+        let usable_resp = usable_models(
+            State(store.clone()),
+            Extension(proxy.clone()),
+            Extension(super::super::official_catalog::OfficialCatalog::new()),
+            usable_req,
+        )
+        .await
+        .unwrap();
         let usable_body = axum::body::to_bytes(usable_resp.into_body(), 65536)
             .await
             .unwrap();

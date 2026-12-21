@@ -846,8 +846,32 @@ class CheckPublishedTests(ReleaseTestCase):
         self.stage_windows()
         release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
         self.oss.bucket().put_object("latest.json", json.dumps({"version": "1.2.4"}).encode("utf-8"))
-        with self.assertRaisesRegex(release.ReleaseError, "already has published artifact"):
+        with self.assertRaisesRegex(release.AlreadyPublishedError, "older than live version 1.2.4"):
             release.check_not_published("1.2.3", channel=self.oss.channel)
+
+    def test_blocks_version_when_only_installer_artifact_exists_on_oss(self):
+        self.oss.bucket().put_object("1.2.5/cursor-byok-1.2.5-macos-arm64.dmg", b"dmg")
+        with self.assertRaisesRegex(release.AlreadyPublishedError, "already has published artifact"):
+            release.check_not_published("1.2.5", channel=self.oss.channel)
+
+    def test_rejects_non_object_latest_json_with_release_error(self):
+        self.oss.bucket().put_object("latest.json", b"null")
+        with self.assertRaisesRegex(release.ReleaseError, "must be a JSON object"):
+            release.check_not_published("1.2.3", channel=self.oss.channel)
+
+    def test_publish_refuses_downgrade_unless_forced(self):
+        self.stage_macos()
+        self.stage_windows()
+        self.oss.bucket().put_object("latest.json", json.dumps({"version": "2.0.0"}).encode("utf-8"))
+        with self.assertRaisesRegex(release.ReleaseError, "refusing to downgrade"):
+            release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        release.publish(
+            self.stage,
+            force=True,
+            channel=self.oss.channel,
+            bucket=self.oss.bucket(),
+            key=self.key,
+        )
 
     def test_fails_closed_on_unexpected_http_error(self):
         def failing_open(req, timeout=30):
@@ -856,15 +880,18 @@ class CheckPublishedTests(ReleaseTestCase):
         with self.assertRaisesRegex(release.ReleaseError, "HTTP 503"):
             release.check_not_published("1.2.3", channel=self.oss.channel, open_url=failing_open)
 
-    def test_cli_check_published_exits_nonzero_when_published(self):
+    def test_cli_check_published_exits_2_when_published_and_1_on_error(self):
         self.stage_macos()
         self.stage_windows()
         release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
         stderr = io.StringIO()
         with mock.patch.object(release, "load_channel", return_value=self.oss.channel):
             with contextlib.redirect_stderr(stderr):
-                self.assertEqual(release.main(["check-published", "--version", "1.2.3"]), 1)
+                self.assertEqual(release.main(["check-published", "--version", "1.2.3"]), 2)
             self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 0)
+            self.oss.bucket().put_object("latest.json", b"[]")
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 1)
         self.assertIn("already published", stderr.getvalue())
 
 

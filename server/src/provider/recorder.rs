@@ -218,6 +218,106 @@ fn recorded_url(endpoint: &str) -> String {
         .unwrap_or_default()
 }
 
+/// Zero-allocation validator matching `serde_json::Value` parsing rules (number
+/// ranges, UTF-16 surrogate pairs, and recursion depth) without building a DOM tree.
+struct StrictJsonValue;
+
+struct StrictJsonKey;
+
+impl<'de> serde::Deserialize<'de> for StrictJsonKey {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct KeyVisitor;
+        impl serde::de::Visitor<'_> for KeyVisitor {
+            type Value = StrictJsonKey;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a JSON object key string")
+            }
+
+            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonKey)
+            }
+        }
+        deserializer.deserialize_str(KeyVisitor)
+    }
+}
+
+impl<'de> serde::Deserialize<'de> for StrictJsonValue {
+    fn deserialize<D>(deserializer: D) -> std::result::Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        struct ValueVisitor;
+        impl<'de> serde::de::Visitor<'de> for ValueVisitor {
+            type Value = StrictJsonValue;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("any valid JSON value")
+            }
+
+            fn visit_bool<E>(self, _v: bool) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_i64<E>(self, _v: i64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_u64<E>(self, _v: u64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_f64<E>(self, _v: f64) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_str<E>(self, _v: &str) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_unit<E>(self) -> std::result::Result<Self::Value, E> {
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_seq<A>(self, mut seq: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::SeqAccess<'de>,
+            {
+                while seq.next_element::<StrictJsonValue>()?.is_some() {}
+                Ok(StrictJsonValue)
+            }
+
+            fn visit_map<A>(self, mut map: A) -> std::result::Result<Self::Value, A::Error>
+            where
+                A: serde::de::MapAccess<'de>,
+            {
+                while map.next_key::<StrictJsonKey>()?.is_some() {
+                    map.next_value::<StrictJsonValue>()?;
+                }
+                Ok(StrictJsonValue)
+            }
+        }
+        deserializer.deserialize_any(ValueVisitor)
+    }
+}
+
+/// Validates and borrows already-serialized JSON request bodies without rebuilding
+/// a `serde_json::Value` tree; payloads rejected by `serde_json::Value` are encoded
+/// as a JSON string so `Store::llm_call_request` can always parse them back.
+fn recorded_request_body_json(body: &[u8]) -> Result<std::borrow::Cow<'_, str>> {
+    if let Ok(text) = std::str::from_utf8(body) {
+        if serde_json::from_str::<StrictJsonValue>(text).is_ok() {
+            return Ok(std::borrow::Cow::Borrowed(text));
+        }
+    }
+    Ok(std::borrow::Cow::Owned(serde_json::to_string(
+        &String::from_utf8_lossy(body),
+    )?))
+}
+
 impl CallRecorder {
     pub async fn start(store: Store, mut call: NewLlmCall) -> Result<Self> {
         let route = crate::calls::route(&call.call_id, call.selection_reason);
@@ -370,18 +470,23 @@ impl CallRecorder {
                         })
                     })
                     .collect::<serde_json::Map<_, _>>();
-                let body = serde_json::from_slice::<serde_json::Value>(body).unwrap_or_else(|_| {
-                    serde_json::Value::String(String::from_utf8_lossy(body).into_owned())
-                });
-                recorder
+                let body_json = recorded_request_body_json(body)?;
+                if let Err(error) = recorder
                     .inner
                     .store
                     .record_llm_request(
                         &attempt.call_id,
                         &serde_json::Value::Object(headers),
-                        &serde_json::to_string(&body)?,
+                        &body_json,
                     )
-                    .await?;
+                    .await
+                {
+                    tracing::warn!(
+                        call_id = %attempt.call_id,
+                        %error,
+                        "failed to record detailed LLM request body; continuing request"
+                    );
+                }
             }
         }
         let permission = match &recorder.model_access {
@@ -492,6 +597,7 @@ impl CallRecorder {
         if self.is_finished() {
             return Ok(());
         }
+        attempt.metrics.first_event_at_ms.get_or_insert_with(now_ms);
         let seq = attempt.next_chunk.fetch_add(1, Ordering::Relaxed);
         let schedule_flush = if attempt.chunks.chunks.is_empty() {
             attempt.chunks.generation = self
@@ -825,11 +931,11 @@ impl CallRecorder {
             .store
             .record_llm_call_metrics(&attempt.call_id, &metrics)
             .await;
-        if matches!(result, Err(crate::Error::Database(_)))
-            && self.inner.terminal.get().is_none()
-            && metrics.usage != attempt.metrics.usage
-        {
-            tracing::warn!("interim LLM usage write failed, will retry on update or completion");
+        if matches!(result, Err(crate::Error::Database(_))) && self.inner.terminal.get().is_none() {
+            tracing::warn!(
+                call_id = %attempt.call_id,
+                "interim LLM metrics write failed, will retry on update or completion"
+            );
             return Ok(attempt);
         }
         result?;
@@ -852,10 +958,35 @@ impl CallRecorder {
         if buffer.chunks.is_empty() {
             return Ok(());
         }
-        self.inner
+        if let Err(error) = self
+            .inner
             .store
             .record_llm_chunks(&attempt.call_id, &buffer.chunks)
-            .await?;
+            .await
+        {
+            if matches!(error, crate::Error::Database(_)) {
+                tracing::warn!(
+                    call_id = %attempt.call_id,
+                    %error,
+                    dropped_chunks = buffer.chunks.len(),
+                    dropped_bytes = buffer.bytes,
+                    "failed to persist LLM response chunks; dropping batch and keeping counters"
+                );
+                attempt.metrics.response_bytes_delta = attempt
+                    .metrics
+                    .response_bytes_delta
+                    .saturating_add(i64::try_from(buffer.bytes).unwrap_or(i64::MAX));
+                attempt.metrics.stream_event_count_delta = attempt
+                    .metrics
+                    .stream_event_count_delta
+                    .saturating_add(i64::try_from(buffer.chunks.len()).unwrap_or(i64::MAX));
+                buffer.chunks.clear();
+                buffer.bytes = 0;
+                buffer.first_chunk_at = None;
+                return Ok(());
+            }
+            return Err(error);
+        }
         buffer.chunks.clear();
         buffer.bytes = 0;
         buffer.first_chunk_at = None;
@@ -1383,6 +1514,108 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(summary(&store, "late-usage").await.output_tokens, Some(12));
+    }
+
+    #[test]
+    fn recorded_request_body_json_borrows_valid_json_and_encodes_raw_bytes() {
+        let json_bytes = br#"{"model":"gpt","escaped\nkey":"val\u0041","stream":true}"#;
+        let borrowed = recorded_request_body_json(json_bytes).unwrap();
+        assert!(matches!(borrowed, std::borrow::Cow::Borrowed(_)));
+        assert_eq!(borrowed.as_ref(), std::str::from_utf8(json_bytes).unwrap());
+
+        let deep = format!("{}{}", "[".repeat(130), "]".repeat(130));
+        for rejected in [
+            b"not-json".as_slice(),
+            b"1e400".as_slice(),
+            br#""\uD800""#.as_slice(),
+            deep.as_bytes(),
+        ] {
+            let encoded = recorded_request_body_json(rejected).unwrap();
+            assert!(matches!(encoded, std::borrow::Cow::Owned(_)));
+            // Every stored body_json must remain parseable by Store::llm_call_request.
+            assert!(serde_json::from_str::<serde_json::Value>(&encoded).is_ok());
+        }
+    }
+
+    #[tokio::test]
+    async fn auxiliary_request_headers_and_chunk_db_errors_do_not_abort_live_call() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+        let (_directory, store, initial) = started_call("init").await;
+        initial.completed(FinishReason::Stop).await.unwrap();
+        store.set_detailed_logging(true).await.unwrap();
+        let mut call = initial.inner.base_call.clone();
+        call.call_id = "degraded-telemetry".into();
+        let recorder = CallRecorder::start(store.clone(), call).await.unwrap();
+
+        for ddl in [
+            "CREATE TRIGGER fail_req BEFORE INSERT ON llm_call_requests
+             BEGIN SELECT RAISE(ABORT, 'injected request write failure'); END",
+            "CREATE TRIGGER fail_chunks BEFORE INSERT ON llm_call_response_chunks
+             BEGIN SELECT RAISE(ABORT, 'injected chunk write failure'); END",
+            "CREATE TRIGGER fail_interim_headers BEFORE UPDATE OF http_status ON llm_call_attempts
+             WHEN NEW.http_status IS NOT NULL
+             BEGIN SELECT RAISE(ABORT, 'injected headers write failure'); END",
+        ] {
+            sqlx::query(ddl).execute(store.pool()).await.unwrap();
+        }
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let mut buf = [0u8; 4096];
+            assert!(socket.read(&mut buf).await.unwrap() > 0);
+            socket
+                .write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n")
+                .await
+                .unwrap();
+        });
+
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let response = CallRecorder::send_request(
+            client
+                .post(format!("http://{address}"))
+                .json(&serde_json::json!({"model": "test"})),
+            Some(&recorder),
+        )
+        .await
+        .unwrap();
+        assert_eq!(response.status(), 200);
+        server.await.unwrap();
+
+        // Overflow chunk buffer while chunk inserts fail: stream stays alive and counters survive.
+        let chunk = vec![b'a'; MAX_BUFFERED_BYTES];
+        recorder.response_chunk(&chunk).await.unwrap();
+        recorder
+            .event(&ModelEvent::TextDelta("ok".into()))
+            .await
+            .unwrap();
+
+        // Recover metrics trigger before completion; salvaged byte/event counters land on finish.
+        sqlx::query("DROP TRIGGER fail_interim_headers")
+            .execute(store.pool())
+            .await
+            .unwrap();
+        recorder.completed(FinishReason::Stop).await.unwrap();
+
+        let finished = summary(&store, "degraded-telemetry").await;
+        assert_eq!(finished.status, "completed");
+        assert_eq!(finished.http_status, Some(200));
+        assert!(finished.first_event_at_ms.is_some());
+        assert_eq!(finished.response_bytes, chunk.len() as i64);
+        assert_eq!(finished.stream_event_count, 1);
+        assert!(store
+            .llm_call_request("degraded-telemetry")
+            .await
+            .unwrap()
+            .is_none());
+        assert!(store
+            .llm_call_chunks("degraded-telemetry")
+            .await
+            .unwrap()
+            .is_empty());
+        store.close().await;
     }
 }
 

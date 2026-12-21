@@ -116,7 +116,9 @@ impl Bucket {
 pub struct OfficialCatalog {
     buckets: Arc<Mutex<HashMap<TokenKey, Bucket>>>,
     cached_available_models: Arc<Mutex<Option<DisplayCatalog>>>,
+    cached_usable_models: Arc<Mutex<Option<DisplayCatalog>>>,
     cache_path: Option<PathBuf>,
+    usable_cache_path: Option<PathBuf>,
 }
 
 impl OfficialCatalog {
@@ -125,10 +127,77 @@ impl OfficialCatalog {
     }
 
     pub fn with_cache_path(cache_path: Option<PathBuf>) -> Self {
+        let usable_cache_path = cache_path
+            .as_ref()
+            .map(|path| path.with_file_name("cursor-usable-models.pb"));
         Self {
             buckets: Arc::new(Mutex::new(HashMap::new())),
             cached_available_models: Arc::new(Mutex::new(None)),
+            cached_usable_models: Arc::new(Mutex::new(None)),
             cache_path,
+            usable_cache_path,
+        }
+    }
+
+    /// Evicts cached official catalogs belonging to a token after an explicit
+    /// upstream auth rejection (401/403) so later transient errors cannot replay
+    /// subscription models for revoked credentials.
+    pub fn forget_token(&self, token: TokenKey) {
+        self.buckets.lock().remove(&token);
+        evict_cached_catalog(
+            &self.cached_available_models,
+            self.cache_path.as_deref(),
+            |snapshot| snapshot.matches_available(token),
+        );
+        evict_cached_catalog(
+            &self.cached_usable_models,
+            self.usable_cache_path.as_deref(),
+            |snapshot| snapshot.matches_usable(token),
+        );
+    }
+
+    /// Persists the last non-empty official `GetUsableModels` unary payload so
+    /// transient upstream failures can still merge live BYOK models onto the
+    /// official CLI/Agent catalog.
+    pub fn remember_usable_models_payload(&self, token: TokenKey, payload: &[u8]) {
+        let Some(snapshot) = DisplayCatalog::capture_usable(token, payload) else {
+            return;
+        };
+        *self.cached_usable_models.lock() = Some(snapshot.clone());
+        let Some(path) = &self.usable_cache_path else {
+            return;
+        };
+        if let Err(error) = write_catalog(path, &snapshot.encode_to_vec()) {
+            tracing::warn!(
+                %error,
+                path = %path.display(),
+                "failed to persist the official Cursor GetUsableModels catalog"
+            );
+        }
+    }
+
+    pub fn cached_usable_models_payload(&self, token: TokenKey) -> Option<Bytes> {
+        let mut cached = self.cached_usable_models.lock();
+        if let Some(snapshot) = cached.as_ref() {
+            return snapshot.usable_payload_for(token);
+        }
+        let path = self.usable_cache_path.as_ref()?;
+        match read_catalog(path) {
+            Ok(Some(body)) => {
+                let snapshot = DisplayCatalog::decode(body).ok()?;
+                let payload = snapshot.usable_payload_for(token)?;
+                *cached = Some(snapshot);
+                Some(payload)
+            }
+            Ok(None) => None,
+            Err(error) => {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to read the persisted official Cursor GetUsableModels catalog"
+                );
+                None
+            }
         }
     }
 
@@ -432,12 +501,61 @@ struct FeatureModelConfigView {
     best_of_n_default_models: Vec<String>,
 }
 
+#[derive(Clone, PartialEq, Message)]
+struct UsableModelsView {
+    #[prost(message, repeated, tag = "1")]
+    models: Vec<UsableModelView>,
+}
+
+#[derive(Clone, PartialEq, Message)]
+struct UsableModelView {
+    #[prost(string, tag = "1")]
+    model_id: String,
+}
+
 fn decode_available_models(payload: &[u8]) -> Result<AvailableModelsView> {
     AvailableModelsView::decode(payload).map_err(Error::from)
 }
 
 pub fn has_official_models(payload: &[u8]) -> bool {
     decode_available_models(payload).is_ok_and(|view| !view.models.is_empty())
+}
+
+pub fn has_usable_models(payload: &[u8]) -> bool {
+    UsableModelsView::decode(payload)
+        .is_ok_and(|view| view.models.iter().any(|model| !model.model_id.is_empty()))
+}
+
+fn evict_cached_catalog(
+    slot: &Mutex<Option<DisplayCatalog>>,
+    path: Option<&Path>,
+    matches: impl Fn(&DisplayCatalog) -> bool,
+) {
+    let mut cached = slot.lock();
+    let memory_matched = cached.as_ref().is_some_and(&matches);
+    if memory_matched {
+        *cached = None;
+    }
+    let Some(path) = path else {
+        return;
+    };
+    let disk_matched = memory_matched
+        || read_catalog(path)
+            .ok()
+            .flatten()
+            .and_then(|body| DisplayCatalog::decode(body).ok())
+            .is_some_and(|snapshot| matches(&snapshot));
+    if disk_matched {
+        if let Err(error) = std::fs::remove_file(path) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!(
+                    %error,
+                    path = %path.display(),
+                    "failed to remove revoked Cursor catalog cache"
+                );
+            }
+        }
+    }
 }
 
 fn read_catalog(path: &Path) -> std::io::Result<Option<Bytes>> {

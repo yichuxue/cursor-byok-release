@@ -13,10 +13,13 @@ use sha2::{Digest, Sha256};
 use crate::{api::cursor::proxy, Error, Result};
 
 pub const BOOTSTRAP_STATSIG_PATH: &str = "/aiserver.v1.AnalyticsService/BootstrapStatsig";
-const AGENT_GATES: [(&str, bool); 3] = [
+const AGENT_GATES: [(&str, bool); 4] = [
     ("nal_agent_retries", true),
     ("agent_host_local_loop", true),
     ("subagent_support_interrupt", true),
+    // Prevent Cursor 3.34+ from upgrading AgentService/Run to wss://api2.cursor.sh/agent/v1/run,
+    // which would bypass HTTP-level routing when HTTP/2 is disabled.
+    ("nal_websocket_client", false),
 ];
 
 #[derive(Clone, PartialEq, Message)]
@@ -134,7 +137,9 @@ fn configure_agent_gates(config: &mut Value) -> Result<()> {
 fn statsig_key(config: &Value, name: &str) -> String {
     match config.get("hash_used").and_then(Value::as_str) {
         Some("djb2") => djb2(name),
-        Some("sha256") => STANDARD.encode(Sha256::digest(name.as_bytes())),
+        Some("none") => name.to_owned(),
+        // Statsig initialize payloads default to sha256 when `hash_used` is omitted.
+        Some("sha256") | None => STANDARD.encode(Sha256::digest(name.as_bytes())),
         _ => name.to_owned(),
     }
 }
@@ -221,6 +226,10 @@ mod tests {
             plain["feature_gates"]["subagent_support_interrupt"]["value"],
             true
         );
+        assert_eq!(
+            plain["feature_gates"]["nal_websocket_client"]["value"],
+            false
+        );
 
         let mut hashed = json!({
             "hash_used": "djb2",
@@ -240,6 +249,28 @@ mod tests {
         assert_eq!(
             hashed["feature_gates"][&djb2("agent_host_local_loop")]["value"],
             true
+        );
+        assert_eq!(
+            hashed["feature_gates"][&djb2("nal_websocket_client")]["value"],
+            false
+        );
+        assert_eq!(
+            hashed["feature_gates"]["nal_websocket_client"]["value"],
+            false
+        );
+
+        let mut default_sha256 = json!({
+            "feature_gates": {}
+        });
+        configure_agent_gates(&mut default_sha256).unwrap();
+        let sha256_ws_key = STANDARD.encode(Sha256::digest(b"nal_websocket_client"));
+        assert_eq!(
+            default_sha256["feature_gates"][&sha256_ws_key]["value"],
+            false
+        );
+        assert_eq!(
+            default_sha256["feature_gates"]["nal_websocket_client"]["value"],
+            false
         );
     }
 

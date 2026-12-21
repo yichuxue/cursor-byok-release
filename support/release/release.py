@@ -62,6 +62,11 @@ ARTIFACT_SUFFIXES = {
     "macos-x86_64": "-macos-x86_64.app.tar.gz",
     "windows-x86_64": "-windows-amd64.zip",
 }
+INSTALLER_SUFFIXES = (
+    "-macos-arm64.dmg",
+    "-macos-x64.dmg",
+    "-windows-x64-setup.exe",
+)
 # The Windows app replaces its own executable with the one in this archive.
 WINDOWS_PAYLOAD = ("cursor-byok-desktop.exe", "LICENSE", "THIRD-PARTY-LICENSES.md")
 # Manifests sit at fixed keys and change with every release. Versioned artifacts
@@ -73,6 +78,15 @@ VERSION_PATTERN = re.compile(r"^\d+\.\d+\.\d+$")
 
 class ReleaseError(Exception):
     """A release cannot proceed; the message tells the maintainer what to do."""
+
+
+class AlreadyPublishedError(ReleaseError):
+    """The target version is already published (or older than the live channel version)."""
+
+
+def _parse_semver(version: str) -> tuple[int, int, int]:
+    major, minor, patch = version.split(".")
+    return int(major), int(minor), int(patch)
 
 
 @dataclass(frozen=True)
@@ -1168,13 +1182,25 @@ def check_not_published(
             payload = json.loads(body)
         except ValueError as error:
             raise ReleaseError(f"{manifest_url} is not valid JSON: {error}") from error
-        if payload.get("version") == version:
-            raise ReleaseError(
+        if not isinstance(payload, dict):
+            raise ReleaseError(f"{manifest_url} must be a JSON object")
+        live_version = payload.get("version")
+        if live_version == version:
+            raise AlreadyPublishedError(
                 f"version {version} is already published at {manifest_url}; "
                 "bump the version or re-run with force_publish=true"
             )
+        if (
+            isinstance(live_version, str)
+            and VERSION_PATTERN.fullmatch(live_version)
+            and _parse_semver(live_version) > _parse_semver(version)
+        ):
+            raise AlreadyPublishedError(
+                f"version {version} is older than live version {live_version} at {manifest_url}; "
+                "bump the version or re-run with force_publish=true"
+            )
 
-    for suffix in ARTIFACT_SUFFIXES.values():
+    for suffix in (*ARTIFACT_SUFFIXES.values(), *INSTALLER_SUFFIXES):
         url = f"{channel.base_url}/{version}/cursor-byok-{version}{suffix}"
         request = urllib.request.Request(url, method="HEAD")
         try:
@@ -1186,7 +1212,7 @@ def check_not_published(
             raise ReleaseError(f"cannot check {url} (HTTP {error.code})") from error
         except OSError as error:
             raise ReleaseError(f"cannot reach {url}: {error}") from error
-        raise ReleaseError(
+        raise AlreadyPublishedError(
             f"version {version} already has published artifact {url}; "
             "bump the version or re-run with force_publish=true"
         )
@@ -1211,6 +1237,21 @@ def publish(
     uploads = plan_uploads(stage, version, channel.base_url)
     bucket = bucket or open_bucket(channel)
     try:
+        if not force and bucket.object_exists(MANIFEST):
+            try:
+                live_manifest = json.loads(bucket.get_object(MANIFEST).read())
+            except ValueError:
+                live_manifest = None
+            live_version = live_manifest.get("version") if isinstance(live_manifest, dict) else None
+            if (
+                isinstance(live_version, str)
+                and VERSION_PATTERN.fullmatch(live_version)
+                and _parse_semver(live_version) > _parse_semver(version)
+            ):
+                raise ReleaseError(
+                    f"{channel.bucket} already serves newer version {live_version} > {version}; "
+                    f"refusing to downgrade {MANIFEST} without --force"
+                )
         unchanged, conflicts = [], []
         for upload in uploads:
             if upload.key in MANIFEST_FILES or not bucket.object_exists(upload.key):
@@ -1330,6 +1371,9 @@ def main(argv=None) -> int:
                 print(f"{item.cache_control:<42} {item.key}")
         elif args.command == "publish":
             publish(args.dir, force=args.force, key=args.key.expanduser())
+    except AlreadyPublishedError as error:
+        print(f"error: {error}", file=sys.stderr)
+        return 2
     except ReleaseError as error:
         print(f"error: {error}", file=sys.stderr)
         return 1

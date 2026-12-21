@@ -169,6 +169,15 @@ impl CursorRelay {
             .expect("static proxy response")
     }
 
+    fn upgrade_required() -> Response<Body> {
+        Response::builder()
+            .status(StatusCode::UPGRADE_REQUIRED)
+            .header(header::CONNECTION, HeaderValue::from_static("close"))
+            .header(header::UPGRADE, HeaderValue::from_static("HTTP/1.1"))
+            .body(Body::empty())
+            .expect("static 426 response")
+    }
+
     async fn handle_connect_tunnel(
         &self,
         mut request: Request<Body>,
@@ -324,6 +333,14 @@ impl HttpHandler for CursorRelay {
             return Self::rejected(StatusCode::BAD_GATEWAY).into();
         }
 
+        if is_cursor_host(host) && is_agent_websocket_upgrade(&original, request.headers()) {
+            tracing::info!(
+                path = AGENT_RUN_WEBSOCKET_PATH,
+                "refusing Cursor Agent WebSocket upgrade with 426 so client falls back to HTTP"
+            );
+            return Self::upgrade_required().into();
+        }
+
         if request.headers().contains_key(header::UPGRADE) {
             return request.into();
         }
@@ -445,6 +462,26 @@ fn remove_hop_by_hop_headers(headers: &mut HeaderMap) {
     headers.remove("keep-alive");
 }
 
+const AGENT_RUN_WEBSOCKET_PATH: &str = "/agent/v1/run";
+
+fn is_agent_websocket_upgrade(uri: &Uri, headers: &HeaderMap) -> bool {
+    uri.path() == AGENT_RUN_WEBSOCKET_PATH && is_websocket_upgrade(headers)
+}
+
+fn has_header_token(headers: &HeaderMap, name: header::HeaderName, expected: &str) -> bool {
+    headers
+        .get_all(name)
+        .iter()
+        .filter_map(|value| value.to_str().ok())
+        .flat_map(|value| value.split(','))
+        .any(|token| token.trim().eq_ignore_ascii_case(expected))
+}
+
+fn is_websocket_upgrade(headers: &HeaderMap) -> bool {
+    has_header_token(headers, header::UPGRADE, "websocket")
+        && has_header_token(headers, header::CONNECTION, "upgrade")
+}
+
 pub fn is_cursor_host(host: &str) -> bool {
     let host = host.trim_end_matches('.').to_ascii_lowercase();
     matches!(host.as_str(), "api2.cursor.sh" | "api3.cursor.sh") || host.ends_with(".cursor.sh")
@@ -542,6 +579,37 @@ mod tests {
                 "dead route {dead} must not be trapped locally"
             );
         }
+    }
+
+    #[test]
+    fn agent_websocket_upgrade_detection_matches_only_agent_run_ws() {
+        let mut ws_headers = HeaderMap::new();
+        ws_headers.insert(header::UPGRADE, HeaderValue::from_static("WebSocket"));
+        ws_headers.insert(
+            header::CONNECTION,
+            HeaderValue::from_static("keep-alive, Upgrade"),
+        );
+
+        let agent_uri: Uri = "https://api2.cursor.sh/agent/v1/run".parse().unwrap();
+        assert!(is_agent_websocket_upgrade(&agent_uri, &ws_headers));
+
+        // Multi-line Connection headers and comma-separated Upgrade tokens (RFC 9110 §5.3).
+        let mut split_headers = HeaderMap::new();
+        split_headers.append(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        split_headers.append(header::CONNECTION, HeaderValue::from_static("Upgrade"));
+        split_headers.append(header::UPGRADE, HeaderValue::from_static("h2c, websocket"));
+        assert!(is_agent_websocket_upgrade(&agent_uri, &split_headers));
+
+        let other_uri: Uri = "https://api2.cursor.sh/other/ws".parse().unwrap();
+        assert!(!is_agent_websocket_upgrade(&other_uri, &ws_headers));
+
+        let mut plain_headers = HeaderMap::new();
+        plain_headers.insert(header::CONNECTION, HeaderValue::from_static("keep-alive"));
+        assert!(!is_agent_websocket_upgrade(&agent_uri, &plain_headers));
+
+        let response = CursorRelay::upgrade_required();
+        assert_eq!(response.status(), StatusCode::UPGRADE_REQUIRED);
+        assert_eq!(response.headers().get(header::UPGRADE).unwrap(), "HTTP/1.1");
     }
 
     #[tokio::test]
