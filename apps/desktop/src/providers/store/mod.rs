@@ -511,6 +511,8 @@ pub(super) struct ResolvedTestTarget {
     pub base_url: String,
     pub protocol: ProtocolKind,
     pub upstream_model_id: String,
+    pub display_name: String,
+    pub price: Option<ModelPrice>,
     pub secret: String,
 }
 
@@ -520,6 +522,8 @@ impl fmt::Debug for ResolvedTestTarget {
             .field("base_url", &self.base_url)
             .field("protocol", &self.protocol)
             .field("upstream_model_id", &self.upstream_model_id)
+            .field("display_name", &self.display_name)
+            .field("price", &self.price)
             .field("secret", &"[REDACTED]")
             .finish()
     }
@@ -791,6 +795,8 @@ impl Store {
             base_url: provider.base_url.clone(),
             protocol: model.protocol.unwrap_or(provider.protocol),
             upstream_model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            price: model.price.clone(),
             secret: key.secret.clone(),
         })
     }

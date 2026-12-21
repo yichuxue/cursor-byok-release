@@ -384,6 +384,13 @@ export function CallDetails(props: { call: CallRow }) {
     <>
       <Text role="header" class="text-[13px] font-semibold text-foreground">{t("log.sendState")}</Text>
       <Text testID="call-send-phase" class="text-[13px] text-foreground">{phase()}</Text>
+      <If when={props.call.errorMessage?.trim()}>
+        {message => (
+          <View selectable testID="call-error-message" class="rounded-lg border border-destructive/30 bg-destructive/5 px-2.5 py-2">
+            <Text class="text-xs text-destructive">{message()}</Text>
+          </View>
+        )}
+      </If>
       <If when={retryAdvice(props.call)}>
         {advice => <Text testID="call-send-caution" accessibilityLabel={advice()} class="text-xs text-muted-foreground">{advice()}</Text>}
       </If>
@@ -393,7 +400,9 @@ export function CallDetails(props: { call: CallRow }) {
           {t("usage.cost")} · {callCost(props.call.estimatedCostUsd)}
         </Text>
         <Text class="text-xs text-muted-foreground">
-          {props.call.estimatedCostUsd < 0 ? t("log.unpriced") : t("log.callPrice")}
+          {props.call.route === "cursor_official"
+            ? t("log.officialCost")
+            : props.call.estimatedCostUsd < 0 ? t("log.unpriced") : t("log.callPrice")}
         </Text>
       </View>
     </>

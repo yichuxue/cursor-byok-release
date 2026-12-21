@@ -1,4 +1,5 @@
 import type {
+  AgentsWindowPatchState,
   AskQuestionSettings,
   BackupExportRequest,
   BackupExportResult,
@@ -47,6 +48,7 @@ import type {
   RemoteSshHost,
   RemoteSshRemoveResult,
   Snapshot,
+  TakeoverDiagnostic,
   Usage,
 } from "../shell/GatewayTypes";
 import type { UpdaterDriver } from "../shell/Updater";
@@ -406,6 +408,11 @@ host.on("setRemoteSshHosts", ({ hosts, listError }: { hosts?: RemoteSshHost[]; l
   if (listError !== undefined) nextRemoteSshListError = listError;
 });
 
+host.on("setDiagnoseTakeoverError", (reason?: string | null) => {
+  if (reason) void Storage.setItem("fixture.diagnoseTakeoverError", reason);
+  else void Storage.removeItem("fixture.diagnoseTakeoverError");
+});
+
 host.on("testInProgress", (busy: boolean) => { testInProgress = busy; });
 
 host.on("measureSearchHint", ({ mode, text }: { mode: string; text: string }) => {
@@ -462,6 +469,9 @@ function currentCursorProxy(): CursorProxyState {
     settingsApplied: active,
     proxyUrl: active ? proxyUrl : null,
     caInstallCommand: caState === "ready" ? null : caInstallCommand,
+    observedRequests: cursor.editorInferenceObserved ? 3 : 0,
+    lastObservedAtMs: cursor.editorInferenceObserved ? Date.now() - 5_000 : null,
+    lastObservedPath: cursor.editorInferenceObserved ? "/aiserver.v1.InferenceService/RunInferenceSSE" : null,
   };
 }
 
@@ -589,6 +599,9 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
       caInstallCommand: caState === "ready" ? null : caInstallCommand,
       agentsWindow: { ...agentsWindowState, targetPaths: [...agentsWindowState.targetPaths] },
       grokCli: { ...grokCliState, settings: { ...grokCliState.settings } },
+      observedRequests: cursor.editorInferenceObserved ? 3 : 0,
+      lastObservedAtMs: cursor.editorInferenceObserved ? Date.now() - 5_000 : null,
+      lastObservedPath: cursor.editorInferenceObserved ? "/aiserver.v1.InferenceService/RunInferenceSSE" : null,
     };
   }
 
@@ -903,6 +916,33 @@ const gateway: DesktopGateway = {
     caState = "untrusted";
     caInstallCommand = defaultCaCommand;
     notify();
+  },
+  async diagnoseTakeover(): Promise<TakeoverDiagnostic> {
+    await failOnce("diagnoseTakeover");
+    const active = cursor.cursorEnabled && caState === "ready";
+    const configuredAgentsState = await Storage.getItem("fixture.diagnoseAgentsWindowState");
+    const agentsWindowState: AgentsWindowPatchState =
+      configuredAgentsState === "notFound"
+      || configuredAgentsState === "disabled"
+      || configuredAgentsState === "enabled"
+      || configuredAgentsState === "outdated"
+      || configuredAgentsState === "unreadable"
+        ? configuredAgentsState
+        : "disabled";
+    return {
+      proxyRunning: active,
+      proxyUrl: active ? proxyUrl : null,
+      settingsApplied: active,
+      caState,
+      backendAttached: true,
+      proxyRoundtripOk: active,
+      proxyRoundtripMs: active ? 4 : null,
+      proxyRoundtripError: active ? null : "Local proxy is not running",
+      observedRequests: cursor.editorInferenceObserved ? 3 : 0,
+      lastObservedAtMs: cursor.editorInferenceObserved ? Date.now() - 5_000 : null,
+      lastObservedPath: cursor.editorInferenceObserved ? "/aiserver.v1.InferenceService/RunInferenceSSE" : null,
+      agentsWindowState,
+    };
   },
   async callPage(query: CallQuery): Promise<CallPage> {
     if (logFailed) {

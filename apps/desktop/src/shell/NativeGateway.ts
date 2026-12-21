@@ -241,6 +241,9 @@ function buildProviderIndex(snapshot: ProvidersSnapshot): ProviderIndex {
 }
 
 function deriveRoute(record: CallRecord): string {
+  if (record.providerType === "cursor" || record.runId === "cursor-official" || record.callId.startsWith("cursor:")) {
+    return "cursor_official";
+  }
   if (record.callId.startsWith("auto-review-") || record.runId.startsWith("auto-review")) {
     return "agent_review";
   }
@@ -303,6 +306,7 @@ function computeFreshInputTokens(record: CallRecord, protocol: string): number |
 }
 
 function mapCallRecordToRow(record: CallRecord, index: ProviderIndex): CallRow {
+  const route = deriveRoute(record);
   const entry = record.modelHash ? index.byModelHash.get(record.modelHash) : undefined;
   const provider = entry?.provider ?? index.byProviderId.get(providerIdFromCustomUrl(record.providerUrl) ?? "");
   const model = entry?.model;
@@ -323,12 +327,13 @@ function mapCallRecordToRow(record: CallRecord, index: ProviderIndex): CallRow {
     protocol,
     selectionReason: null,
     reasoningEffort: record.reasoningEffort ?? null,
-    fast: record.fast,
+    fast: route === "cursor_official" ? null : record.fast,
     contextWindowTokens: model?.contextWindow ?? null,
     ttftMs: record.ttftMs ?? null,
     httpStatus: record.httpStatus ?? null,
     status: record.status,
     sendState: deriveSendState(record),
+    errorMessage: record.errorMessage ?? null,
     createdMs: record.createdAtMs,
     durationMs: record.durationMs != null && record.durationMs >= 0 ? record.durationMs : -1,
     inputTokens: record.inputTokens != null && record.inputTokens >= 0 ? record.inputTokens : -1,
@@ -342,7 +347,7 @@ function mapCallRecordToRow(record: CallRecord, index: ProviderIndex): CallRow {
     cacheReadPerMillion: price ? price.cacheRead : null,
     cacheWritePerMillion: price ? price.cacheWrite : null,
     estimatedCostUsd,
-    route: deriveRoute(record),
+    route,
     conversationId: record.conversationId,
   };
 }
@@ -596,6 +601,10 @@ export function createNativeGateway(): DesktopGateway {
   let lastCallSignature: string | null = null;
   let lastHarnessSignature: string | null = null;
   let lastCaState: string | null = null;
+  let lastCursorEnabled = false;
+  let lastProxyUrl: string | null = null;
+  let lastSettingsApplied = false;
+  let lastObservedRequests = 0;
   let lastCursorAppState: string | null = null;
 
   const discoveredCache = new Map<string, FetchedModelView>();
@@ -603,8 +612,28 @@ export function createNativeGateway(): DesktopGateway {
   const activeOverviews = new Map<string, () => void>();
   let exportCancelled = false;
 
-  function harnessSignature(status: { integration: string; ca: string; proxyUrl?: string | null; settingsApplied: boolean }): string {
-    return `${status.integration}|${normalizeCaState(status.ca)}|${status.proxyUrl ?? ""}|${status.settingsApplied}`;
+  function harnessSignature(status: {
+    integration: string;
+    ca: string;
+    proxyUrl?: string | null;
+    settingsApplied: boolean;
+    observedRequests: number;
+  }): string {
+    return `${status.integration}|${normalizeCaState(status.ca)}|${status.proxyUrl ?? ""}|${status.settingsApplied}|${status.observedRequests}`;
+  }
+
+  function recordHarnessPollState(status: {
+    integration: string;
+    ca: string;
+    proxyUrl?: string | null;
+    settingsApplied: boolean;
+    observedRequests: number;
+  }) {
+    lastCaState = normalizeCaState(status.ca);
+    lastCursorEnabled = status.integration === "enabled" || status.integration === "degraded";
+    lastProxyUrl = status.proxyUrl ?? null;
+    lastSettingsApplied = status.settingsApplied;
+    lastObservedRequests = status.observedRequests;
   }
 
   function notifyChange() {
@@ -633,7 +662,7 @@ export function createNativeGateway(): DesktopGateway {
     if (polling || listeners.size === 0) return;
     polling = true;
     try {
-      const shouldPollHarness = lastCaState !== "ready";
+      const shouldPollHarness = lastCaState !== "ready" || (lastCursorEnabled && lastObservedRequests === 0);
       const [appState, callsSnap, harnessSnap] = await Promise.all([
         Harness.cursorAppState().catch(() => "unknown"),
         getCalls().snapshot().catch(() => null),
@@ -652,7 +681,7 @@ export function createNativeGateway(): DesktopGateway {
         }
       }
       if (harnessSnap) {
-        lastCaState = normalizeCaState(harnessSnap.ca);
+        recordHarnessPollState(harnessSnap);
         const hSig = harnessSignature(harnessSnap);
         if (lastHarnessSignature !== null && hSig !== lastHarnessSignature) {
           lastHarnessSignature = hSig;
@@ -814,7 +843,7 @@ export function createNativeGateway(): DesktopGateway {
         getCalls().snapshot(),
       ]);
       lastCallSignature = callSnapshotSignature(callsSnap);
-      lastCaState = normalizeCaState(harnessState.ca);
+      recordHarnessPollState(harnessState);
       lastHarnessSignature = harnessSignature(harnessState);
     },
 
@@ -839,7 +868,7 @@ export function createNativeGateway(): DesktopGateway {
         getCalls().snapshot(),
       ]);
       lastCallSignature = callSnapshotSignature(callsSnap);
-      lastCaState = normalizeCaState(harnessState.ca);
+      recordHarnessPollState(harnessState);
       lastHarnessSignature = harnessSignature(harnessState);
 
       const visibleProviders = providersSnap.providers.filter(
@@ -927,7 +956,7 @@ export function createNativeGateway(): DesktopGateway {
 
       return {
         cursorEnabled,
-        editorInferenceObserved: callCount > 0 || harnessState.settingsApplied,
+        editorInferenceObserved: harnessState.observedRequests > 0,
         editorUnsupportedMode: false,
         defaultContextWindow: modelsState.defaultContext,
         cursorProxy: {
@@ -935,6 +964,9 @@ export function createNativeGateway(): DesktopGateway {
           settingsApplied: harnessState.settingsApplied,
           proxyUrl: harnessState.proxyUrl ?? null,
           caInstallCommand: harnessState.caInstallCommand ?? null,
+          observedRequests: harnessState.observedRequests,
+          lastObservedAtMs: harnessState.lastObservedAtMs ?? null,
+          lastObservedPath: harnessState.lastObservedPath ?? null,
         },
         channels,
         models,
@@ -957,6 +989,34 @@ export function createNativeGateway(): DesktopGateway {
     async initializeCa() {
       await getHarness().initializeCa();
       notifyChange();
+    },
+
+    async diagnoseTakeover() {
+      const diag = await getHarness().diagnose();
+      const caState = normalizeCaState(diag.caState);
+      const proxyUrl = diag.proxyUrl ?? null;
+      if (
+        caState !== lastCaState
+        || proxyUrl !== lastProxyUrl
+        || diag.settingsApplied !== lastSettingsApplied
+        || diag.observedRequests !== lastObservedRequests
+      ) {
+        notifyChange();
+      }
+      return {
+        proxyRunning: diag.proxyRunning,
+        proxyUrl,
+        settingsApplied: diag.settingsApplied,
+        caState,
+        backendAttached: diag.backendAttached,
+        proxyRoundtripOk: diag.proxyRoundtripOk,
+        proxyRoundtripMs: diag.proxyRoundtripMs ?? null,
+        proxyRoundtripError: diag.proxyRoundtripError ?? null,
+        observedRequests: diag.observedRequests,
+        lastObservedAtMs: diag.lastObservedAtMs ?? null,
+        lastObservedPath: diag.lastObservedPath ?? null,
+        agentsWindowState: diag.agentsWindowState,
+      };
     },
 
     async setCursorEnabled(enabled) {
@@ -1333,15 +1393,16 @@ export function createNativeGateway(): DesktopGateway {
       try {
         const probePromise = getProviders().testModel(providerId, modelId).then(
           (det): ModelTestReceipt => {
+            notifyChange();
             if (cancelled) return cancelledReceipt;
             return {
-              callId: "",
+              callId: det.callId ?? "",
               status: det.ok ? "ok" : "failed",
               issue: null,
               detail: det.ok ? null : formatProbeDetail(det.status, det.error),
               metrics: {
                 durationMs: det.ms,
-                firstValidResponseMs: null,
+                firstValidResponseMs: det.ok ? det.ms : null,
                 outputTokens: "0",
                 tokensEstimated: false,
                 tokensPerSecond: null,
@@ -1349,6 +1410,7 @@ export function createNativeGateway(): DesktopGateway {
             };
           },
           (error): ModelTestReceipt => {
+            notifyChange();
             if (cancelled) return cancelledReceipt;
             if (credentialIssue(error)) throw error;
             const detail = extractErrorMessage(error instanceof Error ? error.message : String(error ?? ""));
@@ -1409,23 +1471,27 @@ export function createNativeGateway(): DesktopGateway {
         const providerIndex = buildProviderIndex(providersSnap);
         const modelSet = modelIds.length > 0 ? new Set(modelIds) : null;
 
-        const scopedCalls = callsSnap.calls.filter(
-          call => !modelSet || (call.modelHash != null && modelSet.has(call.modelHash)),
-        );
+        const scopedCalls = callsSnap.calls.filter(call => {
+          const route = deriveRoute(call);
+          return (
+            route !== "model_test"
+            && route !== "cursor_official"
+            && (!modelSet || (call.modelHash != null && modelSet.has(call.modelHash)))
+          );
+        });
         const inRangeEntries: { record: CallRecord; row: CallRow }[] = [];
-        let running = 0;
-        let cancelled = 0;
         for (const record of scopedCalls) {
           if (record.createdAtMs < start || record.createdAtMs >= end) continue;
-          if (record.status === "running") running++;
-          else if (record.status === "cancelled") cancelled++;
           inRangeEntries.push({ record, row: mapCallRecordToRow(record, providerIndex) });
         }
         const inRangeRows = inRangeEntries.map(entry => entry.row);
 
         const metrics = rangeOverview.metrics;
         const successful = metrics.successfulCalls;
-        const failed = Math.max(0, metrics.failedCalls - cancelled);
+        const failed = metrics.failedCalls;
+        const cancelled = metrics.cancelledCalls;
+        const interrupted = metrics.interruptedCalls;
+        const running = metrics.runningCalls;
         const requests = metrics.llmCalls + running;
 
         let measuredCalls = 0;
@@ -1602,7 +1668,7 @@ export function createNativeGateway(): DesktopGateway {
           successful,
           failed,
           cancelled,
-          interrupted: 0,
+          interrupted,
           running,
           totalTokens: metrics.tokenUsage,
           unknownTotalCalls,

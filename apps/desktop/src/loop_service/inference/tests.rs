@@ -780,7 +780,7 @@ async fn a_run_ready_frame_names_the_plugin_id_the_run_serves() {
 }
 
 #[tokio::test]
-async fn official_models_do_not_create_call_records() {
+async fn official_models_create_cursor_official_call_records_excluded_from_overview() {
     let root = tempfile::tempdir().unwrap();
     let store = CallStore::at(root.path().join("calls.db"));
     let service = InferenceService::new(
@@ -808,8 +808,26 @@ async fn official_models_do_not_create_call_records() {
         .unwrap();
     assert!(matches!(route, InferenceRoute::Upstream));
     let snapshot = store.snapshot(200).await;
-    assert_eq!(snapshot.calls, Vec::<crate::calls::LlmCallSummary>::new());
-    assert_eq!(snapshot.storage.call_count, 0);
+    assert_eq!(snapshot.calls.len(), 1);
+    assert!(
+        snapshot.calls[0]
+            .call_id
+            .starts_with("cursor:official-run:"),
+        "expected unique cursor call_id for official-run, got {}",
+        snapshot.calls[0].call_id
+    );
+    assert_eq!(snapshot.calls[0].run_id, "cursor-official");
+    assert_eq!(snapshot.calls[0].provider_type, "cursor");
+    assert_eq!(snapshot.calls[0].model_id, "gpt-5");
+    assert_eq!(
+        snapshot.calls[0].request_url,
+        "https://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE",
+        "official RunInferenceSSE call must record the SSE endpoint URL"
+    );
+    assert_eq!(snapshot.storage.call_count, 1);
+    let overview = store.overview(None, None, &[], None).await;
+    assert_eq!(overview.metrics.llm_calls, 0);
+    assert_eq!(overview.metrics.running_calls, 0);
 }
 
 #[test]
@@ -2202,4 +2220,371 @@ async fn official_catalog_protects_official_slugs_from_byok_display_name_hijack(
         .await
         .unwrap();
     assert!(matches!(route, InferenceRoute::Upstream));
+}
+
+async fn start_and_read_resolved_model(
+    service: &InferenceService,
+    request_id: &str,
+    start: &pb::RunInferenceClientMessage,
+    headers: &HeaderMap,
+) -> Option<String> {
+    let InferenceRoute::Local(run) = service
+        .begin_with_headers(request_id, start, headers)
+        .await
+        .unwrap()
+    else {
+        panic!("expected local route for {request_id}");
+    };
+    let (mut rx, _sub) = service.subscribe(request_id.into(), Arc::clone(&run));
+    run.append(0, start.clone()).await.unwrap();
+    let frame = rx.recv().await.expect("RunReady must arrive");
+    let msg = pb::RunInferenceServerMessage::decode(&frame[5..]).unwrap();
+    let Some(pb::run_inference_server_message::Message::RunReady(ready)) = msg.message else {
+        panic!("expected RunReady, got {msg:?}");
+    };
+    ready.resolved_model.map(|model| model.model_id)
+}
+
+fn run_start_message(conversation_id: &str, model_id: &str) -> pb::RunInferenceClientMessage {
+    pb::RunInferenceClientMessage {
+        message: Some(pb::run_inference_client_message::Message::RunRequest(
+            pb::RunInferenceRunRequest {
+                conversation_id: conversation_id.into(),
+                requested_model: Some(pb::InferenceRequestedModel {
+                    model_id: model_id.into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    }
+}
+
+#[tokio::test]
+async fn default_model_id_resolves_to_configured_default_byok_model() {
+    let root = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(root.path().join("providers.json")).unwrap();
+    let (pid, _) = providers
+        .create_provider(
+            "acme",
+            "https://acme.test/v1",
+            crate::providers::ProtocolKind::OpenAiChat,
+            Some("k1"),
+            Some("sk-custom-secret-9999"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![
+                crate::providers::AddModelInput {
+                    id: "first-model".into(),
+                    display_name: "First Model".into(),
+                    ..Default::default()
+                },
+                crate::providers::AddModelInput {
+                    id: "preferred-model".into(),
+                    display_name: "Preferred Model".into(),
+                    ..Default::default()
+                },
+            ],
+        )
+        .unwrap();
+    let preferred_id = format!("custom:{pid}/preferred-model");
+    let (default_tx, default_rx) = watch::channel(Some(preferred_id.clone()));
+    let (hide_official_tx, hide_official_rx) = watch::channel(false);
+
+    let mut real_headers = HeaderMap::new();
+    real_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer real-token"),
+    );
+    let mut local_headers = HeaderMap::new();
+    local_headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_str(&crate::backend::local_cursor_authorization_for_test())
+            .unwrap(),
+    );
+
+    let service = InferenceService::new(
+        providers,
+        KnowledgeService::with_root(root.path().join("rules")).unwrap(),
+        CallStore::at(root.path().join("calls.db")),
+    )
+    .with_default_model(default_rx)
+    .with_hide_official_models(hide_official_rx);
+
+    assert!(!service.is_local_model("default", &real_headers).unwrap());
+
+    let default_start = run_start_message("conv-default", "default");
+
+    // Real account with official models visible: Cursor Auto (`"default"`) goes upstream.
+    let official_auto = service
+        .begin_with_headers("default-run-official-auto", &default_start, &real_headers)
+        .await
+        .unwrap();
+    assert!(matches!(official_auto, InferenceRoute::Upstream));
+
+    // Local-only token always resolves `"default"` to the configured default BYOK model.
+    assert_eq!(
+        start_and_read_resolved_model(
+            &service,
+            "default-run-local",
+            &default_start,
+            &local_headers
+        )
+        .await
+        .as_deref(),
+        Some(preferred_id.as_str())
+    );
+
+    // When official models are hidden, `"default"` resolves to the preferred BYOK model.
+    hide_official_tx.send(true).unwrap();
+    assert_eq!(
+        start_and_read_resolved_model(&service, "default-run-pref", &default_start, &real_headers)
+            .await
+            .as_deref(),
+        Some(preferred_id.as_str())
+    );
+
+    // Clearing the explicit default falls back to the first configured model.
+    default_tx.send(None).unwrap();
+    assert_eq!(
+        start_and_read_resolved_model(&service, "default-run-first", &default_start, &real_headers)
+            .await
+            .as_deref(),
+        Some(format!("custom:{pid}/first-model").as_str())
+    );
+
+    // Explicit official models still route upstream.
+    let official_start = run_start_message("conv-official", "claude-4.5-sonnet");
+    let upstream = service
+        .begin_with_headers("official-still-upstream", &official_start, &real_headers)
+        .await
+        .unwrap();
+    assert!(matches!(upstream, InferenceRoute::Upstream));
+}
+
+#[tokio::test]
+async fn default_model_id_routes_upstream_when_no_local_models_configured() {
+    let root = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(root.path().join("providers.json")).unwrap();
+    let service = InferenceService::new(
+        providers,
+        KnowledgeService::with_root(root.path().join("rules")).unwrap(),
+        CallStore::at(root.path().join("calls.db")),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer real-token"),
+    );
+
+    assert!(!service.is_local_model("default", &headers).unwrap());
+    let default_start = pb::RunInferenceClientMessage {
+        message: Some(pb::run_inference_client_message::Message::RunRequest(
+            pb::RunInferenceRunRequest {
+                conversation_id: "conv-empty".into(),
+                requested_model: Some(pb::InferenceRequestedModel {
+                    model_id: "default".into(),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            },
+        )),
+    };
+    let route = service
+        .begin_with_headers("default-empty-upstream", &default_start, &headers)
+        .await
+        .unwrap();
+    assert!(matches!(route, InferenceRoute::Upstream));
+}
+
+#[tokio::test]
+async fn default_model_is_not_hijacked_by_byok_display_name_when_official_visible() {
+    let root = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(root.path().join("providers.json")).unwrap();
+    let (pid, _) = providers
+        .create_provider(
+            "acme",
+            "https://acme.test/v1",
+            crate::providers::ProtocolKind::OpenAiChat,
+            Some("k1"),
+            Some("sk-custom-secret-9999"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![crate::providers::AddModelInput {
+                id: "my-default-named".into(),
+                display_name: "default".into(),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+    let service = InferenceService::new(
+        providers,
+        KnowledgeService::with_root(root.path().join("rules")).unwrap(),
+        CallStore::at(root.path().join("calls.db")),
+    );
+    let mut headers = HeaderMap::new();
+    headers.insert(
+        axum::http::header::AUTHORIZATION,
+        axum::http::HeaderValue::from_static("Bearer real-token"),
+    );
+
+    assert!(
+        !service.is_local_model("default", &headers).unwrap(),
+        "BYOK display name \"default\" must not hijack Cursor Auto in is_local_model"
+    );
+    let route = service
+        .begin_with_headers(
+            "default-no-hijack",
+            &run_start_message("conv-default-auto", "default"),
+            &headers,
+        )
+        .await
+        .unwrap();
+    assert!(
+        matches!(route, InferenceRoute::Upstream),
+        "\"default\" must route Upstream when hide_official_models is false"
+    );
+}
+
+#[test]
+fn official_request_url_validates_https_cursor_host_and_uses_sse_path() {
+    let make_headers = |value: &str| {
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            harness::UPSTREAM_URL_HEADER,
+            axum::http::HeaderValue::from_str(value).unwrap(),
+        );
+        headers
+    };
+
+    assert_eq!(
+        official_request_url(&HeaderMap::new(), OFFICIAL_RUN_INFERENCE_SSE_PATH),
+        "https://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE",
+        "missing header uses default Cursor origin"
+    );
+    assert_eq!(
+        official_request_url(
+            &make_headers("https://us-east.api2.cursor.sh/aiserver.v1.BidiService/BidiAppend"),
+            OFFICIAL_RUN_INFERENCE_SSE_PATH,
+        ),
+        "https://us-east.api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE",
+        "valid Cursor HTTPS host preserves host and records SSE path instead of BidiAppend"
+    );
+    assert_eq!(
+        official_request_url(
+            &make_headers("https://api2.cursor.sh:8443/aiserver.v1.BidiService/BidiAppend"),
+            OFFICIAL_AGENT_RUN_SSE_PATH,
+        ),
+        "https://api2.cursor.sh:8443/agent.v1.AgentService/RunSSE",
+        "explicit port on valid Cursor HTTPS host is preserved"
+    );
+    assert_eq!(
+        official_request_url(
+            &make_headers("http://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend"),
+            OFFICIAL_RUN_INFERENCE_SSE_PATH,
+        ),
+        "https://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE",
+        "non-HTTPS scheme must fall back to default Cursor URL"
+    );
+    assert_eq!(
+        official_request_url(
+            &make_headers("https://evil.example.com/aiserver.v1.BidiService/BidiAppend"),
+            OFFICIAL_RUN_INFERENCE_SSE_PATH,
+        ),
+        "https://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE",
+        "non-Cursor host must fall back to default Cursor URL"
+    );
+}
+
+#[tokio::test]
+async fn unclaimed_official_call_cancels_on_finish_without_cancelling_claimed_sse() {
+    let root = tempfile::tempdir().unwrap();
+    let store = CallStore::at(root.path().join("calls.db"));
+    let service = InferenceService::new(
+        ProviderStore::at(root.path().join("providers.json")).unwrap(),
+        KnowledgeService::with_root(root.path().join("rules")).unwrap(),
+        store.clone(),
+    );
+
+    // 1. Unclaimed entry cancelled when finish() removes it.
+    let unclaimed_route = service
+        .begin("unclaimed-req", &run_start_message("conv-1", "gpt-5"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(unclaimed_route, InferenceRoute::Upstream),
+        "official model must route upstream"
+    );
+    service.finish("unclaimed-req");
+
+    // 2. Claimed entry is NOT cancelled by finish() while subscription still holds guard.
+    let claimed_route = service
+        .begin("claimed-req", &run_start_message("conv-2", "gpt-5"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(claimed_route, InferenceRoute::Upstream),
+        "claimed official model must route upstream"
+    );
+    let mut sub = service.subscribe_upstream("claimed-req".into());
+    let (recorder, cancel) = sub.take_recorder();
+    let recorder = recorder.expect("claimed recorder present");
+    let cancel = cancel.expect("claimed cancel guard present");
+    service.finish("claimed-req");
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(
+        !recorder.is_finished(),
+        "finish() must not cancel an already-claimed upstream SSE call"
+    );
+    recorder.completed(FinishReason::Stop).await;
+    drop(cancel);
+    drop(sub);
+
+    // 3. Reusing the same request_id allocates a distinct unique call_id without collision.
+    let retry_route = service
+        .begin("unclaimed-req", &run_start_message("conv-3", "gpt-5"))
+        .await
+        .unwrap();
+    assert!(
+        matches!(retry_route, InferenceRoute::Upstream),
+        "reused request_id must route upstream"
+    );
+    service.finish("unclaimed-req");
+
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    loop {
+        let rows = store.llm_calls(20).await.unwrap();
+        let unclaimed_cancelled = rows
+            .iter()
+            .filter(|row| {
+                row.call_id.starts_with("cursor:unclaimed-req:")
+                    && row.status == crate::calls::CallStatus::Cancelled
+            })
+            .count();
+        if unclaimed_cancelled == 2 {
+            break;
+        }
+        assert!(
+            tokio::time::Instant::now() < deadline,
+            "both unclaimed official calls must transition to cancelled"
+        );
+        tokio::time::sleep(Duration::from_millis(10)).await;
+    }
+    let rows = store.llm_calls(20).await.unwrap();
+    let claimed = rows
+        .iter()
+        .find(|row| row.call_id.starts_with("cursor:claimed-req:"))
+        .expect("claimed row exists");
+    assert_eq!(
+        claimed.status,
+        crate::calls::CallStatus::Completed,
+        "claimed call must finish completed"
+    );
 }

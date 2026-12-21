@@ -65,6 +65,17 @@ impl ProtocolKind {
     }
 
     #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::OpenAiChat => "openai-chat",
+            Self::OpenAiResponses => "openai-responses",
+            Self::Anthropic => "anthropic",
+            Self::Gemini => "gemini",
+            Self::SystemOne => "system-one",
+        }
+    }
+
+    #[must_use]
     pub const fn is_decision(self) -> bool {
         matches!(self, Self::SystemOne)
     }

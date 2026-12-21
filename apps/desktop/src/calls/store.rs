@@ -224,6 +224,8 @@ pub enum CallStatus {
     Error,
     /// The client dropped the stream before it finished.
     Cancelled,
+    /// The app exited or restarted before the call reached a terminal state.
+    Interrupted,
 }
 
 impl CallStatus {
@@ -235,6 +237,7 @@ impl CallStatus {
             Self::Completed => "completed",
             Self::Error => "error",
             Self::Cancelled => "cancelled",
+            Self::Interrupted => "interrupted",
         }
     }
 
@@ -246,6 +249,7 @@ impl CallStatus {
             "running" => Self::Running,
             "completed" => Self::Completed,
             "cancelled" => Self::Cancelled,
+            "interrupted" => Self::Interrupted,
             _ => Self::Error,
         }
     }
@@ -488,7 +492,7 @@ impl CallStore {
             .await
             .map_err(|error| self.fail("starting the request transaction", error))?;
         if detailed {
-            sqlx::query("INSERT INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ? AND status = 'running')")
+            sqlx::query("INSERT OR REPLACE INTO llm_call_requests(call_id, headers_json, body_json, byte_count) SELECT ?, ?, ?, ? WHERE EXISTS (SELECT 1 FROM llm_calls WHERE call_id = ? AND status = 'running')")
                 .bind(call_id)
                 .bind(headers_json)
                 .bind(&stored_body)
@@ -919,10 +923,32 @@ async fn connect(path: &Path) -> Result<Connected> {
         .connect_with(options)
         .await?;
     apply_schema(&pool).await?;
+    reconcile_interrupted_calls(&pool).await?;
     Ok(Connected {
         pool,
         writes: Mutex::new(()),
     })
+}
+
+async fn reconcile_interrupted_calls(pool: &SqlitePool) -> Result<()> {
+    let updated = sqlx::query(
+        "UPDATE llm_calls
+         SET status = 'interrupted',
+             finished_at_ms = COALESCE(finished_at_ms, ?),
+             error_message = COALESCE(error_message, 'Process exited before the call finished')
+         WHERE status = 'running'",
+    )
+    .bind(now_ms())
+    .execute(pool)
+    .await?
+    .rows_affected();
+    if updated > 0 {
+        tracing::info!(
+            updated,
+            "reconciled orphaned running LLM calls from a previous process as interrupted"
+        );
+    }
+    Ok(())
 }
 
 async fn apply_schema(pool: &SqlitePool) -> Result<()> {
@@ -1390,5 +1416,35 @@ mod tests {
             .unwrap();
         let call = store.llm_call("migrated").await.unwrap().unwrap();
         assert_eq!(call.estimated_cost_usd, Some(0.05));
+    }
+
+    #[tokio::test]
+    async fn reopening_store_reconciles_orphaned_running_calls_as_interrupted() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("calls.db");
+        {
+            let first = CallStore::at(path.clone());
+            first
+                .start_llm_call(&sample("orphan", "gpt-5", PayloadStorage::Metrics))
+                .await
+                .unwrap();
+            first
+                .start_llm_call(&sample("done", "gpt-5", PayloadStorage::Metrics))
+                .await
+                .unwrap();
+            first
+                .finish_llm_call("done", CallOutcome::completed("stop"))
+                .await
+                .unwrap();
+        }
+
+        let reopened = CallStore::at(path);
+        let orphan = reopened.llm_call("orphan").await.unwrap().unwrap();
+        assert_eq!(orphan.status, CallStatus::Interrupted);
+        assert!(orphan.finished_at_ms.is_some());
+        assert!(orphan.error_message.is_some());
+
+        let done = reopened.llm_call("done").await.unwrap().unwrap();
+        assert_eq!(done.status, CallStatus::Completed);
     }
 }

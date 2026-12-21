@@ -85,18 +85,18 @@ export function ModelTestDetails(props: { receipt: ModelTestReceipt; query: Desk
       <View selectable class="shrink-0 gap-2.5 border-b border-border bg-muted/50 px-[18px] py-3">
         <View class="flex-row items-center justify-between gap-3">
           <Text testID="model-test-title" role="header" class="min-w-0 flex-1 text-sm font-semibold text-foreground">{t("modelTest.title")}</Text>
-          <View class="shrink-0 flex-row items-center gap-2">
-            <If when={hasCallId() && !passed() && !cancelled() ? props.receipt.detail : undefined}>
-              {detail => (
-                <Text testID="model-test-detail" class="rounded-full border border-destructive/30 bg-destructive/10 px-2 py-0.5 text-[11px] font-medium tabular-nums text-destructive">
-                  {detail()}
-                </Text>
-              )}
-            </If>
-            <Text testID="model-test-status" accessibilityLabel={status()}
-              class={`shrink-0 text-[13px] font-medium ${passed() ? "text-primary" : cancelled() ? "text-muted-foreground" : "text-destructive"}`}>{status()}</Text>
-          </View>
+          <Text testID="model-test-status" accessibilityLabel={status()}
+            class={`shrink-0 text-[13px] font-medium ${passed() ? "text-primary" : cancelled() ? "text-muted-foreground" : "text-destructive"}`}>{status()}</Text>
         </View>
+        <If when={hasCallId() && !passed() && !cancelled() ? props.receipt.detail?.trim() : undefined}>
+          {detail => (
+            <View class="rounded-md border border-destructive/30 bg-destructive/10 px-2.5 py-1.5">
+              <Text testID="model-test-detail" class="font-mono text-xs leading-relaxed text-destructive">
+                {detail()}
+              </Text>
+            </View>
+          )}
+        </If>
         <If when={passed() ? props.receipt.metrics : undefined}>
           {metrics => <Metrics metrics={metrics()} />}
         </If>

@@ -133,6 +133,7 @@ export function createDesktopState(
 
   const callAttempts = (id: string) => gateway.callAttempts(id);
   const callPage = (query: CallQuery) => gateway.callPage(query);
+  const diagnoseTakeover = gateway.diagnoseTakeover ? () => gateway.diagnoseTakeover!() : undefined;
   const remoteSshBusy = signal<RemoteSshBusy | null>(null);
   async function mutateRemoteSsh<Result>(
     alias: string,
@@ -707,7 +708,7 @@ export function createDesktopState(
 
   return {
     toast, updater, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
-    remoteSsh, advanced: gateway.advanced, invalidate, refreshTick,
+    remoteSsh, advanced: gateway.advanced, diagnoseTakeover, invalidate, refreshTick,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
     channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, pricing, limits, initializeCa, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
@@ -830,6 +831,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
               remoteSsh={props.state.remoteSsh}
               setDefaultContextWindow={setDefaultContextWindow}
               caRequired={caRequired()} onCaAlertShown={() => caRequired.set(0)} initializeCa={initializeCa} updater={props.state.updater}
+              diagnoseTakeover={props.state.diagnoseTakeover}
               advanced={props.state.advanced} refreshTick={props.state.refreshTick()} onAdvancedMutated={props.state.invalidate} />
           </If>
         </View>

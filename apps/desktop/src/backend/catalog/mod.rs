@@ -54,6 +54,10 @@ const DEGRADATION_NONE: i32 = 0;
 const NAMED_MODEL_SECTION: i32 = 1;
 /// Vendor id Cursor reserves for user-provided models.
 const VENDOR_ID_BYOK: i32 = 6;
+/// `AvailableModelsResponse.ModelPickerBadge.Variant.VARIANT_ACCENT`.
+const BADGE_VARIANT_ACCENT: i32 = 1;
+/// Fallback badge label if a local catalog entry has no provider name.
+const FALLBACK_BYOK_BADGE_LABEL: &str = "BYOK";
 
 #[derive(Clone, PartialEq, Message)]
 struct AvailableModelsRequest {
@@ -225,8 +229,8 @@ struct AvailableModel {
     #[prost(bool, optional, tag = "45")]
     #[serde(skip_serializing_if = "Option::is_none")]
     supports_smart_mode_classifier: Option<bool>,
-    /// Declared so the wire schema matches upstream, but never populated:
-    /// a per-row accent badge on every plugin model is noise, not a status.
+    /// Persistent channel badge shown next to each local BYOK model in Cursor's
+    /// picker so local models stay distinguishable from official Cursor models.
     #[prost(message, repeated, tag = "48")]
     #[serde(skip_serializing_if = "Vec::is_empty")]
     model_picker_badges: Vec<ModelPickerBadge>,
@@ -347,8 +351,8 @@ struct ModelParameterValue {
     value: String,
 }
 
-/// Modeled from `aiserver.v1.AvailableModelsResponse.ModelPickerBadge` so the
-/// wire schema stays complete, but local plugin models never send one.
+/// Modeled from `aiserver.v1.AvailableModelsResponse.ModelPickerBadge` to mark
+/// each local BYOK model row with its channel name in Cursor's picker.
 #[derive(Clone, PartialEq, Message, Serialize)]
 #[serde(rename_all = "camelCase")]
 struct ModelPickerBadge {
@@ -433,6 +437,8 @@ pub struct CatalogSettings {
     path: PathBuf,
     state: RwLock<CatalogState>,
     persist_lock: Mutex<()>,
+    default_model_tx: watch::Sender<Option<String>>,
+    hide_official_models_tx: watch::Sender<bool>,
     auto_review_tx: watch::Sender<Option<String>>,
     ask_question_tx: watch::Sender<AskQuestionSettings>,
     subagent_mode_tx: watch::Sender<SubagentMode>,
@@ -501,6 +507,8 @@ impl CatalogSettings {
             }
         };
         normalize_state(&mut state);
+        let (default_model_tx, _) = watch::channel(state.default_model.clone());
+        let (hide_official_models_tx, _) = watch::channel(state.hide_official_models);
         let (auto_review_tx, _) = watch::channel(state.auto_review_model.clone());
         let (ask_question_tx, _) = watch::channel(state.ask_question.clone());
         let (subagent_mode_tx, _) = watch::channel(state.subagent_mode);
@@ -508,6 +516,8 @@ impl CatalogSettings {
             path,
             state: RwLock::new(state),
             persist_lock: Mutex::new(()),
+            default_model_tx,
+            hide_official_models_tx,
             auto_review_tx,
             ask_question_tx,
             subagent_mode_tx,
@@ -523,6 +533,16 @@ impl CatalogSettings {
     /// `None` to fall back to the first configured local model.
     pub fn default_model(&self) -> Option<String> {
         self.state.read().default_model.clone()
+    }
+
+    /// Live subscription to the selected default BYOK model id.
+    pub fn subscribe_default_model(&self) -> watch::Receiver<Option<String>> {
+        self.default_model_tx.subscribe()
+    }
+
+    /// Live subscription to whether official Cursor models (and Auto) are hidden.
+    pub fn subscribe_hide_official_models(&self) -> watch::Receiver<bool> {
+        self.hide_official_models_tx.subscribe()
     }
 
     /// The configured BYOK model id (`custom:<provider>/<model>`) for local
@@ -723,11 +743,23 @@ impl CatalogSettings {
                 Err(error) => return Err(error.into()),
             },
         }
+        let default_model = snapshot.state.default_model.clone();
+        let official_models = if snapshot.state.hide_official_models {
+            OfficialModels::Hidden
+        } else {
+            OfficialModels::Shown
+        };
         let auto_review = snapshot.state.auto_review_model.clone();
         let ask_question = snapshot.state.ask_question.clone();
         let subagent_mode = snapshot.state.subagent_mode;
         *self.state.write() = snapshot.state;
-        self.broadcast_watches(auto_review, ask_question, subagent_mode);
+        self.broadcast_watches(
+            default_model,
+            official_models,
+            auto_review,
+            ask_question,
+            subagent_mode,
+        );
         Ok(())
     }
 
@@ -748,20 +780,51 @@ impl CatalogSettings {
         let mut data = serde_json::to_vec_pretty(&state)?;
         data.push(b'\n');
         crate::storage::write(&self.path, &data)?;
+        let default_model = state.default_model.clone();
+        let official_models = if state.hide_official_models {
+            OfficialModels::Hidden
+        } else {
+            OfficialModels::Shown
+        };
         let auto_review = state.auto_review_model.clone();
         let ask_question = state.ask_question.clone();
         let subagent_mode = state.subagent_mode;
         *self.state.write() = state;
-        self.broadcast_watches(auto_review, ask_question, subagent_mode);
+        self.broadcast_watches(
+            default_model,
+            official_models,
+            auto_review,
+            ask_question,
+            subagent_mode,
+        );
         Ok(())
     }
 
     fn broadcast_watches(
         &self,
+        default_model: Option<String>,
+        official_models: OfficialModels,
         auto_review: Option<String>,
         ask_question: AskQuestionSettings,
         subagent_mode: SubagentMode,
     ) {
+        let hide_official_models = official_models.hidden();
+        self.default_model_tx.send_if_modified(|current| {
+            if *current == default_model {
+                false
+            } else {
+                *current = default_model;
+                true
+            }
+        });
+        self.hide_official_models_tx.send_if_modified(|current| {
+            if *current == hide_official_models {
+                false
+            } else {
+                *current = hide_official_models;
+                true
+            }
+        });
         self.auto_review_tx.send_if_modified(|current| {
             if *current == auto_review {
                 false
@@ -843,19 +906,8 @@ pub async fn available_models(
         local_model_count = local_models.len(),
         "appending local models to Cursor AvailableModels"
     );
-    let default_context = settings.default_context();
-    let smart_mode = if settings
-        .auto_review_model()
-        .as_deref()
-        .is_some_and(|id| providers.auto_review_model(id).is_some())
-    {
-        SmartModeClassifier::Supported
-    } else {
-        SmartModeClassifier::Off
-    };
+    let addition = build_available_models_addition(&providers, &settings, &local_models);
     let official_models = settings.official_models();
-    let addition =
-        available_models_addition(&local_models, default_context, smart_mode, official_models);
     if official_models == OfficialModels::Hidden {
         tracing::info!("hiding Cursor official models; publishing local catalog only");
         return local_catalog_response(&addition, format);
@@ -926,7 +978,7 @@ pub async fn usable_models(
     }
 }
 
-fn select_default_local_model<'a>(
+pub(crate) fn select_default_local_model<'a>(
     local_models: &'a [CatalogModel],
     preferred: Option<&str>,
 ) -> Option<&'a CatalogModel> {
@@ -1464,6 +1516,94 @@ impl OfficialModels {
     }
 }
 
+fn build_available_models_addition(
+    providers: &ProviderStore,
+    settings: &CatalogSettings,
+    local_models: &[CatalogModel],
+) -> AvailableModelsAddition {
+    let default_context = settings.default_context();
+    let smart_mode = if settings
+        .auto_review_model()
+        .as_deref()
+        .is_some_and(|id| providers.auto_review_model(id).is_some())
+    {
+        SmartModeClassifier::Supported
+    } else {
+        SmartModeClassifier::Off
+    };
+    available_models_addition(
+        local_models,
+        default_context,
+        smart_mode,
+        settings.official_models(),
+    )
+}
+
+/// Deterministic 16-hex fingerprint of the live local picker catalog.
+///
+/// Embedded into `BootstrapStatsig` so Cursor detects model/channel/picker
+/// edits on its 30s poll and immediately re-fetches `AvailableModels`. Hashes
+/// the picker-visible inputs directly instead of allocating expanded variants.
+pub(crate) fn catalog_revision(providers: &ProviderStore, settings: &CatalogSettings) -> String {
+    use sha2::{Digest, Sha256};
+
+    fn hash_str(hasher: &mut Sha256, value: &str) {
+        let len = u64::try_from(value.len()).unwrap_or(u64::MAX);
+        hasher.update(len.to_le_bytes());
+        hasher.update(value.as_bytes());
+    }
+
+    fn hash_opt_str(hasher: &mut Sha256, value: Option<&str>) {
+        match value {
+            Some(text) => {
+                hasher.update([1_u8]);
+                hash_str(hasher, text);
+            }
+            None => hasher.update([0_u8]),
+        }
+    }
+
+    let local_models = providers.configured_models();
+    let smart_mode = settings
+        .auto_review_model()
+        .as_deref()
+        .is_some_and(|id| providers.auto_review_model(id).is_some());
+
+    let mut hasher = Sha256::new();
+    hash_str(&mut hasher, settings.default_context().value());
+    hasher.update([u8::from(settings.official_models().hidden())]);
+    hasher.update([u8::from(smart_mode)]);
+    let count = u64::try_from(local_models.len()).unwrap_or(u64::MAX);
+    hasher.update(count.to_le_bytes());
+    for model in &local_models {
+        hash_str(&mut hasher, &model.id);
+        hash_str(&mut hasher, &model.model_id);
+        hash_str(&mut hasher, &model.display_name);
+        hash_opt_str(&mut hasher, model.description.as_deref());
+        hash_str(&mut hasher, &model.provider_type);
+        hasher.update([u8::from(model.images), u8::from(model.fast)]);
+        match model.context_window {
+            Some(tokens) => {
+                hasher.update([1_u8]);
+                hasher.update(tokens.to_le_bytes());
+            }
+            None => hasher.update([0_u8]),
+        }
+        match model.efforts.as_deref() {
+            Some(efforts) => {
+                hasher.update([1_u8]);
+                let effort_count = u64::try_from(efforts.len()).unwrap_or(u64::MAX);
+                hasher.update(effort_count.to_le_bytes());
+                for effort in efforts {
+                    hash_str(&mut hasher, effort);
+                }
+            }
+            None => hasher.update([0_u8]),
+        }
+    }
+    hex::encode(&hasher.finalize()[..8])
+}
+
 fn available_models_addition(
     local_models: &[CatalogModel],
     default_context: ContextPreset,
@@ -1533,7 +1673,21 @@ fn available_plugin_model(
             display_name: model.provider_type.clone(),
         }),
         supports_smart_mode_classifier: smart_mode.wire_value(),
-        model_picker_badges: Vec::new(),
+        model_picker_badges: vec![model_picker_badge(model)],
+    }
+}
+
+fn model_picker_badge(model: &CatalogModel) -> ModelPickerBadge {
+    let provider = model.provider_type.trim();
+    let label = if provider.is_empty() {
+        FALLBACK_BYOK_BADGE_LABEL
+    } else {
+        provider
+    };
+    ModelPickerBadge {
+        label: label.to_owned(),
+        variant: BADGE_VARIANT_ACCENT,
+        dismiss_on_selection: false,
     }
 }
 

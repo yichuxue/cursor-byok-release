@@ -10,7 +10,11 @@ export const protocols = [
 ];
 
 export function protocolLabel(value: string) {
-  return protocols.find(option => option.value === value)?.label ?? value;
+  switch (value) {
+    case "cursor-run-sse": return "Cursor RunInference";
+    case "cursor-agent-sse": return "Cursor Agent";
+    default: return protocols.find(option => option.value === value)?.label ?? value;
+  }
 }
 
 export function ProtocolSelector(props: {

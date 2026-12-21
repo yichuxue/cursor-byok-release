@@ -18,6 +18,8 @@ pub enum CallStatusView {
     Error,
     /// The client dropped the stream before it finished.
     Cancelled,
+    /// The app exited or restarted before the call reached a terminal state.
+    Interrupted,
 }
 
 impl From<CallStatus> for CallStatusView {
@@ -27,6 +29,7 @@ impl From<CallStatus> for CallStatusView {
             CallStatus::Completed => Self::Completed,
             CallStatus::Error => Self::Error,
             CallStatus::Cancelled => Self::Cancelled,
+            CallStatus::Interrupted => Self::Interrupted,
         }
     }
 }

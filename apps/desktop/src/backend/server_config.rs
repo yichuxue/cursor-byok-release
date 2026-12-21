@@ -15,16 +15,31 @@ use crate::{
     harness,
     loop_service::{
         connect_frames::{encode_connect_frame, unwrap_unary_payload},
-        upstream_wire::patch_server_config_http2,
+        upstream_wire::patch_server_config,
     },
 };
 
 const HTTP2_CONFIG_FORCE_ALL_DISABLED: i32 = 1;
+/// Matches Cursor's `ExperimentRefreshService.MIN_POLL_INTERVAL_MS` (30s) so
+/// local model catalog changes propagate via `BootstrapStatsig` without waiting
+/// for the default 5-minute model catalog poll.
+const CLIENT_STATSIG_POLL_INTERVAL_MS: i32 = 30_000;
 const MAX_SERVER_CONFIG_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Clone, PartialEq, Message, Serialize)]
 #[serde(rename_all = "camelCase")]
+struct ChatConfig {
+    #[prost(int32, optional, tag = "13")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    client_statsig_poll_interval_ms: Option<i32>,
+}
+
+#[derive(Clone, PartialEq, Message, Serialize)]
+#[serde(rename_all = "camelCase")]
 struct ServerConfigResponse {
+    #[prost(message, optional, tag = "5")]
+    #[serde(skip_serializing_if = "Option::is_none")]
+    chat_config: Option<ChatConfig>,
     #[prost(string, tag = "6")]
     config_version: String,
     #[prost(int32, tag = "7")]
@@ -74,7 +89,11 @@ pub async fn get(
 
 fn patch_upstream_proto(mut upstream: proxy::BufferedResponse) -> Result<Response<Body>> {
     let (framed, payload) = unwrap_unary_payload(&upstream.body, MAX_SERVER_CONFIG_BYTES)?;
-    let patched = patch_server_config_http2(payload.as_ref(), HTTP2_CONFIG_FORCE_ALL_DISABLED)?;
+    let patched = patch_server_config(
+        payload.as_ref(),
+        HTTP2_CONFIG_FORCE_ALL_DISABLED,
+        CLIENT_STATSIG_POLL_INTERVAL_MS,
+    )?;
     let body = if framed {
         upstream.headers.remove("connect-content-encoding");
         encode_connect_frame(0, &patched)?
@@ -93,6 +112,18 @@ fn patch_upstream_json(upstream: proxy::BufferedResponse) -> Result<Response<Bod
         "http2Config".into(),
         serde_json::Value::from(HTTP2_CONFIG_FORCE_ALL_DISABLED),
     );
+    let chat_config = object
+        .entry("chatConfig")
+        .or_insert_with(|| serde_json::Value::Object(serde_json::Map::new()));
+    if !chat_config.is_object() {
+        *chat_config = serde_json::Value::Object(serde_json::Map::new());
+    }
+    if let Some(chat_map) = chat_config.as_object_mut() {
+        chat_map.insert(
+            "clientStatsigPollIntervalMs".into(),
+            serde_json::Value::from(CLIENT_STATSIG_POLL_INTERVAL_MS),
+        );
+    }
     Ok(upstream.with_body(serde_json::to_vec(&root)?.into()))
 }
 
@@ -106,6 +137,9 @@ fn local_response(format: super::ConnectFormat) -> Result<Response<Body>> {
 
 fn server_config() -> ServerConfigResponse {
     ServerConfigResponse {
+        chat_config: Some(ChatConfig {
+            client_statsig_poll_interval_ms: Some(CLIENT_STATSIG_POLL_INTERVAL_MS),
+        }),
         config_version: "cursor_byok_local_agent_v1".into(),
         http2_config: HTTP2_CONFIG_FORCE_ALL_DISABLED,
         cli_sandbox_default_enabled: Some(true),
@@ -177,6 +211,13 @@ mod tests {
         let decoded = ServerConfigResponse::decode(body.as_ref()).unwrap();
         assert_eq!(decoded.config_version, "upstream-v42");
         assert_eq!(decoded.http2_config, HTTP2_CONFIG_FORCE_ALL_DISABLED);
+        assert_eq!(
+            decoded
+                .chat_config
+                .as_ref()
+                .and_then(|chat| chat.client_statsig_poll_interval_ms),
+            Some(CLIENT_STATSIG_POLL_INTERVAL_MS)
+        );
         assert_eq!(decoded.cli_sandbox_default_enabled, Some(false));
 
         let fields = scan_fields(&body).unwrap();

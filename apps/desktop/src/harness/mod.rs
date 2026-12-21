@@ -54,9 +54,12 @@ pub use self::grok_cli::{
     GrokCliSettings, GrokCliStatus, GrokSideCallModels, subscribe_grok_side_call_models,
 };
 pub use self::process::{cursor_app_state, terminate_cursor as quit_cursor};
+pub use self::proxy::{
+    PER_MODEL_LATCH_HEADER, RequestHead, Routing as ProxyRouting, SELF_CHECK_HEADER,
+    UPSTREAM_URL_HEADER, is_cursor_host,
+};
 #[cfg(feature = "cursor-capture")]
 pub use self::proxy::{ProxyCapture, ROUTE_HEADER};
-pub use self::proxy::{RequestHead, Routing as ProxyRouting, UPSTREAM_URL_HEADER, is_cursor_host};
 pub use self::remote_ssh::{
     RemoteSsh, RemoteSshHostView, RemoteSshRemoveResultView, RemoteSshStatusView,
 };
@@ -165,6 +168,34 @@ pub struct HarnessStatus {
     pub agents_window: AgentsWindowStatus,
     /// Native `grok` / `cursor-agent` CLI shell wrapper state.
     pub grok_cli: GrokCliStatus,
+    /// Number of real `*.cursor.sh` requests observed by the current proxy session.
+    pub observed_requests: u64,
+    /// Unix timestamp (ms) of the latest observed `*.cursor.sh` request, if any.
+    pub last_observed_at_ms: Option<i64>,
+    /// Path of the latest observed `*.cursor.sh` request, if any.
+    pub last_observed_path: Option<String>,
+}
+
+/// Live end-to-end health report produced by [`CursorHarness::diagnose`].
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "diagnostic report surfaces independent check outcomes cleanly to the UI"
+)]
+pub struct TakeoverDiagnostic {
+    pub proxy_running: bool,
+    pub proxy_url: Option<String>,
+    pub settings_applied: bool,
+    pub ca_state: CaState,
+    pub backend_attached: bool,
+    pub proxy_roundtrip_ok: bool,
+    pub proxy_roundtrip_ms: Option<u64>,
+    pub proxy_roundtrip_error: Option<String>,
+    pub observed_requests: u64,
+    pub last_observed_at_ms: Option<i64>,
+    pub last_observed_path: Option<String>,
+    pub agents_window_state: AgentsWindowState,
 }
 
 /// Where takeover writes. Tests build one of these pointing at temporary files.
@@ -232,6 +263,96 @@ impl std::fmt::Debug for CursorHarness {
             .debug_struct("CursorHarness")
             .field("paths", &self.paths)
             .finish_non_exhaustive()
+    }
+}
+
+const SELF_CHECK_TARGET_URL: &str = "https://api2.cursor.sh/aiserver.v1.NetworkService/IsConnected";
+const SELF_CHECK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(3);
+
+async fn probe_proxy_roundtrip(
+    proxy_url: &str,
+    ca_cert_path: &std::path::Path,
+) -> (bool, Option<u64>, Option<String>) {
+    let pem = match tokio::fs::read(ca_cert_path).await {
+        Ok(bytes) => bytes,
+        Err(error) => {
+            return (
+                false,
+                None,
+                Some(format!("Could not read local CA certificate: {error}")),
+            );
+        }
+    };
+    let cert = match reqwest::Certificate::from_pem(&pem) {
+        Ok(cert) => cert,
+        Err(error) => {
+            return (
+                false,
+                None,
+                Some(format!("Invalid local CA certificate: {error}")),
+            );
+        }
+    };
+    let proxy = match reqwest::Proxy::all(proxy_url) {
+        Ok(proxy) => proxy,
+        Err(error) => {
+            return (
+                false,
+                None,
+                Some(format!("Invalid local proxy URL: {error}")),
+            );
+        }
+    };
+    let client = match reqwest::Client::builder()
+        .proxy(proxy)
+        .tls_built_in_root_certs(false)
+        .add_root_certificate(cert)
+        .timeout(SELF_CHECK_TIMEOUT)
+        .build()
+    {
+        Ok(client) => client,
+        Err(error) => {
+            return (
+                false,
+                None,
+                Some(format!(
+                    "Could not initialize diagnostic HTTP client: {error}"
+                )),
+            );
+        }
+    };
+    let started = std::time::Instant::now();
+    match client
+        .post(SELF_CHECK_TARGET_URL)
+        .header("content-type", "application/proto")
+        .header(proxy::SELF_CHECK_HEADER, "1")
+        .body(Vec::new())
+        .send()
+        .await
+    {
+        Ok(response) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            if response.status().is_success() {
+                (true, Some(elapsed_ms), None)
+            } else {
+                (
+                    false,
+                    Some(elapsed_ms),
+                    Some(format!(
+                        "Proxy self-check returned HTTP {}",
+                        response.status().as_u16()
+                    )),
+                )
+            }
+        }
+        Err(error) => {
+            let elapsed_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+            (
+                false,
+                Some(elapsed_ms),
+                Some(format!("Proxy round-trip failed: {}", error.without_url())),
+            )
+        }
     }
 }
 
@@ -589,15 +710,52 @@ impl CursorHarness {
         }
     }
 
+    /// Runs an active end-to-end takeover self-check without mutating Cursor
+    /// settings or restarting Cursor: checks CA state, local proxy listener,
+    /// local backend attachment, a live HTTPS MITM round-trip through the proxy
+    /// to `https://api2.cursor.sh/aiserver.v1.NetworkService/IsConnected`,
+    /// real observed Cursor traffic, and the local Agents Window hook.
+    pub async fn diagnose(&self) -> TakeoverDiagnostic {
+        let status = self.report().await;
+        let proxy_running = status.proxy_url.is_some();
+        let backend_attached = self.routing.has_backend();
+        let (proxy_roundtrip_ok, proxy_roundtrip_ms, proxy_roundtrip_error) =
+            match (status.proxy_url.as_deref(), backend_attached) {
+                (None, _) => (false, None, Some("Local proxy is not running".to_owned())),
+                (Some(_), false) => (
+                    false,
+                    None,
+                    Some("Local backend is not attached".to_owned()),
+                ),
+                (Some(proxy_url), true) => {
+                    probe_proxy_roundtrip(proxy_url, &self.paths.ca.cert_path()).await
+                }
+            };
+        TakeoverDiagnostic {
+            proxy_running,
+            proxy_url: status.proxy_url,
+            settings_applied: status.settings_applied,
+            ca_state: status.ca,
+            backend_attached,
+            proxy_roundtrip_ok,
+            proxy_roundtrip_ms,
+            proxy_roundtrip_error,
+            observed_requests: status.observed_requests,
+            last_observed_at_ms: status.last_observed_at_ms,
+            last_observed_path: status.last_observed_path,
+            agents_window_state: status.agents_window.state,
+        }
+    }
+
     /// Probes independently, so one unreadable file cannot hide the rest of
     /// the integration state. An inconsistent or unreadable state is degraded.
     async fn report(&self) -> HarnessStatus {
         let ca = self.ca_state().await;
         // Snapshot the proxy under its lock, then drop it before touching the
         // filesystem: `managed_state` reads and parses `settings.json`.
-        let (proxy_url, proxy_port, proxy_running) = {
+        let (proxy_url, proxy_port, proxy_running, traffic) = {
             let proxy = self.proxy.lock().await;
-            (proxy.url(), proxy.port(), proxy.running())
+            (proxy.url(), proxy.port(), proxy.running(), proxy.traffic())
         };
         let foreign_owner = !proxy_running && self.foreign_takeover_holder().await.is_some();
         let (settings_applied, integration) = if foreign_owner {
@@ -634,6 +792,9 @@ impl CursorHarness {
             ca_install_command: self.paths.ca.install_command(),
             agents_window,
             grok_cli,
+            observed_requests: traffic.observed_requests,
+            last_observed_at_ms: traffic.last_observed_at_ms,
+            last_observed_path: traffic.last_observed_path,
         }
     }
 
@@ -1915,5 +2076,139 @@ mod tests {
         assert!(restored.settings_applied);
         assert!(restored.proxy_port.is_some());
         next_launch.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn diagnose_verifies_proxy_roundtrip_without_faking_observed_cursor_traffic() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            Vec::new(),
+            CaTrust::TrustedForTest,
+        );
+        harness.initialize_ca().unwrap();
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let backend_addr = listener.local_addr().unwrap();
+        let backend_task = tokio::spawn(async move {
+            let app = axum::Router::new().route(
+                "/aiserver.v1.NetworkService/IsConnected",
+                axum::routing::post(|| async {
+                    let mut resp = axum::response::Response::new(axum::body::Body::empty());
+                    resp.headers_mut().insert(
+                        axum::http::header::CONTENT_TYPE,
+                        axum::http::HeaderValue::from_static("application/proto"),
+                    );
+                    resp
+                }),
+            );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        harness
+            .set_backend_addr(backend_addr, |head| {
+                head.path == "/aiserver.v1.NetworkService/IsConnected"
+            })
+            .await
+            .unwrap();
+        let enabled = harness.set_takeover(TakeoverIntent::Enabled).await.unwrap();
+        assert_eq!(enabled.observed_requests, 0);
+
+        // Self-check must prove HTTPS MITM -> local backend works WITHOUT
+        // incrementing real Cursor traffic telemetry.
+        let diag = harness.diagnose().await;
+        assert!(diag.proxy_running);
+        assert!(diag.backend_attached);
+        assert!(
+            diag.proxy_roundtrip_ok,
+            "expected self-check roundtrip ok, error={:?}",
+            diag.proxy_roundtrip_error
+        );
+        assert_eq!(diag.observed_requests, 0);
+        assert!(diag.last_observed_at_ms.is_none());
+
+        // A real request (without SELF_CHECK_HEADER) must increment telemetry.
+        let pem = fs::read(harness.paths.ca.cert_path()).unwrap();
+        let client = reqwest::Client::builder()
+            .proxy(reqwest::Proxy::all(diag.proxy_url.as_deref().unwrap()).unwrap())
+            .add_root_certificate(reqwest::Certificate::from_pem(&pem).unwrap())
+            .build()
+            .unwrap();
+        let resp = client
+            .post(SELF_CHECK_TARGET_URL)
+            .header("content-type", "application/proto")
+            .body(Vec::new())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK);
+
+        let after = harness.diagnose().await;
+        assert_eq!(after.observed_requests, 1);
+        assert!(after.last_observed_at_ms.is_some());
+        assert_eq!(
+            after.last_observed_path.as_deref(),
+            Some("/aiserver.v1.NetworkService/IsConnected")
+        );
+
+        harness.shutdown().await;
+        backend_task.abort();
+    }
+
+    #[tokio::test]
+    async fn diagnose_without_backend_never_probes_upstream_or_reports_roundtrip_ok() {
+        let dir = tempfile::tempdir().unwrap();
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            Vec::new(),
+            CaTrust::TrustedForTest,
+        );
+        harness.initialize_ca().unwrap();
+
+        let enabled = harness.set_takeover(TakeoverIntent::Enabled).await.unwrap();
+        assert_eq!(
+            enabled.observed_requests, 0,
+            "fresh proxy starts with 0 observed requests"
+        );
+
+        let diag = harness.diagnose().await;
+        assert!(diag.proxy_running, "proxy should be running");
+        assert!(!diag.backend_attached, "no backend was attached");
+        assert!(
+            !diag.proxy_roundtrip_ok,
+            "diagnose must not report roundtrip ok without a backend"
+        );
+        assert_eq!(
+            diag.proxy_roundtrip_error.as_deref(),
+            Some("Local backend is not attached"),
+            "diagnose should report missing local backend"
+        );
+        assert_eq!(
+            diag.observed_requests, 0,
+            "diagnose without backend must not increment observed_requests"
+        );
+
+        let (ok, _, error) = probe_proxy_roundtrip(
+            diag.proxy_url.as_deref().unwrap(),
+            &harness.paths.ca.cert_path(),
+        )
+        .await;
+        assert!(!ok, "backendless self-check probe must fail closed locally");
+        assert_eq!(
+            error.as_deref(),
+            Some("Proxy self-check returned HTTP 503"),
+            "proxy must return 503 for self-check without backend instead of forwarding upstream"
+        );
+        assert_eq!(
+            harness.status().await.observed_requests,
+            0,
+            "self-check probe must not increment observed_requests"
+        );
+
+        harness.shutdown().await;
     }
 }

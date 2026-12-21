@@ -424,6 +424,26 @@ cursorProxy:
   proxyUrl: Local proxy
   settingsApplied: Cursor settings applied
   settingsPending: Cursor settings not applied
+  observedTraffic: "Cursor traffic observed: %{count}"
+  noObservedTraffic: No Cursor traffic observed yet
+  diagnose: Run self-check
+  diagnosing: Checking…
+  diagnoseFailed: Self-check failed. Try again.
+  diagCa: Local CA trust
+  diagProxy: Local proxy listener
+  diagSettings: Cursor proxy settings
+  diagRoundtrip: Proxy HTTPS round-trip
+  diagBackend: Local inference backend
+  diagTraffic: Live Cursor traffic
+  diagAgentsWindow: Agents window hook
+  diagPass: OK
+  diagFail: Failed
+  diagWarn: Pending
+  diagOptional: Not found
+  diagRoundtripOk: "OK (%{ms} ms)"
+  diagTrafficCount: "%{count} requests"
+  diagTrafficEmpty: No traffic yet — restart Cursor or reconfigure Remote SSH
+  diagAgentsHookPending: Not enabled (recommended for official models & Agents window)
 
 remoteSsh:
   title: Remote SSH proxy
@@ -574,7 +594,7 @@ advanced:
   modelDisabled: Off (forward upstream)
   integrationsTitle: Agents window & Grok CLI
   agentsWindow: Agents window (daemon.cjs)
-  agentsWindowHint: Installs a proxy hook into Cursor’s Agents window daemon.
+  agentsWindowHint: Installs a proxy and per-model latch hook into Cursor’s agent-host daemon so Agents window and official + BYOK models work together.
   agentsWindowEnabled: Enabled
   agentsWindowDisabled: Disabled
   agentsWindowOutdated: Update needed

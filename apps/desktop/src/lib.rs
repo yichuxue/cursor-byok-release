@@ -54,6 +54,7 @@ use self::harness::{
     AgentsWindowAction as HarnessAgentsWindowAction, AgentsWindowState as HarnessAgentsWindowState,
     AgentsWindowStatus, CaState as HarnessCa, CursorHarness, Error as HarnessError, GrokCliStatus,
     HarnessPaths, HarnessStatus, IntegrationState as HarnessIntegration,
+    TakeoverDiagnostic as HarnessTakeoverDiagnostic,
 };
 pub use self::harness::{
     GrokCliSettings, RemoteSsh, RemoteSshHostView, RemoteSshRemoveResultView, RemoteSshStatusView,
@@ -890,6 +891,9 @@ impl From<HarnessStatus> for HarnessState {
             ca_install_command: value.ca_install_command,
             agents_window: value.agents_window.into(),
             grok_cli: value.grok_cli.into(),
+            observed_requests: i64::try_from(value.observed_requests).unwrap_or(i64::MAX),
+            last_observed_at_ms: value.last_observed_at_ms,
+            last_observed_path: value.last_observed_path,
         }
     }
 }
@@ -920,6 +924,54 @@ pub struct HarnessState {
     pub agents_window: AgentsWindowState,
     /// Native `grok` / `cursor-agent` CLI shell wrapper state.
     pub grok_cli: GrokCliState,
+    /// Number of real `*.cursor.sh` requests observed by the current proxy session.
+    pub observed_requests: i64,
+    /// Unix timestamp (ms) of the latest observed `*.cursor.sh` request, if any.
+    pub last_observed_at_ms: Option<i64>,
+    /// Path of the latest observed `*.cursor.sh` request, if any.
+    pub last_observed_path: Option<String>,
+}
+
+/// Live end-to-end diagnostic report from `harness.diagnose()`.
+#[derive(Debug, Clone, PartialEq, Eq, JsObject)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "diagnostic report maps independent boolean checks 1:1 across the JS boundary"
+)]
+pub struct TakeoverDiagnosticState {
+    pub proxy_running: bool,
+    pub proxy_url: Option<String>,
+    pub settings_applied: bool,
+    pub ca_state: CaState,
+    pub backend_attached: bool,
+    pub proxy_roundtrip_ok: bool,
+    pub proxy_roundtrip_ms: Option<i64>,
+    pub proxy_roundtrip_error: Option<String>,
+    pub observed_requests: i64,
+    pub last_observed_at_ms: Option<i64>,
+    pub last_observed_path: Option<String>,
+    pub agents_window_state: AgentsWindowPatchState,
+}
+
+impl From<HarnessTakeoverDiagnostic> for TakeoverDiagnosticState {
+    fn from(value: HarnessTakeoverDiagnostic) -> Self {
+        Self {
+            proxy_running: value.proxy_running,
+            proxy_url: value.proxy_url,
+            settings_applied: value.settings_applied,
+            ca_state: value.ca_state.into(),
+            backend_attached: value.backend_attached,
+            proxy_roundtrip_ok: value.proxy_roundtrip_ok,
+            proxy_roundtrip_ms: value
+                .proxy_roundtrip_ms
+                .map(|ms| i64::try_from(ms).unwrap_or(i64::MAX)),
+            proxy_roundtrip_error: value.proxy_roundtrip_error,
+            observed_requests: i64::try_from(value.observed_requests).unwrap_or(i64::MAX),
+            last_observed_at_ms: value.last_observed_at_ms,
+            last_observed_path: value.last_observed_path,
+            agents_window_state: value.agents_window_state.into(),
+        }
+    }
 }
 
 /// Cursor takeover: points Cursor at the local proxy, signs the certificates it
@@ -978,6 +1030,14 @@ impl Harness {
             }
         }
         Ok(status.into())
+    }
+
+    /// Runs an active end-to-end takeover self-check (local proxy listener,
+    /// HTTPS MITM round-trip, backend attachment, CA trust, observed Cursor
+    /// traffic, and Agents Window hook) without mutating Cursor settings.
+    pub async fn diagnose(this: Instance<Self>) -> Result<TakeoverDiagnosticState, HarnessError> {
+        let harness = this.with(|harness| Arc::clone(&harness.inner));
+        Ok(harness.diagnose().await.into())
     }
 
     /// Turns takeover on or off. Enabling fails, without touching Cursor, when
@@ -1547,7 +1607,7 @@ static EXCHANGE_STORE: OnceLock<cursor_capture::ExchangeStore> = OnceLock::new()
 #[cfg(feature = "cursor-capture")]
 static CAPTURE_ENABLED: OnceLock<Arc<std::sync::atomic::AtomicBool>> = OnceLock::new();
 
-fn shared_call_store() -> CallStore {
+pub(crate) fn shared_call_store() -> CallStore {
     if let Some(store) = CALL_STORE.get() {
         return store.clone();
     }

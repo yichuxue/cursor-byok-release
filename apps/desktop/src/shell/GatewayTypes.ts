@@ -1,4 +1,5 @@
 import type {
+  AgentsWindowPatchState,
   AskQuestionSettings,
   BackupExportRequest,
   BackupExportResult,
@@ -102,6 +103,24 @@ export interface CursorProxyState {
   settingsApplied: boolean;
   proxyUrl?: string | null;
   caInstallCommand?: string | null;
+  observedRequests?: number;
+  lastObservedAtMs?: number | null;
+  lastObservedPath?: string | null;
+}
+
+export interface TakeoverDiagnostic {
+  proxyRunning: boolean;
+  proxyUrl?: string | null;
+  settingsApplied: boolean;
+  caState: string;
+  backendAttached: boolean;
+  proxyRoundtripOk: boolean;
+  proxyRoundtripMs?: number | null;
+  proxyRoundtripError?: string | null;
+  observedRequests: number;
+  lastObservedAtMs?: number | null;
+  lastObservedPath?: string | null;
+  agentsWindowState: AgentsWindowPatchState;
 }
 
 export interface Snapshot {
@@ -148,6 +167,7 @@ export interface CallRow {
   httpStatus?: number | null;
   status: string;
   sendState: string;
+  errorMessage?: string | null;
   createdMs: number;
   durationMs: number;
   inputTokens: number;
@@ -367,6 +387,7 @@ export interface DesktopGateway {
   shutdown(): Promise<void>;
   initializeCa(): Promise<void>;
   setCursorEnabled(enabled: boolean): Promise<void>;
+  diagnoseTakeover?(): Promise<TakeoverDiagnostic>;
   remoteSshHosts(): Promise<RemoteSshHost[]>;
   configureRemoteSsh(alias: string): Promise<RemoteSshHost>;
   removeRemoteSsh(alias: string): Promise<RemoteSshRemoveResult>;

@@ -19,7 +19,6 @@ use std::{
 };
 
 use bytes::Bytes;
-#[cfg(feature = "cursor-capture")]
 use chrono::Utc;
 use futures_util::{Stream, StreamExt as _};
 use hudsucker::{
@@ -49,10 +48,47 @@ use super::{
 
 /// The header the local backend reads to know where the request was going.
 pub const UPSTREAM_URL_HEADER: &str = "x-server-upstream-url";
+/// Internal request header attached by our patched `agent-host-daemon`
+/// (`daemon.cjs`) when per-model `LocalLoopEnrollmentLatch` isolation is
+/// active. Always stripped before forwarding to Cursor's upstream host.
+pub const PER_MODEL_LATCH_HEADER: &str = "x-cursor-byok-per-model-latch";
+/// Internal probe header used by [`super::CursorHarness::diagnose`] so the
+/// local proxy round-trip check never fakes real Cursor traffic. Always
+/// stripped before routing to the local backend or upstream.
+pub const SELF_CHECK_HEADER: &str = "x-cursor-byok-self-check";
 /// Internal response header set by `backend::proxy` when a locally routed
 /// request was forwarded upstream, stripped by `CursorRelay` before returning.
 #[cfg(feature = "cursor-capture")]
 pub const ROUTE_HEADER: &str = "x-cursor-byok-route";
+
+/// Synchronized counters for decrypted `*.cursor.sh` requests observed by the
+/// currently running local proxy instance.
+#[derive(Debug, Default)]
+pub struct ProxyTelemetry {
+    snapshot: Mutex<ProxyTrafficSnapshot>,
+}
+
+/// Point-in-time view of real `*.cursor.sh` traffic handled by the local proxy.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ProxyTrafficSnapshot {
+    pub observed_requests: u64,
+    pub last_observed_at_ms: Option<i64>,
+    pub last_observed_path: Option<String>,
+}
+
+impl ProxyTelemetry {
+    pub fn record(&self, path: &str) {
+        let mut snapshot = self.snapshot.lock();
+        snapshot.observed_requests = snapshot.observed_requests.saturating_add(1);
+        snapshot.last_observed_at_ms = Some(Utc::now().timestamp_millis());
+        snapshot.last_observed_path = Some(path.to_owned());
+    }
+
+    #[must_use]
+    pub fn snapshot(&self) -> ProxyTrafficSnapshot {
+        self.snapshot.lock().clone()
+    }
+}
 
 /// Capture sink and live toggle injected into the MITM proxy when the
 /// `cursor-capture` feature is enabled.
@@ -144,6 +180,7 @@ pub struct ProxyRuntime {
 
 struct LiveProxy {
     started: StartedProxy,
+    telemetry: Arc<ProxyTelemetry>,
     shutdown: CancellationToken,
     tunnels: TunnelTracker,
     tunnel_drain: TunnelDrain,
@@ -170,6 +207,16 @@ impl ProxyRuntime {
     #[must_use]
     pub fn port(&self) -> Option<u16> {
         self.live().map(|live| live.started.port)
+    }
+
+    /// Snapshot of decrypted `*.cursor.sh` traffic handled by the current
+    /// running proxy instance (zeroed when the proxy is stopped).
+    #[must_use]
+    pub fn traffic(&self) -> ProxyTrafficSnapshot {
+        self.live()
+            .map_or_else(ProxyTrafficSnapshot::default, |live| {
+                live.telemetry.snapshot()
+            })
     }
 
     fn live(&self) -> Option<&LiveProxy> {
@@ -201,6 +248,7 @@ impl ProxyRuntime {
         let (stop, done) = oneshot::channel();
         let shutdown = CancellationToken::new();
         let (tunnels, tunnel_drain) = TunnelTracker::new();
+        let telemetry = Arc::new(ProxyTelemetry::default());
         let authority = RcgenAuthority::new(
             ca.into_issuer(),
             RCGEN_CACHE_SIZE,
@@ -213,6 +261,7 @@ impl ProxyRuntime {
             .with_http_handler(CursorRelay {
                 routing,
                 proxy_port: address.port(),
+                telemetry: Arc::clone(&telemetry),
                 shutdown: shutdown.clone(),
                 tunnels: tunnels.clone(),
                 #[cfg(feature = "cursor-capture")]
@@ -236,6 +285,7 @@ impl ProxyRuntime {
         });
         self.listener = Some(LiveProxy {
             started: started.clone(),
+            telemetry,
             shutdown,
             tunnels,
             tunnel_drain,
@@ -255,6 +305,7 @@ impl ProxyRuntime {
             stop,
             mut task,
             started: _,
+            telemetry: _,
         }) = self.listener.take()
         else {
             return;
@@ -426,10 +477,17 @@ enum PreparedRelay {
     Immediate(Response<Body>),
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum RelayOrigin {
+    Client,
+    SelfCheck,
+}
+
 #[derive(Clone)]
 struct CursorRelay {
     routing: Routing,
     proxy_port: u16,
+    telemetry: Arc<ProxyTelemetry>,
     shutdown: CancellationToken,
     tunnels: TunnelTracker,
     #[cfg(feature = "cursor-capture")]
@@ -439,7 +497,7 @@ struct CursorRelay {
 }
 
 impl CursorRelay {
-    fn prepare_relay(&mut self, mut request: Request<Body>) -> PreparedRelay {
+    fn prepare_relay(&mut self, mut request: Request<Body>, origin: RelayOrigin) -> PreparedRelay {
         let original = request.uri().clone();
         let host = original.host().unwrap_or_default().to_owned();
         let path = original.path().to_owned();
@@ -463,7 +521,8 @@ impl CursorRelay {
         #[cfg(feature = "cursor-capture")]
         {
             self.in_flight = None;
-            if method != Method::CONNECT
+            if origin == RelayOrigin::Client
+                && method != Method::CONNECT
                 && is_cursor_host(&host)
                 && let Some(capture) = &self.capture
                 && capture.enabled.load(Ordering::Relaxed)
@@ -490,6 +549,9 @@ impl CursorRelay {
                     routed_to_backend: backend.is_some(),
                 });
             }
+        }
+        if origin == RelayOrigin::SelfCheck && backend.is_none() {
+            return PreparedRelay::Immediate(rejected_response(StatusCode::SERVICE_UNAVAILABLE));
         }
 
         if let Some(backend) = backend {
@@ -730,7 +792,7 @@ impl HttpHandler for CursorRelay {
     async fn handle_request(
         &mut self,
         _ctx: &HttpContext,
-        request: Request<Body>,
+        mut request: Request<Body>,
     ) -> RequestOrResponse {
         if self.shutdown.is_cancelled() {
             return rejected_response(StatusCode::SERVICE_UNAVAILABLE).into();
@@ -762,6 +824,15 @@ impl HttpHandler for CursorRelay {
             return rejected_response(StatusCode::BAD_GATEWAY).into();
         }
 
+        let origin = if request.headers_mut().remove(SELF_CHECK_HEADER).is_some() {
+            RelayOrigin::SelfCheck
+        } else {
+            RelayOrigin::Client
+        };
+        if is_cursor_host(&host) && origin == RelayOrigin::Client {
+            self.telemetry.record(original.path());
+        }
+
         if is_cursor_host(&host) && is_agent_websocket_upgrade(&original, request.headers()) {
             tracing::info!(
                 path = AGENT_RUN_WEBSOCKET_PATH,
@@ -771,10 +842,12 @@ impl HttpHandler for CursorRelay {
         }
 
         if request.headers().contains_key(UPGRADE) {
+            request.headers_mut().remove(UPSTREAM_URL_HEADER);
+            request.headers_mut().remove(PER_MODEL_LATCH_HEADER);
             return request.into();
         }
 
-        match self.prepare_relay(request) {
+        match self.prepare_relay(request, origin) {
             PreparedRelay::Local(local_request) => local_request.into(),
             PreparedRelay::Upstream(upstream_request) => {
                 self.forward_via_upstream(upstream_request).await.into()
@@ -878,6 +951,8 @@ async fn build_outbound_request(
             .and_then(|value| value.trim().parse::<u64>().ok())
             .is_some_and(|len| len > 0);
     headers.remove(UPSTREAM_URL_HEADER);
+    headers.remove(PER_MODEL_LATCH_HEADER);
+    headers.remove(SELF_CHECK_HEADER);
     headers.remove(header::HOST);
     remove_hop_by_hop_headers(&mut headers);
 
@@ -1881,6 +1956,7 @@ mod tests {
         let relay = CursorRelay {
             routing: routing.clone(),
             proxy_port: 0,
+            telemetry: Arc::new(ProxyTelemetry::default()),
             shutdown: CancellationToken::new(),
             tunnels,
             #[cfg(feature = "cursor-capture")]
@@ -1927,13 +2003,14 @@ mod tests {
         let mut relay = CursorRelay {
             routing: routing.clone(),
             proxy_port: 0,
+            telemetry: Arc::new(ProxyTelemetry::default()),
             shutdown: CancellationToken::new(),
             tunnels,
             capture: Some(capture.clone()),
             in_flight: None,
         };
         let req = Request::post(url).body(Body::from("req")).unwrap();
-        let forwarded = match relay.prepare_relay(req) {
+        let forwarded = match relay.prepare_relay(req, RelayOrigin::Client) {
             PreparedRelay::Local(req) | PreparedRelay::Upstream(req) => req,
             PreparedRelay::Immediate(_) => panic!("expected forwarded request"),
         };

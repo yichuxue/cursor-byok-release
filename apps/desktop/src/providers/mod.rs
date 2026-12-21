@@ -17,7 +17,7 @@ use url::Url;
 
 use crate::{
     Error, Result,
-    calls::CallRecorder,
+    calls::{CallRecorder, CallStore, NewLlmCall, provider_request_url},
     model::{CatalogModel, ModelInvocation},
     provider::ProviderStream,
 };
@@ -631,11 +631,14 @@ impl ProviderStore {
         Ok(results)
     }
 
-    /// Asks one model on its own protocol, the way the model row's test does.
+    /// Asks one model on its own protocol, the way the model row's test does,
+    /// optionally persisting the attempt to `calls` and observing `cancellation`.
     pub(crate) async fn test_model(
         &self,
         provider_id: &str,
         model_id: &str,
+        calls: Option<&CallStore>,
+        cancellation: Option<&CancellationToken>,
     ) -> Result<detect::Detection> {
         let target = if provider_id == store::LOCAL_MAGPIE_PROVIDER_ID {
             if self.store.local_magpie_meta().is_none() {
@@ -650,14 +653,40 @@ impl ProviderStore {
         let url = Url::parse(&target.base_url)
             .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
         let client = self.http.probe_client_for(&url)?;
-        Ok(detect::test_model(
+        if cancellation.is_some_and(CancellationToken::is_cancelled) {
+            return Err(Error::Cancelled);
+        }
+        let call_entry = match calls {
+            Some(calls) => Some(start_test_recorder(calls, provider_id, &target).await),
+            None => None,
+        };
+        let _cancel_guard = call_entry
+            .as_ref()
+            .map(|(_, recorder)| recorder.cancel_on_drop());
+        let recorder = call_entry.as_ref().map(|(_, recorder)| recorder);
+        let probe_fut = detect::test_model_recorded(
             &client,
             &target.base_url,
             &target.secret,
             target.protocol,
             &target.upstream_model_id,
-        )
-        .await)
+            recorder,
+        );
+        let mut detection = match cancellation {
+            Some(token) => tokio::select! {
+                biased;
+                () = token.cancelled() => {
+                    if let Some(recorder) = recorder {
+                        recorder.cancelled().await;
+                    }
+                    return Err(Error::Cancelled);
+                }
+                detection = probe_fut => detection,
+            },
+            None => probe_fut.await,
+        };
+        detection.call_id = call_entry.map(|(call_id, _)| call_id);
+        Ok(detection)
     }
 
     /// Tests all (or the specified subset of) models on a provider in parallel
@@ -667,6 +696,7 @@ impl ProviderStore {
         &self,
         provider_id: &str,
         model_ids: Option<&[String]>,
+        calls: Option<&CallStore>,
     ) -> Result<Vec<detect::Detection>> {
         const MAX_CONCURRENCY: usize = 6;
 
@@ -708,16 +738,28 @@ impl ProviderStore {
         let mut handles = Vec::with_capacity(targets.len());
         for (client, target) in targets {
             let semaphore = Arc::clone(&semaphore);
+            let calls = calls.cloned();
+            let provider_id = provider_id.to_owned();
             handles.push(tokio::spawn(async move {
                 let _permit = semaphore.acquire_owned().await;
-                detect::test_model(
+                let recorded = match calls.as_ref() {
+                    Some(calls) => Some(start_test_recorder(calls, &provider_id, &target).await),
+                    None => None,
+                };
+                let _cancel_guard = recorded
+                    .as_ref()
+                    .map(|(_, recorder)| recorder.cancel_on_drop());
+                let mut detection = detect::test_model_recorded(
                     &client,
                     &target.base_url,
                     &target.secret,
                     target.protocol,
                     &target.upstream_model_id,
+                    recorded.as_ref().map(|(_, recorder)| recorder),
                 )
-                .await
+                .await;
+                detection.call_id = recorded.map(|(call_id, _)| call_id);
+                detection
             }));
         }
 
@@ -788,6 +830,62 @@ impl ProviderStore {
         let client = self.http.probe_client_for(&url)?;
         Ok(detect::detect_models(&client, &base_url, secret, models).await)
     }
+}
+
+fn sanitize_request_url(raw: &str) -> String {
+    if let Ok(mut parsed) = Url::parse(raw) {
+        parsed.set_query(None);
+        parsed.set_fragment(None);
+        let _ = parsed.set_username("");
+        let _ = parsed.set_password(None);
+        return parsed.into();
+    }
+    raw.split(['?', '#']).next().unwrap_or(raw).to_owned()
+}
+
+async fn start_test_recorder(
+    calls: &CallStore,
+    provider_id: &str,
+    target: &store::ResolvedTestTarget,
+) -> (String, CallRecorder) {
+    let call_id = format!("model-test-{}", uuid::Uuid::new_v4());
+    let model_hash = store::custom_model_id(provider_id, &target.upstream_model_id);
+    let coord = provider_request_url(&model_hash);
+    let raw_request_url = detect::detect_base(&target.base_url, target.protocol)
+        .and_then(|stored| {
+            client::resolve_endpoint(&stored, target.protocol, &target.upstream_model_id)
+        })
+        .unwrap_or_else(|_| target.base_url.clone());
+    let request_url = sanitize_request_url(&raw_request_url);
+    let display_name = if target.display_name.trim().is_empty() {
+        target.upstream_model_id.clone()
+    } else {
+        target.display_name.clone()
+    };
+    let recorder = CallRecorder::start(
+        calls.clone(),
+        NewLlmCall {
+            call_id: call_id.clone(),
+            run_id: "model-test".into(),
+            conversation_id: String::new(),
+            provider_call_index: 0,
+            model_hash,
+            provider_type: coord.provider,
+            provider_url: coord.url,
+            request_type: target.protocol.as_str().into(),
+            request_url,
+            model_id: target.upstream_model_id.clone(),
+            display_name,
+            reasoning_effort: None,
+            fast: false,
+            message_count: 1,
+            tool_count: 0,
+            detailed: false,
+        },
+    )
+    .await;
+    recorder.set_price(target.price.clone());
+    (call_id, recorder)
 }
 
 fn same_origin(left: &Url, right: &Url) -> bool {
@@ -980,7 +1078,10 @@ mod tests {
             )
             .unwrap();
 
-        let results = store.test_all_models(&provider_id, None).await.unwrap();
+        let results = store
+            .test_all_models(&provider_id, None, None)
+            .await
+            .unwrap();
         server.await.unwrap();
         assert_eq!(
             results.iter().map(|r| r.model.as_str()).collect::<Vec<_>>(),

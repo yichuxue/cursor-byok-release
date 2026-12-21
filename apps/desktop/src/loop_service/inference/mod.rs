@@ -34,13 +34,14 @@ use crate::{
         overflow, project,
         response_info::{ResponseEncoder, stream_response},
         run_ready, subagent_models,
+        upstream_sse::RecorderCancelGuard,
     },
     model::{CUSTOM_MODEL_ID_PREFIX, CatalogModel, ModelInvocation, ModelLatency},
     protocol::{
         self,
         proto::{agent::v1 as agent, inference::v1 as pb},
     },
-    provider::ModelEvent,
+    provider::{FinishReason, ModelEvent},
     providers::ProviderStore,
     saturating,
 };
@@ -85,6 +86,12 @@ const MAX_HANDSHAKE_FAILURES: usize = 1_024;
 /// before it is swept on subsequent run starts, preventing unbounded growth
 /// if a client never opens `RunInferenceSSE` or never sends `FinishRun`.
 const UPSTREAM_ROUTE_TTL: Duration = Duration::from_hours(1);
+/// How long a closed legacy `RunSSE` rendezvous slot waits for an in-flight
+/// `BidiAppend(0)` to attach and replay its terminal outcome before sweeping.
+const LEGACY_CLOSED_SLOT_TTL: Duration = Duration::from_secs(60);
+const OFFICIAL_CURSOR_ORIGIN: &str = "https://api2.cursor.sh";
+const OFFICIAL_RUN_INFERENCE_SSE_PATH: &str = "/aiserver.v1.InferenceService/RunInferenceSSE";
+const OFFICIAL_AGENT_RUN_SSE_PATH: &str = "/agent.v1.AgentService/RunSSE";
 /// The `RunInferenceInvocationError` codes Cursor reads: 13 is an internal
 /// failure, 3 is a rejected argument, matching gRPC's own numbering.
 const INVOCATION_CODE_INTERNAL: i32 = 13;
@@ -95,10 +102,233 @@ struct FailedHandshake {
     expires_at: Instant,
 }
 
+struct UpstreamEntry {
+    started: Instant,
+    token: u64,
+    recorder: Option<CallRecorder>,
+    unclaimed_cancel: Option<RecorderCancelGuard>,
+}
+
+#[derive(Clone, Debug)]
+enum LegacyOutcome {
+    Completed(FinishReason),
+    Failed(String),
+    Cancelled,
+}
+
+#[derive(Debug)]
+enum LegacySlotState {
+    Waiting {
+        status: Option<u16>,
+        outcome: Option<LegacyOutcome>,
+        closed_at: Option<Instant>,
+    },
+    Attached {
+        recorder: CallRecorder,
+        cancel: Option<RecorderCancelGuard>,
+        pending_status: Option<u16>,
+    },
+}
+
+struct LegacySlotEntry {
+    started: Instant,
+    token: u64,
+    slot: Arc<Mutex<LegacySlotState>>,
+}
+
+struct LegacySlotCleanup {
+    upstream: Weak<Mutex<UpstreamTracking>>,
+    request_id: String,
+    token: u64,
+}
+
+impl LegacySlotCleanup {
+    fn remove(self) {
+        let Some(upstream) = self.upstream.upgrade() else {
+            return;
+        };
+        let mut tracking = upstream.lock();
+        if tracking
+            .legacy_slots
+            .get(&self.request_id)
+            .is_some_and(|entry| entry.token == self.token)
+        {
+            tracking.legacy_slots.remove(&self.request_id);
+        }
+    }
+}
+
+/// Rendezvous handle owned by an active legacy `AgentService/RunSSE` stream.
+///
+/// If `RunSSE` runs ahead of `BidiAppend(0)`, HTTP status and terminal outcome
+/// are buffered until `start_legacy_upstream_call` attaches the `CallRecorder`.
+/// Dropping an unfinished handle cancels the attached recorder (or marks the
+/// waiting slot cancelled for late attachment).
+pub(crate) struct LegacyStreamHandle {
+    slot: Arc<Mutex<LegacySlotState>>,
+    cleanup: Option<LegacySlotCleanup>,
+}
+
+impl std::fmt::Debug for LegacyStreamHandle {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("LegacyStreamHandle")
+            .finish_non_exhaustive()
+    }
+}
+
+impl LegacyStreamHandle {
+    pub(crate) fn is_finished(&self) -> bool {
+        match &*self.slot.lock() {
+            LegacySlotState::Waiting { outcome, .. } => outcome.is_some(),
+            LegacySlotState::Attached { recorder, .. } => recorder.is_finished(),
+        }
+    }
+
+    pub(crate) async fn response_headers(&self, status: u16) {
+        let attached = {
+            let mut state = self.slot.lock();
+            match &mut *state {
+                LegacySlotState::Waiting {
+                    status: observed, ..
+                } => {
+                    *observed = Some(status);
+                    None
+                }
+                LegacySlotState::Attached {
+                    recorder,
+                    pending_status,
+                    ..
+                } => {
+                    *pending_status = None;
+                    Some(recorder.clone())
+                }
+            }
+        };
+        if let Some(recorder) = attached {
+            recorder.response_headers(status).await;
+        }
+    }
+
+    pub(crate) async fn completed(&self, reason: FinishReason) {
+        let attached = {
+            let mut state = self.slot.lock();
+            match &mut *state {
+                LegacySlotState::Waiting { outcome, .. } => {
+                    if outcome.is_none() {
+                        *outcome = Some(LegacyOutcome::Completed(reason));
+                    }
+                    None
+                }
+                LegacySlotState::Attached {
+                    recorder,
+                    pending_status,
+                    ..
+                } => Some((recorder.clone(), pending_status.take())),
+            }
+        };
+        if let Some((recorder, pending_status)) = attached {
+            if let Some(status) = pending_status {
+                recorder.response_headers(status).await;
+            }
+            recorder.completed(reason).await;
+        }
+    }
+
+    pub(crate) async fn failed(&self, error: &Error) {
+        let attached = {
+            let mut state = self.slot.lock();
+            match &mut *state {
+                LegacySlotState::Waiting { outcome, .. } => {
+                    if outcome.is_none() {
+                        *outcome = Some(if matches!(error, Error::Cancelled) {
+                            LegacyOutcome::Cancelled
+                        } else {
+                            LegacyOutcome::Failed(error.to_string())
+                        });
+                    }
+                    None
+                }
+                LegacySlotState::Attached {
+                    recorder,
+                    pending_status,
+                    ..
+                } => Some((recorder.clone(), pending_status.take())),
+            }
+        };
+        if let Some((recorder, pending_status)) = attached {
+            if let Some(status) = pending_status {
+                recorder.response_headers(status).await;
+            }
+            recorder.failed(error).await;
+        }
+    }
+}
+
+impl Drop for LegacyStreamHandle {
+    fn drop(&mut self) {
+        let (cancel, remove_slot) = {
+            let mut state = self.slot.lock();
+            match &mut *state {
+                LegacySlotState::Waiting {
+                    outcome, closed_at, ..
+                } => {
+                    if outcome.is_none() {
+                        *outcome = Some(LegacyOutcome::Cancelled);
+                    }
+                    *closed_at = Some(Instant::now());
+                    (None, false)
+                }
+                LegacySlotState::Attached { cancel, .. } => (cancel.take(), true),
+            }
+        };
+        if remove_slot && let Some(cleanup) = self.cleanup.take() {
+            cleanup.remove();
+        }
+        drop(cancel);
+    }
+}
+
+async fn apply_legacy_outcome(recorder: &CallRecorder, outcome: LegacyOutcome) {
+    match outcome {
+        LegacyOutcome::Completed(reason) => recorder.completed(reason).await,
+        LegacyOutcome::Failed(message) => recorder.failed(&Error::Provider(message)).await,
+        LegacyOutcome::Cancelled => recorder.cancelled().await,
+    }
+}
+
 #[derive(Default)]
 struct UpstreamTracking {
     next_token: u64,
-    entries: HashMap<String, (Instant, u64)>,
+    entries: HashMap<String, UpstreamEntry>,
+    legacy_slots: HashMap<String, LegacySlotEntry>,
+}
+
+impl UpstreamTracking {
+    fn sweep_expired(&mut self, routes: &mut HashMap<String, InferenceRoute>, now: Instant) {
+        self.entries.retain(|id, entry| {
+            let keep = now.saturating_duration_since(entry.started) < UPSTREAM_ROUTE_TTL;
+            if !keep && matches!(routes.get(id), Some(InferenceRoute::Upstream)) {
+                routes.remove(id);
+            }
+            keep
+        });
+        self.legacy_slots.retain(|_, entry| {
+            let state = entry.slot.lock();
+            match &*state {
+                LegacySlotState::Waiting {
+                    closed_at: Some(closed),
+                    ..
+                } => now.saturating_duration_since(*closed) < LEGACY_CLOSED_SLOT_TTL,
+                LegacySlotState::Waiting {
+                    closed_at: None, ..
+                }
+                | LegacySlotState::Attached { .. } => {
+                    now.saturating_duration_since(entry.started) < UPSTREAM_ROUTE_TTL
+                }
+            }
+        });
+    }
 }
 
 #[derive(Clone)]
@@ -112,6 +342,8 @@ pub(crate) struct InferenceService {
     knowledge: KnowledgeService,
     calls: CallStore,
     official_catalog: OfficialCatalog,
+    default_model: watch::Receiver<Option<String>>,
+    hide_official_models: watch::Receiver<bool>,
     auto_review_model: watch::Receiver<Option<String>>,
     ask_question: watch::Receiver<AskQuestionSettings>,
     subagent_mode: watch::Receiver<SubagentMode>,
@@ -339,23 +571,36 @@ pub(crate) struct UpstreamSubscription {
     service: InferenceService,
     request_id: String,
     token: Option<u64>,
+    recorder: Option<CallRecorder>,
+    cancel: Option<RecorderCancelGuard>,
+}
+
+impl UpstreamSubscription {
+    pub(crate) fn take_recorder(&mut self) -> (Option<CallRecorder>, Option<RecorderCancelGuard>) {
+        (self.recorder.take(), self.cancel.take())
+    }
 }
 
 impl Drop for UpstreamSubscription {
     fn drop(&mut self) {
-        let mut routes = self.service.state.lock();
-        let mut upstream = self.service.upstream.lock();
-        let matches_instance = match (self.token, upstream.entries.get(&self.request_id)) {
-            (Some(expected), Some(&(_, current))) => current == expected,
-            (None, None) => true,
-            _ => false,
-        };
-        if matches_instance {
-            upstream.entries.remove(&self.request_id);
-            if matches!(routes.get(&self.request_id), Some(InferenceRoute::Upstream)) {
-                routes.remove(&self.request_id);
+        let removed = {
+            let mut routes = self.service.state.lock();
+            let mut upstream = self.service.upstream.lock();
+            let matches_instance = match (self.token, upstream.entries.get(&self.request_id)) {
+                (Some(expected), Some(entry)) => entry.token == expected,
+                (None, None) => true,
+                _ => false,
+            };
+            if matches_instance {
+                if matches!(routes.get(&self.request_id), Some(InferenceRoute::Upstream)) {
+                    routes.remove(&self.request_id);
+                }
+                upstream.entries.remove(&self.request_id)
+            } else {
+                None
             }
-        }
+        };
+        drop(removed);
     }
 }
 
@@ -382,6 +627,8 @@ impl InferenceService {
     /// with local Auto-Review classification disabled and default `AskQuestion` settings.
     #[cfg(test)]
     pub fn new(providers: ProviderStore, knowledge: KnowledgeService, calls: CallStore) -> Self {
+        let (_, default_model) = watch::channel(None);
+        let (_, hide_official_models) = watch::channel(false);
         let (_, auto_review_model) = watch::channel(None);
         let (_, ask_question) = watch::channel(AskQuestionSettings::default());
         let (_, subagent_mode) = watch::channel(SubagentMode::default());
@@ -390,6 +637,8 @@ impl InferenceService {
             providers,
             knowledge,
             calls,
+            default_model,
+            hide_official_models,
             auto_review_model,
             ask_question,
             subagent_mode,
@@ -398,12 +647,19 @@ impl InferenceService {
     }
 
     /// The service over custom providers, the rule store, the call log, and
-    /// live subscriptions to the Auto-Review model, `AskQuestion`, subagent mode,
-    /// and Grok CLI side-call model overrides.
+    /// live subscriptions to the default BYOK model, official-model visibility,
+    /// Auto-Review model, `AskQuestion`, subagent mode, and Grok CLI side-call
+    /// model overrides.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "wires shared runtime stores and live settings channels once at startup"
+    )]
     pub fn with_settings(
         providers: ProviderStore,
         knowledge: KnowledgeService,
         calls: CallStore,
+        default_model: watch::Receiver<Option<String>>,
+        hide_official_models: watch::Receiver<bool>,
         auto_review_model: watch::Receiver<Option<String>>,
         ask_question: watch::Receiver<AskQuestionSettings>,
         subagent_mode: watch::Receiver<SubagentMode>,
@@ -419,11 +675,32 @@ impl InferenceService {
             knowledge,
             calls,
             official_catalog: OfficialCatalog::new(),
+            default_model,
+            hide_official_models,
             auto_review_model,
             ask_question,
             subagent_mode,
             grok_side_call_models,
         }
+    }
+
+    /// Attaches a live default BYOK model channel in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_default_model(mut self, default_model: watch::Receiver<Option<String>>) -> Self {
+        self.default_model = default_model;
+        self
+    }
+
+    /// Attaches a live `hide_official_models` channel in tests.
+    #[cfg(test)]
+    #[must_use]
+    pub fn with_hide_official_models(
+        mut self,
+        hide_official_models: watch::Receiver<bool>,
+    ) -> Self {
+        self.hide_official_models = hide_official_models;
+        self
     }
 
     /// Attaches a shared token-scoped [`OfficialCatalog`] to this service.
@@ -519,10 +796,24 @@ impl InferenceService {
         decision(waiting).await.map(Some)
     }
 
+    #[cfg(test)]
     async fn begin_with(
         &self,
         request_id: &str,
         resolve: impl std::future::Future<Output = Result<InferenceRoute>>,
+    ) -> Result<InferenceRoute> {
+        self.begin_with_resolved(request_id, async move {
+            resolve.await.map(|route| (route, None))
+        })
+        .await
+    }
+
+    async fn begin_with_resolved(
+        &self,
+        request_id: &str,
+        resolve: impl std::future::Future<
+            Output = Result<(InferenceRoute, Option<(CallRecorder, RecorderCancelGuard)>)>,
+        >,
     ) -> Result<InferenceRoute> {
         use futures_util::FutureExt;
         let claim = {
@@ -548,39 +839,46 @@ impl InferenceService {
             id: request_id,
         };
         self.changed.notify_waiters();
-        let result = resolve.await;
-        match &result {
-            Ok(route) => {
+        let resolved = resolve.await;
+        let result = match resolved {
+            Ok((route, upstream_call)) => {
                 self.failures.lock().remove(request_id);
                 let now = Instant::now();
-                let mut routes = self.state.lock();
-                let mut upstream = self.upstream.lock();
-                upstream.entries.retain(|id, (started, _)| {
-                    let keep = now.saturating_duration_since(*started) < UPSTREAM_ROUTE_TTL;
-                    if !keep && matches!(routes.get(id), Some(InferenceRoute::Upstream)) {
-                        routes.remove(id);
+                let replaced = {
+                    let mut routes = self.state.lock();
+                    let mut upstream = self.upstream.lock();
+                    upstream.sweep_expired(&mut routes, now);
+                    routes.insert(request_id.into(), route.clone());
+                    match &route {
+                        InferenceRoute::Upstream => {
+                            upstream.next_token = upstream.next_token.wrapping_add(1);
+                            let token = upstream.next_token;
+                            let (recorder, unclaimed_cancel) = match upstream_call {
+                                Some((recorder, cancel)) => (Some(recorder), Some(cancel)),
+                                None => (None, None),
+                            };
+                            upstream.entries.insert(
+                                request_id.into(),
+                                UpstreamEntry {
+                                    started: now,
+                                    token,
+                                    recorder,
+                                    unclaimed_cancel,
+                                },
+                            )
+                        }
+                        InferenceRoute::Local(_) => upstream.entries.remove(request_id),
                     }
-                    keep
-                });
-                routes.insert(request_id.into(), route.clone());
-                match route {
-                    InferenceRoute::Upstream => {
-                        upstream.next_token = upstream.next_token.wrapping_add(1);
-                        let token = upstream.next_token;
-                        upstream.entries.insert(request_id.into(), (now, token));
-                    }
-                    InferenceRoute::Local(_) => {
-                        upstream.entries.remove(request_id);
-                    }
-                }
-                drop(upstream);
-                drop(routes);
+                };
+                drop(replaced);
                 self.changed.notify_waiters();
+                Ok(route)
             }
             Err(error) => {
-                self.fail_handshake(request_id, error);
+                self.fail_handshake(request_id, &error);
+                Err(error)
             }
-        }
+        };
         let _ = publish.send(
             result
                 .as_ref()
@@ -615,16 +913,284 @@ impl InferenceService {
         message: &pb::RunInferenceClientMessage,
         headers: &HeaderMap,
     ) -> Result<InferenceRoute> {
-        self.begin_with(request_id, async {
-            self.resolve_start(request_id, message, headers)
+        self.begin_with_resolved(request_id, async {
+            let route = self.resolve_start(request_id, message, headers)?;
+            let recorded = if matches!(route, InferenceRoute::Upstream)
+                && let Some(pb::run_inference_client_message::Message::RunRequest(run)) =
+                    message.message.as_ref()
+            {
+                let model_id = run
+                    .requested_model
+                    .as_ref()
+                    .map(|model| model.model_id.as_str())
+                    .filter(|id| !id.is_empty())
+                    .unwrap_or("cursor");
+                let request_url = official_request_url(headers, OFFICIAL_RUN_INFERENCE_SSE_PATH);
+                Some(
+                    self.start_official_call(
+                        request_id,
+                        &run.conversation_id,
+                        model_id,
+                        "cursor-run-sse",
+                        &request_url,
+                    )
+                    .await,
+                )
+            } else {
+                None
+            };
+            Ok((route, recorded))
         })
         .await
     }
 
+    async fn start_official_call(
+        &self,
+        request_id: &str,
+        conversation_id: &str,
+        model_id: &str,
+        request_type: &str,
+        request_url: &str,
+    ) -> (CallRecorder, RecorderCancelGuard) {
+        let call_id = format!("cursor:{request_id}:{}", uuid::Uuid::new_v4().simple());
+        let recorder = CallRecorder::start(
+            self.calls.clone(),
+            NewLlmCall {
+                call_id,
+                run_id: "cursor-official".to_owned(),
+                conversation_id: conversation_id.to_owned(),
+                provider_call_index: 0,
+                model_hash: String::new(),
+                provider_type: "cursor".to_owned(),
+                provider_url: OFFICIAL_CURSOR_ORIGIN.to_owned(),
+                request_type: request_type.to_owned(),
+                request_url: request_url.to_owned(),
+                model_id: model_id.to_owned(),
+                display_name: model_id.to_owned(),
+                reasoning_effort: None,
+                fast: false,
+                message_count: 0,
+                tool_count: 0,
+                detailed: false,
+            },
+        )
+        .await;
+        recorder.set_price(None);
+        let cancel = RecorderCancelGuard::new(recorder.clone());
+        (recorder, cancel)
+    }
+
+    fn register_legacy_recorder(
+        &self,
+        request_id: &str,
+        recorder: &CallRecorder,
+        cancel: RecorderCancelGuard,
+    ) -> LegacyAttachAction {
+        let now = Instant::now();
+        let mut routes = self.state.lock();
+        let mut upstream = self.upstream.lock();
+        upstream.sweep_expired(&mut routes, now);
+        if let Some(existing) = upstream
+            .entries
+            .get(request_id)
+            .and_then(|entry| entry.recorder.clone())
+        {
+            return LegacyAttachAction::UseExisting {
+                existing,
+                loser_cancel: cancel,
+            };
+        }
+        if let Some(entry) = upstream.legacy_slots.get(request_id) {
+            let mut slot = entry.slot.lock();
+            match &*slot {
+                LegacySlotState::Attached {
+                    recorder: existing, ..
+                } => {
+                    return LegacyAttachAction::UseExisting {
+                        existing: existing.clone(),
+                        loser_cancel: cancel,
+                    };
+                }
+                LegacySlotState::Waiting {
+                    status,
+                    outcome,
+                    closed_at,
+                } => {
+                    let observed_status = *status;
+                    let observed_outcome = outcome.clone();
+                    let already_closed = closed_at.is_some();
+                    let (slot_cancel, replay_cancel, pending_status) = if observed_outcome.is_some()
+                    {
+                        (None, Some(cancel), None)
+                    } else {
+                        (Some(cancel), None, observed_status)
+                    };
+                    *slot = LegacySlotState::Attached {
+                        recorder: recorder.clone(),
+                        cancel: slot_cancel,
+                        pending_status,
+                    };
+                    drop(slot);
+                    if already_closed {
+                        upstream.legacy_slots.remove(request_id);
+                    }
+                    return LegacyAttachAction::Replay {
+                        status: observed_status,
+                        outcome: observed_outcome,
+                        cancel: replay_cancel,
+                    };
+                }
+            }
+        }
+        upstream.next_token = upstream.next_token.wrapping_add(1);
+        let token = upstream.next_token;
+        upstream.entries.insert(
+            request_id.to_owned(),
+            UpstreamEntry {
+                started: now,
+                token,
+                recorder: Some(recorder.clone()),
+                unclaimed_cancel: Some(cancel),
+            },
+        );
+        LegacyAttachAction::Inserted
+    }
+
+    /// Starts and tracks a `cursor_official` call record for a legacy
+    /// `AgentService/RunSSE` run initiated through `BidiAppend`.
+    pub async fn start_legacy_upstream_call(
+        &self,
+        request_id: &str,
+        conversation_id: &str,
+        model_id: &str,
+        headers: &HeaderMap,
+    ) -> CallRecorder {
+        if let Some(existing) = self.upstream_recorder(request_id) {
+            return existing;
+        }
+        let request_url = official_request_url(headers, OFFICIAL_AGENT_RUN_SSE_PATH);
+        let (recorder, cancel) = self
+            .start_official_call(
+                request_id,
+                conversation_id,
+                model_id,
+                "cursor-agent-sse",
+                &request_url,
+            )
+            .await;
+        match self.register_legacy_recorder(request_id, &recorder, cancel) {
+            LegacyAttachAction::Inserted => recorder,
+            LegacyAttachAction::UseExisting {
+                existing,
+                loser_cancel,
+            } => {
+                drop(loser_cancel);
+                existing
+            }
+            LegacyAttachAction::Replay {
+                status,
+                outcome,
+                cancel,
+            } => {
+                let _cancel = cancel;
+                if let Some(code) = status {
+                    recorder.response_headers(code).await;
+                }
+                if let Some(outcome) = outcome {
+                    apply_legacy_outcome(&recorder, outcome).await;
+                }
+                recorder
+            }
+        }
+    }
+
+    /// Returns the active `cursor_official` call recorder for `request_id`, if any.
+    pub fn upstream_recorder(&self, request_id: &str) -> Option<CallRecorder> {
+        let upstream = self.upstream.lock();
+        if let Some(recorder) = upstream
+            .entries
+            .get(request_id)
+            .and_then(|entry| entry.recorder.clone())
+        {
+            return Some(recorder);
+        }
+        upstream
+            .legacy_slots
+            .get(request_id)
+            .and_then(|entry| match &*entry.slot.lock() {
+                LegacySlotState::Attached { recorder, .. } => Some(recorder.clone()),
+                LegacySlotState::Waiting { .. } => None,
+            })
+    }
+
+    /// Claims an existing legacy `AgentService/RunSSE` recorder or registers a
+    /// waiting rendezvous slot when `RunSSE` arrives ahead of `BidiAppend(0)`.
+    /// Returns `None` when `request_id` already belongs to a `RunInferenceSSE` route.
+    pub fn claim_legacy_stream(&self, request_id: &str) -> Option<LegacyStreamHandle> {
+        let now = Instant::now();
+        let mut routes = self.state.lock();
+        if routes.contains_key(request_id) {
+            return None;
+        }
+        let mut upstream = self.upstream.lock();
+        upstream.sweep_expired(&mut routes, now);
+        drop(routes);
+        upstream.next_token = upstream.next_token.wrapping_add(1);
+        let token = upstream.next_token;
+        let state = match upstream
+            .entries
+            .remove(request_id)
+            .and_then(|entry| entry.recorder.map(|rec| (rec, entry.unclaimed_cancel)))
+        {
+            Some((recorder, unclaimed_cancel)) => {
+                let cancel =
+                    unclaimed_cancel.unwrap_or_else(|| RecorderCancelGuard::new(recorder.clone()));
+                LegacySlotState::Attached {
+                    recorder,
+                    cancel: Some(cancel),
+                    pending_status: None,
+                }
+            }
+            None => LegacySlotState::Waiting {
+                status: None,
+                outcome: None,
+                closed_at: None,
+            },
+        };
+        let slot = Arc::new(Mutex::new(state));
+        upstream.legacy_slots.insert(
+            request_id.to_owned(),
+            LegacySlotEntry {
+                started: now,
+                token,
+                slot: Arc::clone(&slot),
+            },
+        );
+        Some(LegacyStreamHandle {
+            slot,
+            cleanup: Some(LegacySlotCleanup {
+                upstream: Arc::downgrade(&self.upstream),
+                request_id: request_id.to_owned(),
+                token,
+            }),
+        })
+    }
+
+    fn resolve_default_local_model(&self) -> Option<CatalogModel> {
+        let local_models = self.providers.configured_models();
+        let preferred = self.default_model.borrow().clone();
+        crate::backend::catalog::select_default_local_model(&local_models, preferred.as_deref())
+            .cloned()
+    }
+
     /// Checks whether a model id resolves to a local BYOK model (including any
     /// `custom:` prefixed id) without letting BYOK display aliases hijack known
-    /// official slugs. Used to prevent leaking local models on fallback `BidiAppend`.
+    /// official slugs or Cursor's `"default"` Auto sentinel. Used to prevent
+    /// leaking local models on fallback `BidiAppend`.
     pub fn is_local_model(&self, model_id: &str, headers: &HeaderMap) -> Result<bool> {
+        if model_id == "default" {
+            return Ok(false);
+        }
         if model_id.starts_with(CUSTOM_MODEL_ID_PREFIX) || self.providers.model(model_id).is_some()
         {
             return Ok(true);
@@ -672,10 +1238,26 @@ impl InferenceService {
         };
         let reserved = official_reserved(&official);
 
+        let allow_default_byok = local_only || *self.hide_official_models.borrow();
         let configured = self.providers.model(model_id);
         let (model_id, configured) = match configured {
             Some(config) => (model_id.to_owned(), Some(config)),
             None if model_id.starts_with(CUSTOM_MODEL_ID_PREFIX) => (model_id.to_owned(), None),
+            None if model_id == "default" => match allow_default_byok
+                .then(|| self.resolve_default_local_model())
+                .flatten()
+            {
+                Some(config) => {
+                    tracing::info!(
+                        request_id,
+                        requested = model_id,
+                        resolved = %config.id,
+                        "resolved Cursor default model to configured BYOK model"
+                    );
+                    (config.id.clone(), Some(config))
+                }
+                None => (model_id.to_owned(), None),
+            },
             None => match self.resolve_by_display_name(model_id, &reserved)? {
                 Some(config) => {
                     tracing::info!(
@@ -795,26 +1377,37 @@ impl InferenceService {
     /// Tracks an active upstream `RunInferenceSSE` stream so its route is
     /// removed when the stream completes, errors, or disconnects without `FinishRun`.
     pub fn subscribe_upstream(&self, request_id: String) -> UpstreamSubscription {
-        let token = self
-            .upstream
-            .lock()
-            .entries
-            .get(&request_id)
-            .map(|&(_, token)| token);
+        let (token, recorder, cancel) =
+            self.upstream
+                .lock()
+                .entries
+                .get_mut(&request_id)
+                .map_or((None, None, None), |entry| {
+                    (
+                        Some(entry.token),
+                        entry.recorder.clone(),
+                        entry.unclaimed_cancel.take(),
+                    )
+                });
         UpstreamSubscription {
             service: self.clone(),
             request_id,
             token,
+            recorder,
+            cancel,
         }
     }
 
     /// Forgets a request id once its client said `FinishRun` (for upstream routes).
     pub fn finish(&self, request_id: &str) {
-        let mut routes = self.state.lock();
-        if matches!(routes.get(request_id), Some(InferenceRoute::Upstream)) {
-            routes.remove(request_id);
-        }
-        self.upstream.lock().entries.remove(request_id);
+        let removed = {
+            let mut routes = self.state.lock();
+            if matches!(routes.get(request_id), Some(InferenceRoute::Upstream)) {
+                routes.remove(request_id);
+            }
+            self.upstream.lock().entries.remove(request_id)
+        };
+        drop(removed);
     }
 
     fn resolve_by_display_name(
@@ -832,6 +1425,42 @@ impl InferenceService {
         let hash = selected.hash.clone();
         Ok(models.into_iter().find(|model| model.id == hash))
     }
+}
+
+enum LegacyAttachAction {
+    Inserted,
+    UseExisting {
+        existing: CallRecorder,
+        loser_cancel: RecorderCancelGuard,
+    },
+    Replay {
+        status: Option<u16>,
+        outcome: Option<LegacyOutcome>,
+        cancel: Option<RecorderCancelGuard>,
+    },
+}
+
+fn official_request_url(headers: &HeaderMap, endpoint_path: &str) -> String {
+    let fallback = format!("{OFFICIAL_CURSOR_ORIGIN}{endpoint_path}");
+    let Some(raw) = headers
+        .get(harness::UPSTREAM_URL_HEADER)
+        .and_then(|value| value.to_str().ok())
+    else {
+        return fallback;
+    };
+    let Ok(parsed) = reqwest::Url::parse(raw) else {
+        return fallback;
+    };
+    let Some(host) = parsed.host_str() else {
+        return fallback;
+    };
+    if parsed.scheme() != "https" || !harness::is_cursor_host(host) {
+        return fallback;
+    }
+    let port = parsed
+        .port()
+        .map_or_else(String::new, |port| format!(":{port}"));
+    format!("https://{host}{port}{endpoint_path}")
 }
 
 fn official_reserved(official: &[OfficialSlug]) -> HashSet<String> {

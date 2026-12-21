@@ -1,5 +1,5 @@
-import type { AdvancedGateway, Snapshot } from "../shell/GatewayTypes";
-import { cleanup, effect, platform, Scroll, setColorScheme, signal, Storage, Text, View, type ViewRef } from "nsh";
+import type { AdvancedGateway, Snapshot, TakeoverDiagnostic } from "../shell/GatewayTypes";
+import { cleanup, effect, platform, Scroll, setColorScheme, signal, Storage, Text, untracked, View, type ViewRef } from "nsh";
 import { Button, Radio, RadioGroup } from "nsh/base";
 import { setLocale, t } from "nsh/i18n";
 import { scrollbar } from "../ui/Scrollbar";
@@ -168,19 +168,97 @@ function CaCommand(props: { command: string; disabled: boolean }) {
   );
 }
 
+type DiagTone = "ok" | "warn" | "fail" | "muted";
+
+function DiagnosticRow(props: { id: string; label: string; value: string; tone: DiagTone; detail?: string | null }) {
+  const toneClass = () => {
+    switch (props.tone) {
+      case "ok": return "text-primary";
+      case "fail": return "text-destructive";
+      case "warn": return "text-chart-output";
+      default: return "text-muted-foreground";
+    }
+  };
+  return (
+    <View testID={`cursor-diag-${props.id}`} class="gap-0.5">
+      <View class="flex-row items-center justify-between gap-2">
+        <Text class="text-xs text-muted-foreground">{props.label}</Text>
+        <Text testID={`cursor-diag-${props.id}-status`} class={`text-xs font-medium ${toneClass()}`}>{props.value}</Text>
+      </View>
+      <If when={props.detail}>
+        {detail => <Text testID={`cursor-diag-${props.id}-detail`} class="font-mono text-[11px] text-muted-foreground">{detail()}</Text>}
+      </If>
+    </View>
+  );
+}
+
 function CursorIntegration(props: {
   data: Snapshot;
   caRequired: number;
   blocked: boolean;
   initializeCa: () => void;
+  diagnoseTakeover?: () => Promise<TakeoverDiagnostic>;
   onCaAlertShown?: () => void;
 }) {
   const toast = useToast();
   let card: ViewRef | undefined;
+  let active = true;
+  let diagnoseSeq = 0;
+  const diagnosing = signal(false);
+  const diagnostic = signal<TakeoverDiagnostic | null>(null);
+  const diagnosticError = signal(false);
   const caState = () => props.data.cursorProxy.caState;
   const needsInit = () => caState() === "missing" || caState() === "invalid";
   const installCommand = () => caState() !== "ready" && props.data.cursorProxy.caInstallCommand
     ? props.data.cursorProxy.caInstallCommand : undefined;
+  const observedCount = () => props.data.cursorProxy.observedRequests ?? (props.data.editorInferenceObserved ? 1 : 0);
+
+  async function runDiagnose() {
+    if (!props.diagnoseTakeover || diagnosing()) return;
+    const seq = ++diagnoseSeq;
+    diagnosing.set(true);
+    diagnosticError.set(false);
+    try {
+      const result = await props.diagnoseTakeover();
+      if (!active || seq !== diagnoseSeq) return;
+      diagnostic.set(result);
+    } catch {
+      if (!active || seq !== diagnoseSeq) return;
+      diagnostic.set(null);
+      diagnosticError.set(true);
+    } finally {
+      if (active && seq === diagnoseSeq) diagnosing.set(false);
+    }
+  }
+
+  let prevLiveKey: string | undefined;
+  effect(() => {
+    const enabled = props.data.cursorEnabled;
+    const ca = caState();
+    const proxyUrl = props.data.cursorProxy.proxyUrl ?? null;
+    const settingsApplied = props.data.cursorProxy.settingsApplied;
+    const liveKey = `${enabled}|${ca}|${proxyUrl ?? ""}|${settingsApplied}`;
+    const changed = prevLiveKey !== undefined && prevLiveKey !== liveKey;
+    prevLiveKey = liveKey;
+    if (!changed) return;
+
+    untracked(() => {
+      const current = diagnostic();
+      const disagrees = current !== null && (
+        current.proxyRunning !== (enabled && !!proxyUrl)
+        || current.caState !== ca
+        || (current.proxyUrl ?? null) !== proxyUrl
+        || current.settingsApplied !== settingsApplied
+      );
+      if (disagrees || (!enabled && diagnosing()) || diagnosticError()) {
+        diagnoseSeq++;
+        diagnosing.set(false);
+        diagnostic.set(null);
+        diagnosticError.set(false);
+      }
+    });
+  });
+
   effect(() => {
     if (caState() === "ready") {
       toast.clear("cursor-ca-required");
@@ -198,16 +276,35 @@ function CursorIntegration(props: {
       props.onCaAlertShown?.();
     }
   });
-  cleanup(() => toast.clear("cursor-ca-required"));
+  cleanup(() => {
+    active = false;
+    toast.clear("cursor-ca-required");
+  });
   return (
     <View ref={view => { card = view; }} testID="cursor-proxy-card" class="overflow-hidden rounded-[14px] border border-border bg-card">
       <View selectable class="h-11 flex-row items-center justify-between gap-3 border-b border-border bg-muted/50 px-[18px]">
         <Text role="header" class="text-sm font-semibold text-foreground">{t("cursorProxy.title")}</Text>
-        <Text testID="cursor-ca-state" role="text" accessibilityLiveRegion="polite"
-          class={caState() === "ready" ? "text-xs font-medium text-primary"
-            : caState() === "untrusted" || caState() === "invalid" ? "text-xs font-medium text-destructive" : "text-xs text-muted-foreground"}>
-          {caStateLabel(caState())}
-        </Text>
+        <View class="flex-row items-center gap-2.5">
+          <Text testID="cursor-ca-state" role="text" accessibilityLiveRegion="polite"
+            class={caState() === "ready" ? "text-xs font-medium text-primary"
+              : caState() === "untrusted" || caState() === "invalid" ? "text-xs font-medium text-destructive" : "text-xs text-muted-foreground"}>
+            {caStateLabel(caState())}
+          </Text>
+          <If when={props.diagnoseTakeover}>
+            <Button
+              testID="cursor-takeover-check"
+              style={{ userSelect: "none" }}
+              disabled={props.blocked || diagnosing()}
+              accessibilityLabel={diagnosing() ? t("cursorProxy.diagnosing") : t("cursorProxy.diagnose")}
+              onPress={() => void runDiagnose()}
+              class="h-7 shrink-0 cursor-pointer justify-center rounded-lg border border-border bg-card px-2.5 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.08] active:bg-foreground/[0.14] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Text class="text-xs font-medium text-foreground">
+                {diagnosing() ? t("cursorProxy.diagnosing") : t("cursorProxy.diagnose")}
+              </Text>
+            </Button>
+          </If>
+        </View>
       </View>
       <View class="gap-2.5 px-[18px] py-3.5">
         <View selectable class="flex-row items-center justify-between gap-3">
@@ -225,21 +322,114 @@ function CursorIntegration(props: {
         </If>
         <If when={props.data.cursorProxy.proxyUrl ? props.data.cursorProxy : undefined}>
           {proxy => (
-            <View class="flex-row flex-wrap items-center justify-between gap-2 border-t border-border pt-2">
-              <View class="flex-row items-center gap-2">
-                <Text class="text-xs text-muted-foreground">{t("cursorProxy.proxyUrl")}</Text>
-                <View selectable>
-                  <Text testID="cursor-proxy-url" accessibilityLabel={proxy().proxyUrl!} class="font-mono text-xs font-medium text-foreground">
-                    {proxy().proxyUrl}
-                  </Text>
+            <View class="gap-1.5 border-t border-border pt-2">
+              <View class="flex-row flex-wrap items-center justify-between gap-2">
+                <View class="flex-row items-center gap-2">
+                  <Text class="text-xs text-muted-foreground">{t("cursorProxy.proxyUrl")}</Text>
+                  <View selectable>
+                    <Text testID="cursor-proxy-url" accessibilityLabel={proxy().proxyUrl!} class="font-mono text-xs font-medium text-foreground">
+                      {proxy().proxyUrl}
+                    </Text>
+                  </View>
                 </View>
+                <Text testID="cursor-settings-applied" role="text"
+                  class={proxy().settingsApplied ? "text-xs font-medium text-primary" : "text-xs text-muted-foreground"}>
+                  {t(proxy().settingsApplied ? "cursorProxy.settingsApplied" : "cursorProxy.settingsPending")}
+                </Text>
               </View>
-              <Text testID="cursor-settings-applied" role="text"
-                class={proxy().settingsApplied ? "text-xs font-medium text-primary" : "text-xs text-muted-foreground"}>
-                {t(proxy().settingsApplied ? "cursorProxy.settingsApplied" : "cursorProxy.settingsPending")}
+              <Text testID="cursor-observed-traffic" role="text"
+                class={observedCount() > 0 ? "text-xs font-medium text-primary" : "text-xs text-muted-foreground"}>
+                {observedCount() > 0
+                  ? t("cursorProxy.observedTraffic", { count: String(observedCount()) })
+                  : t("cursorProxy.noObservedTraffic")}
               </Text>
             </View>
           )}
+        </If>
+        <If when={diagnosticError()}>
+          <Text testID="cursor-takeover-diagnostic-error" role="text" accessibilityLiveRegion="polite" class="text-xs text-destructive">
+            {t("cursorProxy.diagnoseFailed")}
+          </Text>
+        </If>
+        <If when={diagnostic()}>
+          {diag => {
+            const d = diag;
+            const agentsTone = (): DiagTone => {
+              switch (d().agentsWindowState) {
+                case "enabled": return "ok";
+                case "notFound": return "muted";
+                case "unreadable": return "fail";
+                case "disabled":
+                case "outdated":
+                  return "warn";
+              }
+            };
+            const agentsValue = () => {
+              switch (d().agentsWindowState) {
+                case "enabled": return t("cursorProxy.diagPass");
+                case "notFound": return t("cursorProxy.diagOptional");
+                case "outdated": return t("advanced.agentsWindowOutdated");
+                case "unreadable": return t("advanced.agentsWindowUnreadable");
+                case "disabled": return t("cursorProxy.diagWarn");
+              }
+            };
+            return (
+              <View selectable testID="cursor-takeover-diagnostic" class="gap-1.5 rounded-lg border border-border bg-muted/40 px-3 py-2.5">
+                <DiagnosticRow
+                  id="ca"
+                  label={t("cursorProxy.diagCa")}
+                  value={caStateLabel(d().caState)}
+                  tone={d().caState === "ready" ? "ok" : "fail"}
+                />
+                <DiagnosticRow
+                  id="proxy"
+                  label={t("cursorProxy.diagProxy")}
+                  value={d().proxyRunning ? t("cursorProxy.diagPass") : t("cursorProxy.diagFail")}
+                  tone={d().proxyRunning ? "ok" : "fail"}
+                  detail={d().proxyUrl}
+                />
+                <DiagnosticRow
+                  id="settings"
+                  label={t("cursorProxy.diagSettings")}
+                  value={t(d().settingsApplied ? "cursorProxy.settingsApplied" : "cursorProxy.settingsPending")}
+                  tone={d().settingsApplied ? "ok" : "warn"}
+                />
+                <DiagnosticRow
+                  id="backend"
+                  label={t("cursorProxy.diagBackend")}
+                  value={d().backendAttached ? t("cursorProxy.diagPass") : t("cursorProxy.diagFail")}
+                  tone={d().backendAttached ? "ok" : "fail"}
+                />
+                <DiagnosticRow
+                  id="roundtrip"
+                  label={t("cursorProxy.diagRoundtrip")}
+                  value={d().proxyRoundtripOk
+                    ? t("cursorProxy.diagRoundtripOk", { ms: String(d().proxyRoundtripMs ?? 0) })
+                    : t("cursorProxy.diagFail")}
+                  tone={d().proxyRoundtripOk ? "ok" : "fail"}
+                  detail={d().proxyRoundtripOk || !d().proxyRunning ? null : d().proxyRoundtripError}
+                />
+                <DiagnosticRow
+                  id="traffic"
+                  label={t("cursorProxy.diagTraffic")}
+                  value={d().observedRequests > 0
+                    ? t("cursorProxy.diagTrafficCount", { count: String(d().observedRequests) })
+                    : t("cursorProxy.diagWarn")}
+                  tone={d().observedRequests > 0 ? "ok" : "warn"}
+                  detail={d().observedRequests > 0 ? d().lastObservedPath : t("cursorProxy.diagTrafficEmpty")}
+                />
+                <DiagnosticRow
+                  id="agents-window"
+                  label={t("cursorProxy.diagAgentsWindow")}
+                  value={agentsValue()}
+                  tone={agentsTone()}
+                  detail={d().agentsWindowState === "disabled" || d().agentsWindowState === "outdated"
+                    ? t("cursorProxy.diagAgentsHookPending")
+                    : null}
+                />
+              </View>
+            );
+          }}
         </If>
       </View>
     </View>
@@ -352,6 +542,7 @@ export function Settings(props: {
   caRequired: number;
   onCaAlertShown?: () => void;
   initializeCa: () => void;
+  diagnoseTakeover?: () => Promise<TakeoverDiagnostic>;
   updater: UpdaterController;
   advanced?: AdvancedGateway;
   refreshTick?: number;
@@ -379,7 +570,7 @@ export function Settings(props: {
           <If when={props.snapshot()}>
             {data => (
               <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
-                initializeCa={props.initializeCa} onCaAlertShown={props.onCaAlertShown} />
+                initializeCa={props.initializeCa} diagnoseTakeover={props.diagnoseTakeover} onCaAlertShown={props.onCaAlertShown} />
             )}
           </If>
           <If when={props.advanced}>

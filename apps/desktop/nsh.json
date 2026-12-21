@@ -1,7 +1,7 @@
 {
   "name": "Cursor BYOK",
   "id": "dev.cursorbyok.desktop",
-  "version": "3.0.0",
+  "version": "3.0.1",
   "build": 1,
   "updater": {
     "url": "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json",

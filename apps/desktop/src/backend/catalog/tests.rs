@@ -29,6 +29,42 @@ fn cli_plugin_model_details_use_local_routing_credentials() {
 }
 
 #[test]
+fn plugin_model_publishes_persistent_channel_badge_in_picker() {
+    let mut model = descriptor();
+    model.provider_type = "  小文中转站  ".into();
+    let available = available_plugin_model(&model, ContextPreset::K200, SmartModeClassifier::Off);
+    assert_eq!(
+        available.model_picker_badges,
+        vec![ModelPickerBadge {
+            label: "小文中转站".into(),
+            variant: BADGE_VARIANT_ACCENT,
+            dismiss_on_selection: false,
+        }]
+    );
+
+    let json = serde_json::to_value(&available).unwrap();
+    assert_eq!(
+        json["modelPickerBadges"],
+        serde_json::json!([{
+            "label": "小文中转站",
+            "variant": BADGE_VARIANT_ACCENT,
+            "dismissOnSelection": false,
+        }])
+    );
+
+    model.provider_type = "   ".into();
+    let fallback = available_plugin_model(&model, ContextPreset::K200, SmartModeClassifier::Off);
+    assert_eq!(
+        fallback.model_picker_badges,
+        vec![ModelPickerBadge {
+            label: FALLBACK_BYOK_BADGE_LABEL.into(),
+            variant: BADGE_VARIANT_ACCENT,
+            dismiss_on_selection: false,
+        }]
+    );
+}
+
+#[test]
 fn every_preset_is_offered_whatever_the_default_is() {
     let model = available_plugin_model(&descriptor(), ContextPreset::M1, SmartModeClassifier::Off);
     let context = model
@@ -286,6 +322,48 @@ fn available_models_includes_enabled_custom_provider_models() {
     assert!(combined.iter().any(
         |model| model.id == format!("custom:{pid}/gpt-5") && model.display_name == "GPT-5"
     ));
+}
+
+#[test]
+fn catalog_revision_is_stable_when_unchanged_and_changes_on_model_or_picker_edits() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(dir.path().join("providers.json")).unwrap();
+    let settings = CatalogSettings::at(dir.path().join("catalog.json"));
+
+    let rev_empty_a = catalog_revision(&providers, &settings);
+    let rev_empty_b = catalog_revision(&providers, &settings);
+    assert_eq!(rev_empty_a.len(), 16);
+    assert_eq!(rev_empty_a, rev_empty_b);
+
+    let (pid, _) = providers
+        .create_provider(
+            "小文中转站",
+            "https://acme.test/v1",
+            crate::providers::ProtocolKind::OpenAiChat,
+            Some("main"),
+            Some("sk-custom-12345678"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![crate::providers::AddModelInput {
+                id: "gpt-5".into(),
+                display_name: "GPT-5".into(),
+                protocol: None,
+                images: true,
+                max_output_tokens: None,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    let rev_added = catalog_revision(&providers, &settings);
+    assert_ne!(rev_added, rev_empty_a);
+    assert_eq!(rev_added, catalog_revision(&providers, &settings));
+
+    settings.set_default_context(ContextPreset::M1).unwrap();
+    let rev_ctx = catalog_revision(&providers, &settings);
+    assert_ne!(rev_ctx, rev_added);
 }
 
 #[test]

@@ -1731,3 +1731,73 @@ test("removing the first saved API key row keeps focus and submit working and hi
   expect(app.shows("models-save")).toBe(false);
   expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south"]);
 });
+
+test("takeover self-check reports live proxy, roundtrip, and real Cursor traffic", async () => {
+  const app = await desktop();
+  await app.press("cursor-toggle");
+  await app.press("nav-settings");
+  await app.press("settings-tab-proxy");
+  expect(app.shows("cursor-takeover-check")).toBe(true);
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(app.shows("cursor-diag-roundtrip")).toBe(true);
+  expect(app.shows("cursor-diag-traffic")).toBe(true);
+  expect(app.texts()).toContain("OK (4 ms)");
+  expect(app.texts()).toContain("No traffic yet — restart Cursor or reconfigure Remote SSH");
+
+  // Turning takeover off clears the stale diagnostic panel.
+  await app.press("cursor-toggle");
+  expect(app.accessibility("cursor-toggle")?.checked).toBe("false");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  // Offline self-check hides the raw English proxy-not-running round-trip detail.
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(app.shows("cursor-diag-roundtrip-detail")).toBe(false);
+  expect(app.texts()).not.toContain("Local proxy is not running");
+});
+
+test("takeover self-check renders Agents window states accurately and clears stale panels on error", async () => {
+  const pendingDetail = "Not enabled (recommended for official models & Agents window)";
+
+  for (const [state, label, expectsDetail] of [
+    ["notFound", "Not found", false],
+    ["outdated", "Update needed", true],
+    ["unreadable", "Unreadable", false],
+  ] as const) {
+    const app = await desktop({ "fixture.diagnoseAgentsWindowState": state });
+    await app.press("cursor-toggle");
+    await app.press("nav-settings");
+    await app.press("settings-tab-proxy");
+    await app.press("cursor-takeover-check");
+    expect(app.shows(`cursor-diag-agents-window >> text:${label}`)).toBe(true);
+    expect(app.shows("cursor-diag-agents-window >> text:Pending")).toBe(false);
+    expect(app.shows("cursor-diag-agents-window-detail")).toBe(expectsDetail);
+    if (expectsDetail) {
+      expect(app.texts()).toContain(pendingDetail);
+    } else {
+      expect(app.texts()).not.toContain(pendingDetail);
+    }
+  }
+
+  // Initial failure displays the error without a diagnostic panel, and retrying succeeds.
+  const failing = await desktop({ "fixture.diagnoseTakeoverError": "diagnose failed" });
+  await failing.press("cursor-toggle");
+  await failing.press("nav-settings");
+  await failing.press("settings-tab-proxy");
+  await failing.press("cursor-takeover-check");
+  expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(true);
+  expect(failing.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  // Succeeding clears the error and renders the panel; a subsequent failure clears the old panel.
+  await failing.press("cursor-takeover-check");
+  expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(false);
+  expect(failing.shows("cursor-takeover-diagnostic")).toBe(true);
+
+  await failing.host.send("setDiagnoseTakeoverError", "diagnose failed again");
+  await failing.press("cursor-takeover-check");
+  expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(true);
+  expect(failing.shows("cursor-takeover-diagnostic")).toBe(false);
+});

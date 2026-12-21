@@ -69,6 +69,8 @@ fn setup_test_service() -> TestHarness {
         )
         .unwrap();
     let full_id = format!("custom:{pid}/gpt-5");
+    let (_default_tx, default_rx) = tokio::sync::watch::channel(None);
+    let (_hide_official_tx, hide_official_rx) = tokio::sync::watch::channel(false);
     let (auto_review_tx, rx) = tokio::sync::watch::channel(Some(full_id.clone()));
     let (ask_tx, ask_rx) = tokio::sync::watch::channel(AskQuestionSettings::default());
     let (subagent_tx, subagent_rx) = tokio::sync::watch::channel(SubagentMode::default());
@@ -78,6 +80,8 @@ fn setup_test_service() -> TestHarness {
         providers.clone(),
         KnowledgeService::with_root(root.path().join("rules")).unwrap(),
         CallStore::at(root.path().join("calls.db")),
+        default_rx,
+        hide_official_rx,
         rx,
         ask_rx,
         subagent_rx,

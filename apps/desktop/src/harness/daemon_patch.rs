@@ -42,8 +42,10 @@ use super::{Error, Result, TakeoverIntent};
 const MARKER_START: &str = "/* >>> cursor-byok daemon-proxy >>> */";
 const MARKER_END: &str = "/* <<< cursor-byok daemon-proxy <<< */";
 const HOOK_TEMPLATE: &str = include_str!("daemon_proxy_hook.js");
+pub(super) const LATCH_HOOK_TEMPLATE: &str = include_str!("daemon_latch_hook.js");
 const STATE_PATH_PLACEHOLDER: &str = "__CBN_STATE_PATH__";
 const CA_PATH_PLACEHOLDER: &str = "__CBN_CA_PATH__";
+const LATCH_HOOK_PLACEHOLDER: &str = "__CBN_LATCH_HOOK__";
 const ENV_DAEMON_PATH: &str = "CURSOR_BYOK_DAEMON_CJS";
 const DAEMON_RELATIVE_PATH: &str =
     "extensions/cursor-agent-host/dist/agent-host-daemon/dist/bin/daemon.cjs";
@@ -59,7 +61,7 @@ const APPLY_WINDOWS_SCRIPT: &str = "apply.ps1";
 const RESTORE_WINDOWS_SCRIPT: &str = "restore.ps1";
 /// Tail window used only when a saved `(len, mtime)` metadata fingerprint
 /// already matches on disk, avoiding full ~23 MiB reads on steady-state polls.
-const FAST_TAIL_BYTES: u64 = 16 * 1024;
+const FAST_TAIL_BYTES: u64 = 32 * 1024;
 #[cfg(target_os = "macos")]
 const MACOS_APP_MANAGEMENT_URL: &str =
     "x-apple.systempreferences:com.apple.preference.security?Privacy_AppBundles";
@@ -1084,7 +1086,8 @@ fn render_managed_block(data_dir: &Path) -> String {
     let ca_path = js_string_literal(&data_dir.join("ca").join("ca.crt"));
     let body = HOOK_TEMPLATE
         .replace(STATE_PATH_PLACEHOLDER, &state_path)
-        .replace(CA_PATH_PLACEHOLDER, &ca_path);
+        .replace(CA_PATH_PLACEHOLDER, &ca_path)
+        .replace(LATCH_HOOK_PLACEHOLDER, LATCH_HOOK_TEMPLATE);
     format!("{MARKER_START}\n{body}{MARKER_END}")
 }
 
@@ -1589,5 +1592,222 @@ void runDaemonProcess(process.argv.slice(2)).then(exitCode=>{if(exitCode!==0){pr
         fs::write(&state_path, r#"{"enabled": true, "proxyPort": 45678}"#).unwrap();
         let help = run_daemon_json(&node, &daemon, &["--help"]);
         assert_eq!(help["argv"], serde_json::json!(["--help"]));
+    }
+
+    const SAMPLE_LATCH_DAEMON: &str = r#"#!/usr/bin/env node
+var RUN_INFERENCE_NOT_ENROLLED_MESSAGE, LocalLoopEnrollmentLatch, init_local_loop_enrollment_denial = () => {
+  RUN_INFERENCE_NOT_ENROLLED_MESSAGE = "InferenceService.RunInference is not enabled for this account";
+  LocalLoopEnrollmentLatch = class {
+    constructor() { this.latched = false; this.denials = 0; this.gateReadOff = false; }
+    get holding() { return this.latched; }
+    recordDenial() { if (!this.latched) { this.latched = true; this.denials += 1; this.gateReadOff = false; } }
+    observeGate(gateOn) {
+      return this.latched
+        ? (gateOn ? (this.gateReadOff && this.denials === 1 && (this.latched = false)) : (this.gateReadOff = true), this.latched)
+        : false;
+    }
+  };
+};
+function createSharedLoopTurnRouter(options) {
+  return async (runOptions) => {
+    const enrolled = Boolean(runOptions.runOptions.localLoopGateEnabled);
+    const latched = options.enrollmentLatch?.observeGate(enrolled) === true;
+    if (!enrolled) return { runtime: "connect", reason: "gate-off" };
+    if (latched) return { runtime: "connect", reason: "enrollment-denied" };
+    return { runtime: "managed-local", reason: "eligible" };
+  };
+}
+var RoutingHostAgentAdapter, init_routing_host_agent_adapter = () => {
+  RoutingHostAgentAdapter = class {
+    constructor(connect, route, managedLocal, latch) {
+      this.connect = connect;
+      this.route = route;
+      this.managedLocal = managedLocal;
+      this.enrollmentLatch = latch;
+    }
+    async run(options) {
+      const decision = await this.route(options);
+      if (decision.runtime === "connect") {
+        return { runtime: "connect", reason: decision.reason, retried: false, modelId: options.runOptions.requestedModel.modelId };
+      }
+      return this.runOnLocalLoop(options, this.managedLocal, this.enrollmentLatch);
+    }
+    async runOnLocalLoop(options, managedLocal, latch) {
+      try {
+        return await managedLocal.run(options);
+      } catch (err) {
+        if (!err || err.code !== "permission_denied" || err.rawMessage !== RUN_INFERENCE_NOT_ENROLLED_MESSAGE) {
+          throw err;
+        }
+        latch.recordDenial();
+        return { runtime: "connect", reason: "enrollment-denied", retried: true, modelId: options.runOptions.requestedModel.modelId };
+      }
+    }
+  };
+};
+async function runDaemonProcess() {
+  const seen = [];
+  init_local_loop_enrollment_denial();
+  init_routing_host_agent_adapter();
+  const rootLatch = new LocalLoopEnrollmentLatch();
+  const route = createSharedLoopTurnRouter({ enrollmentLatch: rootLatch });
+  const managedLocal = {
+    async run(options) {
+      const modelId = options.runOptions.requestedModel.modelId;
+      if (modelId === "claude-4.5-sonnet") {
+        const err = new Error(RUN_INFERENCE_NOT_ENROLLED_MESSAGE);
+        err.code = "permission_denied";
+        err.rawMessage = RUN_INFERENCE_NOT_ENROLLED_MESSAGE;
+        throw err;
+      }
+      return { runtime: "managed-local", reason: "eligible", retried: false, modelId };
+    }
+  };
+  const adapter = new RoutingHostAgentAdapter({}, route, managedLocal, rootLatch);
+  const turn = (modelId) => ({ runOptions: { localLoopGateEnabled: true, requestedModel: { modelId } } });
+
+  const officialFirst = await adapter.run(turn("claude-4.5-sonnet"));
+  const officialSecond = await adapter.run(turn("claude-4.5-sonnet"));
+  const byokAfter = await adapter.run(turn("custom:p/gpt-6.3-astra"));
+  const enrolledOfficialAfter = await adapter.run(turn("grok-4.7"));
+  const [concOfficial, concByok] = await Promise.all([
+    adapter.run(turn("claude-4.5-sonnet")),
+    adapter.run(turn("custom:p/claude-opus-5-5")),
+  ]);
+
+  const http = require("node:http");
+  const server = http.createServer((req, res) => {
+    seen.push({ path: req.url, latch: req.headers["x-cursor-byok-per-model-latch"] ?? null });
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  const probe = (url, headers = {}) => new Promise((resolve, reject) => {
+    const req = http.request(url, {
+      method: "POST",
+      headers,
+      createConnection: () => require("node:net").connect(port, "127.0.0.1"),
+    }, (res) => {
+      res.resume();
+      res.on("end", resolve);
+    });
+    req.on("error", reject);
+    req.end();
+  });
+  await probe("http://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE");
+  await probe("http://api2.cursor.sh/aiserver.v1.BidiService/BidiAppend");
+  await probe("http://api2.cursor.sh/aiserver.v1.AiService/AvailableModels");
+  await probe("http://example.com/aiserver.v1.BidiService/BidiAppend");
+  server.close();
+
+  process.stdout.write(JSON.stringify({
+    officialFirst,
+    officialSecond,
+    byokAfter,
+    enrolledOfficialAfter,
+    concOfficial,
+    concByok,
+    seen,
+  }));
+  return 0;
+}
+void runDaemonProcess(process.argv.slice(2)).then(exitCode=>{if(exitCode!==0){process.exit(exitCode)}});
+"#;
+
+    #[test]
+    fn patched_daemon_isolates_enrollment_latch_per_model_and_scopes_capability_header() {
+        let node = find_node_binary();
+        let dir = tempfile::tempdir().unwrap();
+        let data_dir = dir.path().join("data");
+        let ca_path = data_dir.join("ca").join("ca.crt");
+        fs::create_dir_all(ca_path.parent().unwrap()).unwrap();
+        fs::write(
+            &ca_path,
+            "-----BEGIN CERTIFICATE-----\nTEST\n-----END CERTIFICATE-----\n",
+        )
+        .unwrap();
+        let state_path = data_dir.join("harness.json");
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_LATCH_DAEMON).unwrap();
+
+        let patcher = CursorDaemonPatcher::at(data_dir, vec![daemon.clone()]);
+        patcher.set_enabled(TakeoverIntent::Enabled).unwrap();
+
+        // Enabled: official model falls back cleanly to connect without latching BYOK or other official models.
+        fs::write(&state_path, r#"{"enabled": true, "proxyPort": 45678}"#).unwrap();
+        let enabled = run_daemon_json(&node, &daemon, &[]);
+        assert_eq!(enabled["officialFirst"]["runtime"], "connect");
+        assert_eq!(enabled["officialFirst"]["retried"], true);
+        assert_eq!(enabled["officialSecond"]["runtime"], "connect");
+        assert_eq!(enabled["officialSecond"]["retried"], false);
+        assert_eq!(enabled["byokAfter"]["runtime"], "managed-local");
+        assert_eq!(enabled["enrolledOfficialAfter"]["runtime"], "managed-local");
+        assert_eq!(enabled["concOfficial"]["runtime"], "connect");
+        assert_eq!(enabled["concByok"]["runtime"], "managed-local");
+
+        let seen = enabled["seen"].as_array().unwrap();
+        assert_eq!(seen.len(), 4);
+        assert_eq!(
+            seen[0]["path"],
+            "/aiserver.v1.InferenceService/RunInferenceSSE"
+        );
+        assert_eq!(seen[0]["latch"], "1");
+        assert_eq!(seen[1]["path"], "/aiserver.v1.BidiService/BidiAppend");
+        assert_eq!(seen[1]["latch"], "1");
+        assert_eq!(seen[2]["path"], "/aiserver.v1.AiService/AvailableModels");
+        assert_eq!(seen[2]["latch"], serde_json::Value::Null);
+        assert_eq!(seen[3]["path"], "/aiserver.v1.BidiService/BidiAppend");
+        assert_eq!(seen[3]["latch"], serde_json::Value::Null);
+
+        // Disabled: no per-model isolation and no internal capability header.
+        fs::write(&state_path, r#"{"enabled": false, "proxyPort": 45678}"#).unwrap();
+        let disabled = run_daemon_json(&node, &daemon, &[]);
+        assert_eq!(disabled["officialFirst"]["runtime"], "connect");
+        assert_eq!(disabled["byokAfter"]["runtime"], "connect");
+        for entry in disabled["seen"].as_array().unwrap() {
+            assert_eq!(entry["latch"], serde_json::Value::Null);
+        }
+
+        // Fail-closed: if a future Cursor daemon omits the router/adapter symbols,
+        // the hook must never advertise `x-cursor-byok-per-model-latch`.
+        let unknown_daemon = dir.path().join("daemon-unknown.cjs");
+        fs::write(
+            &unknown_daemon,
+            r#"#!/usr/bin/env node
+async function runDaemonProcess() {
+  const http = require("node:http");
+  let latch = null;
+  const server = http.createServer((req, res) => {
+    latch = req.headers["x-cursor-byok-per-model-latch"] ?? null;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise((resolve, reject) => {
+    const req = http.request("http://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE", {
+      method: "POST",
+      createConnection: () => require("node:net").connect(port, "127.0.0.1"),
+    }, (res) => { res.resume(); res.on("end", resolve); });
+    req.on("error", reject);
+    req.end();
+  });
+  server.close();
+  process.stdout.write(JSON.stringify({ latch }));
+  return 0;
+}
+void runDaemonProcess(process.argv.slice(2)).then(exitCode=>{if(exitCode!==0){process.exit(exitCode)}});
+"#,
+        )
+        .unwrap();
+        let unknown_patcher =
+            CursorDaemonPatcher::at(dir.path().join("data"), vec![unknown_daemon.clone()]);
+        unknown_patcher
+            .set_enabled(TakeoverIntent::Enabled)
+            .unwrap();
+        fs::write(&state_path, r#"{"enabled": true, "proxyPort": 45678}"#).unwrap();
+        let unknown = run_daemon_json(&node, &unknown_daemon, &[]);
+        assert_eq!(unknown["latch"], serde_json::Value::Null);
     }
 }

@@ -17,16 +17,22 @@ const MINUTE_MS: i64 = 60_000;
 const HOUR_MS: i64 = 60 * MINUTE_MS;
 const DAY_MS: i64 = 24 * HOUR_MS;
 
-/// Totals over the selected range. In-flight calls are omitted from the
-/// call counts, matching the upstream dashboard.
+/// Totals over the selected range. In-flight calls are counted separately in
+/// `running_calls` and excluded from `llm_calls`.
 #[derive(Debug, Clone, PartialEq, Default, JsObject)]
 pub struct OverviewMetrics {
     /// Finished calls (`status != running`).
     pub llm_calls: i64,
     /// Calls that ended `completed`.
     pub successful_calls: i64,
-    /// Finished calls that did not end `completed`.
+    /// Calls that ended `error`.
     pub failed_calls: i64,
+    /// Calls that ended `cancelled`.
+    pub cancelled_calls: i64,
+    /// Calls reconciled as `interrupted` after process exit/restart.
+    pub interrupted_calls: i64,
+    /// Calls currently in `running` state.
+    pub running_calls: i64,
     /// Prompt plus output tokens.
     pub token_usage: i64,
     /// Fresh input plus cache read and cache write.
@@ -103,21 +109,26 @@ struct RangeFilter<'a> {
     model_hashes_json: Option<&'a str>,
 }
 
+const EXCLUDE_NON_BYOK_SQL: &str = "run_id NOT LIKE 'model-test%' AND call_id NOT LIKE 'model-test-%' AND run_id != 'cursor-official' AND call_id NOT LIKE 'cursor:%' AND provider_type != 'cursor'";
+
 async fn load_metrics(
     pool: &SqlitePool,
     range: RangeFilter<'_>,
 ) -> Result<OverviewMetrics, sqlx::Error> {
-    let call_row = sqlx::query(
+    let call_row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT
-                COUNT(*) AS llm_calls,
+                COALESCE(SUM(status != 'running'), 0) AS llm_calls,
                 COALESCE(SUM(status = 'completed'), 0) AS successful_calls,
-                COALESCE(SUM(status != 'completed'), 0) AS failed_calls
+                COALESCE(SUM(status NOT IN ('running', 'completed', 'cancelled', 'interrupted')), 0) AS failed_calls,
+                COALESCE(SUM(status = 'cancelled'), 0) AS cancelled_calls,
+                COALESCE(SUM(status = 'interrupted'), 0) AS interrupted_calls,
+                COALESCE(SUM(status = 'running'), 0) AS running_calls
              FROM llm_calls
-             WHERE status != 'running'
+             WHERE {EXCLUDE_NON_BYOK_SQL}
                AND (? IS NULL OR created_at_ms >= ?)
                AND (? IS NULL OR created_at_ms < ?)
-               AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))",
-    )
+               AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))"
+    )))
     .bind(range.start_ms)
     .bind(range.start_ms)
     .bind(range.end_ms)
@@ -134,7 +145,8 @@ async fn load_metrics(
                 COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens,
                 SUM(estimated_cost_usd) AS estimated_cost_usd
              FROM llm_calls
-             WHERE (? IS NULL OR created_at_ms >= ?)
+             WHERE {EXCLUDE_NON_BYOK_SQL}
+               AND (? IS NULL OR created_at_ms >= ?)
                AND (? IS NULL OR created_at_ms < ?)
                AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))",
         fresh_input = fresh_input_sql(),
@@ -159,6 +171,9 @@ async fn load_metrics(
         llm_calls: call_row.try_get("llm_calls")?,
         successful_calls: call_row.try_get("successful_calls")?,
         failed_calls: call_row.try_get("failed_calls")?,
+        cancelled_calls: call_row.try_get("cancelled_calls")?,
+        interrupted_calls: call_row.try_get("interrupted_calls")?,
+        running_calls: call_row.try_get("running_calls")?,
         token_usage: prompt_tokens.saturating_add(output_tokens),
         prompt_tokens,
         input_tokens,
@@ -184,7 +199,8 @@ async fn load_series(
                 COALESCE(SUM(COALESCE(cache_write_tokens, 0)), 0) AS cache_write_tokens,
                 COALESCE(SUM(COALESCE(output_tokens, 0)), 0) AS output_tokens
              FROM llm_calls
-             WHERE created_at_ms >= ?
+             WHERE {EXCLUDE_NON_BYOK_SQL}
+               AND created_at_ms >= ?
                AND (? IS NULL OR created_at_ms < ?)
                AND (? IS NULL OR model_hash IN (SELECT value FROM json_each(?)))
              GROUP BY bucket_start_ms
@@ -465,9 +481,17 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn failed_and_cancelled_count_as_failed() {
+    async fn separates_error_cancelled_interrupted_and_running_counts() {
         let directory = tempfile::tempdir().unwrap();
-        let store = CallStore::at(directory.path().join("calls.db"));
+        let path = directory.path().join("calls.db");
+        {
+            let first = CallStore::at(path.clone());
+            first
+                .start_llm_call(&sample("interrupted", "gpt", "custom"))
+                .await
+                .unwrap();
+        }
+        let store = CallStore::at(path);
         store
             .start_llm_call(&sample("err", "gpt", "custom"))
             .await
@@ -487,10 +511,17 @@ mod tests {
             .finish_llm_call("cancel", CallOutcome::cancelled().with_elapsed(2))
             .await
             .unwrap();
+        store
+            .start_llm_call(&sample("active", "gpt", "custom"))
+            .await
+            .unwrap();
         let overview = store.overview(None, None, &[], None).await;
-        assert_eq!(overview.metrics.llm_calls, 2);
+        assert_eq!(overview.metrics.llm_calls, 3);
         assert_eq!(overview.metrics.successful_calls, 0);
-        assert_eq!(overview.metrics.failed_calls, 2);
+        assert_eq!(overview.metrics.failed_calls, 1);
+        assert_eq!(overview.metrics.cancelled_calls, 1);
+        assert_eq!(overview.metrics.interrupted_calls, 1);
+        assert_eq!(overview.metrics.running_calls, 1);
     }
 
     #[tokio::test]
@@ -808,5 +839,66 @@ mod tests {
             .map(|bucket| bucket.input_tokens)
             .sum();
         assert_eq!(series_input, 50_000);
+    }
+
+    #[tokio::test]
+    async fn overview_excludes_model_test_probes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+
+        store
+            .start_llm_call(&sample("real-call", "gpt-5", "openai-chat"))
+            .await
+            .unwrap();
+        finish_with_usage(
+            &store,
+            "real-call",
+            Usage::new(Some(120), Some(30), Some(150)),
+            CallOutcome::completed("stop"),
+        )
+        .await;
+
+        let mut test_call = sample("model-test-1234", "gpt-5", "openai-chat");
+        test_call.run_id = "model-test".into();
+        store.start_llm_call(&test_call).await.unwrap();
+        store
+            .finish_llm_call(
+                "model-test-1234",
+                CallOutcome::failed("provider", "HTTP 401"),
+            )
+            .await
+            .unwrap();
+
+        let mut official_call =
+            sample("cursor:req-official", "claude-4.5-sonnet", "cursor-run-sse");
+        official_call.run_id = "cursor-official".into();
+        official_call.provider_type = "cursor".into();
+        official_call.model_hash = String::new();
+        store.start_llm_call(&official_call).await.unwrap();
+        store
+            .finish_llm_call("cursor:req-official", CallOutcome::completed("stop"))
+            .await
+            .unwrap();
+
+        let mut cursor_provider_call = sample(
+            "legacy-cursor-only",
+            "claude-4.5-sonnet",
+            "cursor-agent-sse",
+        );
+        cursor_provider_call.run_id = "other-run".into();
+        cursor_provider_call.provider_type = "cursor".into();
+        cursor_provider_call.model_hash = String::new();
+        store.start_llm_call(&cursor_provider_call).await.unwrap();
+        store
+            .finish_llm_call("legacy-cursor-only", CallOutcome::completed("stop"))
+            .await
+            .unwrap();
+
+        let overview = store.overview(None, None, &[], None).await;
+        assert_eq!(overview.metrics.llm_calls, 1);
+        assert_eq!(overview.metrics.successful_calls, 1);
+        assert_eq!(overview.metrics.failed_calls, 0);
+        assert_eq!(overview.metrics.input_tokens, 120);
+        assert_eq!(overview.metrics.output_tokens, 30);
     }
 }

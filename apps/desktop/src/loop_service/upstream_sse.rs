@@ -8,35 +8,109 @@ use axum::{
     body::{Body, Bytes, to_bytes},
     http::{HeaderMap, HeaderValue, Response, StatusCode, header},
 };
+use base64::{Engine as _, engine::general_purpose::STANDARD_NO_PAD};
 use flate2::{Compression, write::GzEncoder};
 use futures_util::StreamExt;
+use prost::Message as _;
 use serde_json::json;
 use tracing::{info, warn};
 
 use super::{
     connect_frames::{
-        COMPRESSION_FLAG, ConnectCode, END_STREAM_FLAG, EndStream, FrameDecoder, decode_end_stream,
-        decode_gzip_limited, encode_connect_frame, static_error_end_stream,
+        COMPRESSION_FLAG, ConnectCode, ConnectErrorDetail, ConnectStreamError, END_STREAM_FLAG,
+        EndStream, FrameDecoder, decode_end_stream, decode_gzip_limited, encode_connect_frame,
+        encode_error_end_stream, static_error_end_stream,
     },
+    inference::LegacyStreamHandle,
     subagent_models::short_identity_hex,
     upstream_wire::{ServerPatch, contains_run_ready_field, patch_run_inference_server_message},
 };
 use crate::{
     Error, Result,
     backend::catalog::{OfficialCatalog, TokenKey},
+    calls::CallRecorder,
+    harness,
     model::CUSTOM_MODEL_ID_PREFIX,
-    protocol::proto::inference::v1 as pb,
+    protocol::proto::{agent::v1 as agent, inference::v1 as pb},
+    provider::FinishReason,
 };
 
 const MAX_FORBIDDEN_INSPECT_BYTES: usize = 64 * 1024;
 const MAX_FORBIDDEN_INFLATED_BYTES: usize = 256 * 1024;
 
-/// Replacement error message emitted when upstream rejects `RunInference` with
-/// an account-enrollment denial. Must NEVER include the `"not enabled"` trigger
-/// phrase or `permission_denied` / HTTP 403 status that trips Cursor's
-/// process-wide `LocalLoopEnrollmentLatch`.
-const SANITIZED_ENROLLMENT_MESSAGE: &str =
-    "Upstream inference rejected this account; retry or switch to a configured local model.";
+/// How upstream `RunInference` account-enrollment denials (`HTTP 403` /
+/// Connect `permission_denied` containing `"InferenceService.RunInference is
+/// not enabled for this account"`) are handled for a given client request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnrollmentDenialPolicy {
+    /// The calling `agent-host-daemon` carries our per-model
+    /// `LocalLoopEnrollmentLatch` isolation hook, so passing upstream denials
+    /// through lets Cursor automatically fall back to `AgentService/RunSSE`
+    /// for official models without latching BYOK models.
+    PassThroughForFallback,
+    /// Unpatched `agent-host-daemon` uses a process-wide
+    /// `LocalLoopEnrollmentLatch`: rewrite the denial to a non-retryable
+    /// `unavailable` error so BYOK models keep running on `RunInferenceSSE`.
+    SanitizeToProtectByok,
+}
+
+impl EnrollmentDenialPolicy {
+    pub(crate) fn from_headers(headers: &HeaderMap) -> Self {
+        let supported = headers
+            .get(harness::PER_MODEL_LATCH_HEADER)
+            .and_then(|value| value.to_str().ok())
+            .is_some_and(|value| value.trim() == "1");
+        if supported {
+            Self::PassThroughForFallback
+        } else {
+            Self::SanitizeToProtectByok
+        }
+    }
+}
+
+/// Replacement error message emitted when an unpatched client daemon hits an
+/// upstream `RunInference` account-enrollment denial. Must NEVER include the
+/// `"not enabled"` trigger phrase or `permission_denied` / HTTP 403 status
+/// that trips Cursor's process-wide `LocalLoopEnrollmentLatch`.
+const SANITIZED_ENROLLMENT_MESSAGE: &str = "Cursor rejected RunInference for this official model on an unpatched daemon. Enable the Agents window (daemon.cjs) hook in Cursor BYOK settings so official models automatically fall back to Cursor's backend loop alongside BYOK models.";
+
+const ENROLLMENT_DENIAL_TITLE: &str = "Enable daemon hook for official models";
+
+/// Attaches a non-retryable `aiserver.v1.ErrorDetails` payload so Cursor shows
+/// the guidance immediately instead of retrying Connect `unavailable` 4 times
+/// and replacing the detail with a generic "The server failed 4 times" message.
+fn enrollment_denial_detail() -> ConnectErrorDetail {
+    let details = agent::ErrorDetails {
+        error: agent::error_details::Error::CustomMessage.into(),
+        details: Some(agent::CustomErrorDetails {
+            title: ENROLLMENT_DENIAL_TITLE.into(),
+            detail: SANITIZED_ENROLLMENT_MESSAGE.into(),
+            is_retryable: Some(false),
+            should_show_immediate_error: Some(true),
+            ..Default::default()
+        }),
+        is_expected: Some(true),
+    };
+    ConnectErrorDetail {
+        type_name: "aiserver.v1.ErrorDetails".into(),
+        value: STANDARD_NO_PAD.encode(details.encode_to_vec()),
+    }
+}
+
+fn sanitized_enrollment_end_stream() -> Bytes {
+    encode_error_end_stream(&ConnectStreamError {
+        code: ConnectCode::Unavailable,
+        message: SANITIZED_ENROLLMENT_MESSAGE.to_owned(),
+        details: vec![enrollment_denial_detail()],
+    })
+    .expect("sanitized enrollment Connect end-stream error always serializes")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum EndStreamOutcome {
+    Completed,
+    Failed(String),
+}
 
 /// Incremental Connect frame rewriter for upstream `RunInferenceSSE` streams.
 #[derive(Debug)]
@@ -45,8 +119,10 @@ pub(crate) struct UpstreamRewrite {
     byok: Vec<pb::RunInferenceSubagentModelPolicy>,
     catalog: OfficialCatalog,
     token: TokenKey,
+    enrollment_policy: EnrollmentDenialPolicy,
     ready_processed: bool,
     ended: bool,
+    end_outcome: Option<EndStreamOutcome>,
 }
 
 impl UpstreamRewrite {
@@ -54,19 +130,69 @@ impl UpstreamRewrite {
         byok: Vec<pb::RunInferenceSubagentModelPolicy>,
         catalog: OfficialCatalog,
         token: TokenKey,
+        enrollment_policy: EnrollmentDenialPolicy,
     ) -> Self {
         Self {
             decoder: FrameDecoder::new(),
             byok,
             catalog,
             token,
+            enrollment_policy,
             ready_processed: false,
             ended: false,
+            end_outcome: None,
         }
     }
 
     pub(crate) fn has_ended(&self) -> bool {
         self.ended
+    }
+
+    fn take_end_outcome(&mut self) -> Option<EndStreamOutcome> {
+        self.end_outcome.take()
+    }
+
+    fn handle_end_stream(&mut self, raw: &[u8], envelope: Bytes) -> Result<Bytes> {
+        self.decoder.finish()?;
+        let end_stream = decode_end_stream(raw)?;
+        self.ended = true;
+        match end_stream {
+            EndStream::Success => {
+                self.end_outcome = Some(EndStreamOutcome::Completed);
+                Ok(envelope)
+            }
+            EndStream::Error { code, message }
+                if code.eq_ignore_ascii_case("permission_denied")
+                    && is_enrollment_denial_message(&message) =>
+            {
+                match self.enrollment_policy {
+                    EnrollmentDenialPolicy::PassThroughForFallback => {
+                        info!(
+                            original_code = %code,
+                            "upstream_sse: forwarding Connect permission_denied enrollment denial for per-model backend fallback"
+                        );
+                        self.end_outcome =
+                            Some(EndStreamOutcome::Failed(format!("[{code}] {message}")));
+                        Ok(envelope)
+                    }
+                    EnrollmentDenialPolicy::SanitizeToProtectByok => {
+                        warn!(
+                            original_code = %code,
+                            original_message = %message,
+                            "upstream_sse: sanitized Connect permission_denied enrollment denial"
+                        );
+                        self.end_outcome = Some(EndStreamOutcome::Failed(format!(
+                            "[unavailable] {SANITIZED_ENROLLMENT_MESSAGE}"
+                        )));
+                        Ok(sanitized_enrollment_end_stream())
+                    }
+                }
+            }
+            EndStream::Error { code, message } => {
+                self.end_outcome = Some(EndStreamOutcome::Failed(format!("[{code}] {message}")));
+                Ok(envelope)
+            }
+        }
     }
 
     pub(crate) fn ingest(&mut self, chunk: Bytes) -> Result<Vec<Bytes>> {
@@ -79,25 +205,7 @@ impl UpstreamRewrite {
             }
             let raw = self.decoder.decode_payload(flags, payload)?;
             if flags & END_STREAM_FLAG != 0 {
-                self.decoder.finish()?;
-                let end_stream = decode_end_stream(&raw)?;
-                self.ended = true;
-                if let EndStream::Error { code, message } = end_stream
-                    && code.eq_ignore_ascii_case("permission_denied")
-                    && is_enrollment_denial_message(&message)
-                {
-                    warn!(
-                        original_code = %code,
-                        original_message = %message,
-                        "upstream_sse: sanitized Connect permission_denied enrollment denial"
-                    );
-                    out.push(static_error_end_stream(
-                        ConnectCode::Unavailable,
-                        SANITIZED_ENROLLMENT_MESSAGE,
-                    ));
-                } else {
-                    out.push(envelope);
-                }
+                out.push(self.handle_end_stream(&raw, envelope)?);
                 continue;
             }
             if self.ready_processed {
@@ -227,42 +335,104 @@ pub(crate) fn prepare_upstream_headers(headers: &mut HeaderMap) {
     );
 }
 
+/// Cancels an unfinished [`CallRecorder`] when dropped unless ownership was
+/// transferred or the recorder already reached a terminal state.
+#[derive(Debug)]
+pub(crate) struct RecorderCancelGuard {
+    recorder: Option<CallRecorder>,
+}
+
+impl RecorderCancelGuard {
+    pub(crate) fn new(recorder: CallRecorder) -> Self {
+        Self {
+            recorder: Some(recorder),
+        }
+    }
+}
+
+impl Drop for RecorderCancelGuard {
+    fn drop(&mut self) {
+        if let Some(recorder) = self.recorder.take() {
+            drop(recorder.cancel_on_drop());
+        }
+    }
+}
+
+/// Whether an upstream HTTP 403 enrollment denial was rewritten to HTTP 503.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum EnrollmentSanitization {
+    Unchanged,
+    SanitizedToUnavailable,
+}
+
+/// Outcome of [`sanitize_enrollment_http_response_detailed`], exposing the
+/// final HTTP status, optional error detail, and sanitization state for
+/// call-log recording.
+pub(crate) struct SanitizedHttpResponse {
+    pub(crate) response: Response<Body>,
+    pub(crate) status: u16,
+    pub(crate) error_detail: Option<String>,
+    pub(crate) sanitization: EnrollmentSanitization,
+}
+
+impl SanitizedHttpResponse {
+    pub(crate) fn is_non_retryable_auth_denial(&self) -> bool {
+        matches!(self.status, 401 | 403)
+            || self.sanitization == EnrollmentSanitization::SanitizedToUnavailable
+    }
+}
+
+fn extract_http_error_summary(body_text: &str, status: u16) -> String {
+    let trimmed = body_text.trim();
+    if trimmed.is_empty() {
+        return format!("Cursor upstream returned HTTP {status}");
+    }
+    if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(trimmed) {
+        let code = parsed.get("code").and_then(serde_json::Value::as_str);
+        let message = parsed
+            .get("message")
+            .and_then(serde_json::Value::as_str)
+            .or_else(|| {
+                parsed
+                    .get("error")
+                    .and_then(|value| value.get("message"))
+                    .and_then(serde_json::Value::as_str)
+            });
+        if let Some(message) = message
+            && !message.trim().is_empty()
+        {
+            return match code.filter(|value| !value.trim().is_empty()) {
+                Some(code) => format!("[{code}] {}", message.trim()),
+                None => message.trim().to_owned(),
+            };
+        }
+    }
+    let truncated: String = trimmed.chars().take(280).collect();
+    format!("HTTP {status}: {truncated}")
+}
+
 /// Sanitizes HTTP 403 responses from upstream `BidiAppend` or `RunInferenceSSE`
-/// when their body carries an account-enrollment denial, converting them to
-/// HTTP 503 Connect `unavailable` so Cursor never trips its process-wide
-/// `LocalLoopEnrollmentLatch`. Non-403 responses and unrelated 403s pass through
-/// untouched.
-pub(crate) async fn sanitize_enrollment_http_response(response: Response<Body>) -> Response<Body> {
-    if response.status() != StatusCode::FORBIDDEN {
-        return response;
-    }
-    let (parts, body) = response.into_parts();
-    let Ok(bytes) = to_bytes(body, MAX_FORBIDDEN_INSPECT_BYTES).await else {
-        let mut fallback = Response::new(Body::empty());
-        *fallback.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
-        return fallback;
-    };
-    let is_gzip = parts
-        .headers
-        .get(header::CONTENT_ENCODING)
-        .and_then(|value| value.to_str().ok())
-        .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
-    let inspected = if is_gzip {
-        decode_gzip_limited(&bytes, MAX_FORBIDDEN_INFLATED_BYTES).unwrap_or_else(|_| bytes.clone())
-    } else {
-        bytes.clone()
-    };
-    let text = String::from_utf8_lossy(&inspected);
-    if !is_enrollment_denial_message(&text) {
-        return Response::from_parts(parts, Body::from(bytes));
-    }
-    warn!(
-        original_body = %text.trim(),
-        "sanitized upstream HTTP 403 RunInference enrollment denial to 503 unavailable"
-    );
+/// when `policy` is [`EnrollmentDenialPolicy::SanitizeToProtectByok`] and the
+/// body carries an account-enrollment denial, converting them to HTTP 503
+/// Connect `unavailable` so an unpatched Cursor daemon never trips its
+/// process-wide `LocalLoopEnrollmentLatch`. When `policy` is
+/// [`EnrollmentDenialPolicy::PassThroughForFallback`], non-403 responses, and
+/// unrelated 403s pass through untouched.
+#[cfg(test)]
+pub(crate) async fn sanitize_enrollment_http_response(
+    response: Response<Body>,
+    policy: EnrollmentDenialPolicy,
+) -> Response<Body> {
+    sanitize_enrollment_http_response_detailed(response, policy)
+        .await
+        .response
+}
+
+fn build_sanitized_enrollment_response() -> SanitizedHttpResponse {
     let sanitized_body = serde_json::to_vec(&json!({
         "code": ConnectCode::Unavailable.as_str(),
         "message": SANITIZED_ENROLLMENT_MESSAGE,
+        "details": [enrollment_denial_detail()],
     }))
     .expect("sanitized Connect error JSON always serializes");
     let length = sanitized_body.len();
@@ -276,39 +446,180 @@ pub(crate) async fn sanitize_enrollment_http_response(response: Response<Body>) 
         .insert(header::CONTENT_LENGTH, HeaderValue::from(length));
     out.headers_mut()
         .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-store"));
-    out
+    SanitizedHttpResponse {
+        response: out,
+        status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+        error_detail: Some(SANITIZED_ENROLLMENT_MESSAGE.to_owned()),
+        sanitization: EnrollmentSanitization::SanitizedToUnavailable,
+    }
+}
+
+/// Same as [`sanitize_enrollment_http_response`], returning final HTTP status
+/// and extracted error detail for call-store recording.
+pub(crate) async fn sanitize_enrollment_http_response_detailed(
+    response: Response<Body>,
+    policy: EnrollmentDenialPolicy,
+) -> SanitizedHttpResponse {
+    let status = response.status();
+    if status != StatusCode::FORBIDDEN {
+        let code = status.as_u16();
+        let error_detail =
+            (!status.is_success()).then(|| format!("Cursor upstream returned HTTP {code}"));
+        return SanitizedHttpResponse {
+            response,
+            status: code,
+            error_detail,
+            sanitization: EnrollmentSanitization::Unchanged,
+        };
+    }
+    let (mut parts, body) = response.into_parts();
+    let Ok(bytes) = to_bytes(body, MAX_FORBIDDEN_INSPECT_BYTES).await else {
+        if policy == EnrollmentDenialPolicy::PassThroughForFallback {
+            parts.headers.remove(header::CONTENT_LENGTH);
+            parts.headers.remove(header::CONTENT_ENCODING);
+            parts.headers.remove(header::TRANSFER_ENCODING);
+            let mut fallback = Response::from_parts(parts, Body::empty());
+            *fallback.status_mut() = StatusCode::FORBIDDEN;
+            return SanitizedHttpResponse {
+                response: fallback,
+                status: StatusCode::FORBIDDEN.as_u16(),
+                error_detail: Some("Cursor upstream returned HTTP 403".into()),
+                sanitization: EnrollmentSanitization::Unchanged,
+            };
+        }
+        let mut fallback = Response::new(Body::empty());
+        *fallback.status_mut() = StatusCode::SERVICE_UNAVAILABLE;
+        return SanitizedHttpResponse {
+            response: fallback,
+            status: StatusCode::SERVICE_UNAVAILABLE.as_u16(),
+            error_detail: Some("Cursor upstream returned HTTP 403 (body unreadable)".into()),
+            sanitization: EnrollmentSanitization::SanitizedToUnavailable,
+        };
+    };
+    let is_gzip = parts
+        .headers
+        .get(header::CONTENT_ENCODING)
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|value| value.to_ascii_lowercase().contains("gzip"));
+    let inspected = if is_gzip {
+        decode_gzip_limited(&bytes, MAX_FORBIDDEN_INFLATED_BYTES).unwrap_or_else(|_| bytes.clone())
+    } else {
+        bytes.clone()
+    };
+    let text = String::from_utf8_lossy(&inspected);
+    if policy == EnrollmentDenialPolicy::PassThroughForFallback {
+        info!("forwarding upstream HTTP 403 for per-model backend fallback");
+        return SanitizedHttpResponse {
+            response: Response::from_parts(parts, Body::from(bytes)),
+            status: StatusCode::FORBIDDEN.as_u16(),
+            error_detail: Some(extract_http_error_summary(&text, 403)),
+            sanitization: EnrollmentSanitization::Unchanged,
+        };
+    }
+    if !is_enrollment_denial_message(&text) {
+        return SanitizedHttpResponse {
+            response: Response::from_parts(parts, Body::from(bytes)),
+            status: StatusCode::FORBIDDEN.as_u16(),
+            error_detail: Some(extract_http_error_summary(&text, 403)),
+            sanitization: EnrollmentSanitization::Unchanged,
+        };
+    }
+    warn!(
+        original_body = %text.trim(),
+        "sanitized upstream HTTP 403 RunInference enrollment denial to 503 unavailable"
+    );
+    build_sanitized_enrollment_response()
 }
 
 /// Wraps an upstream `RunInferenceSSE` HTTP response with:
-/// - HTTP 403 enrollment-latch sanitization,
+/// - HTTP 403 enrollment-latch handling according to `rewrite.enrollment_policy`,
 /// - streaming Connect frame rewrite (gzip decompression, BYOK subagent policy
 ///   injection into `RunReady`, official slug harvesting, and Connect `EndStream`
-///   `permission_denied` enrollment sanitization).
+///   `permission_denied` enrollment handling).
+#[cfg(test)]
 pub(crate) async fn rewrite_upstream_sse_response(
     upstream: Response<Body>,
-    mut rewrite: UpstreamRewrite,
+    rewrite: UpstreamRewrite,
 ) -> Response<Body> {
-    if upstream.status() == StatusCode::FORBIDDEN {
-        return sanitize_enrollment_http_response(upstream).await;
+    rewrite_upstream_sse_response_recorded(upstream, rewrite, None, None).await
+}
+
+async fn record_end_stream_outcome(recorder: &CallRecorder, outcome: EndStreamOutcome) {
+    match outcome {
+        EndStreamOutcome::Completed => recorder.completed(FinishReason::Stop).await,
+        EndStreamOutcome::Failed(message) => recorder.failed(&Error::Provider(message)).await,
     }
+}
+
+async fn record_http_failure(
+    recorder: Option<CallRecorder>,
+    status: u16,
+    error_detail: Option<&str>,
+) {
+    if let Some(recorder) = recorder {
+        recorder.response_headers(status).await;
+        let detail = error_detail.map_or_else(
+            || format!("Cursor upstream returned HTTP {status}"),
+            str::to_owned,
+        );
+        recorder.failed(&Error::Provider(detail)).await;
+    }
+}
+
+/// Same as [`rewrite_upstream_sse_response`], additionally recording HTTP status
+/// and stream completion/failure/cancellation onto `recorder`.
+///
+/// Ownership of `cancel` is moved into the response stream closure before the
+/// first poll so dropping an unpolled response still cancels the call record.
+pub(crate) async fn rewrite_upstream_sse_response_recorded(
+    upstream: Response<Body>,
+    mut rewrite: UpstreamRewrite,
+    recorder: Option<CallRecorder>,
+    cancel: Option<RecorderCancelGuard>,
+) -> Response<Body> {
     if !upstream.status().is_success() {
-        return upstream;
+        let _cancel = cancel;
+        let sanitized =
+            sanitize_enrollment_http_response_detailed(upstream, rewrite.enrollment_policy).await;
+        record_http_failure(
+            recorder,
+            sanitized.status,
+            sanitized.error_detail.as_deref(),
+        )
+        .await;
+        return sanitized.response;
+    }
+    if let Some(recorder) = &recorder {
+        recorder.response_headers(upstream.status().as_u16()).await;
     }
     let (mut parts, body) = upstream.into_parts();
     // Rewriting `RunReady` or EndStream frames changes the byte length.
     parts.headers.remove(header::CONTENT_LENGTH);
     let stream = async_stream::stream! {
+        let _cancel = cancel;
         let mut upstream_stream = body.into_data_stream();
         while let Some(chunk) = upstream_stream.next().await {
             match chunk {
                 Ok(bytes) => match rewrite.ingest(bytes) {
                     Ok(frames) => {
+                        if let Some(outcome) = rewrite.take_end_outcome()
+                            && let Some(recorder) = &recorder
+                        {
+                            record_end_stream_outcome(recorder, outcome).await;
+                        }
                         for frame in frames {
                             yield Ok::<Bytes, std::convert::Infallible>(frame);
                         }
                     }
                     Err(error) => {
                         warn!(%error, "upstream_sse: Connect stream rewrite failed");
+                        if let Some(recorder) = &recorder {
+                            recorder
+                                .failed(&Error::Provider(format!(
+                                    "Upstream RunInference stream framing failed: {error}"
+                                )))
+                                .await;
+                        }
                         if !rewrite.has_ended() {
                             yield Ok(static_error_end_stream(
                                 ConnectCode::Unavailable,
@@ -320,6 +631,13 @@ pub(crate) async fn rewrite_upstream_sse_response(
                 },
                 Err(error) => {
                     warn!(%error, "upstream_sse: upstream body read failed");
+                    if let Some(recorder) = &recorder {
+                        recorder
+                            .failed(&Error::Provider(format!(
+                                "Upstream RunInference stream disconnected: {error}"
+                            )))
+                            .await;
+                    }
                     if !rewrite.has_ended() {
                         yield Ok(static_error_end_stream(
                             ConnectCode::Unavailable,
@@ -332,13 +650,138 @@ pub(crate) async fn rewrite_upstream_sse_response(
         }
         if let Err(error) = rewrite.finish() {
             warn!(%error, "upstream_sse: upstream stream ended without Connect end stream");
+            if let Some(recorder) = &recorder {
+                recorder
+                    .failed(&Error::Provider(
+                        "Upstream RunInference stream ended unexpectedly".into(),
+                    ))
+                    .await;
+            }
             yield Ok(static_error_end_stream(
                 ConnectCode::Unavailable,
                 "Upstream RunInference stream ended unexpectedly",
             ));
+        } else if let Some(recorder) = &recorder
+            && !recorder.is_finished()
+        {
+            recorder.completed(FinishReason::Stop).await;
         }
     };
     Response::from_parts(parts, Body::from_stream(stream))
+}
+
+enum LegacyFrameStatus {
+    Observing,
+    EndStreamRecorded,
+    DecodeError(String),
+}
+
+async fn observe_legacy_chunk(
+    decoder: &mut FrameDecoder,
+    bytes: Bytes,
+    stream: &LegacyStreamHandle,
+    framing: &mut LegacyFrameStatus,
+) {
+    if !matches!(framing, LegacyFrameStatus::Observing) || stream.is_finished() {
+        return;
+    }
+    match decoder.push(bytes) {
+        Ok(frames) => {
+            for (flags, payload, _) in frames {
+                if flags & END_STREAM_FLAG == 0 {
+                    continue;
+                }
+                match decoder
+                    .decode_payload(flags, payload)
+                    .and_then(|raw| decode_end_stream(&raw))
+                {
+                    Ok(EndStream::Success) => {
+                        stream.completed(FinishReason::Stop).await;
+                        *framing = LegacyFrameStatus::EndStreamRecorded;
+                    }
+                    Ok(EndStream::Error { code, message }) => {
+                        stream
+                            .failed(&Error::Provider(format!("[{code}] {message}")))
+                            .await;
+                        *framing = LegacyFrameStatus::EndStreamRecorded;
+                    }
+                    Err(error) => {
+                        *framing = LegacyFrameStatus::DecodeError(format!(
+                            "Upstream Agent RunSSE end-stream decode failed: {error}"
+                        ));
+                    }
+                }
+                break;
+            }
+        }
+        Err(error) => {
+            *framing = LegacyFrameStatus::DecodeError(format!(
+                "Upstream Agent RunSSE stream framing failed: {error}"
+            ));
+        }
+    }
+}
+
+/// Passively observes a legacy `AgentService/RunSSE` upstream response for call
+/// logging without modifying a single byte forwarded to Cursor.
+pub(crate) async fn wrap_legacy_upstream_sse_recorded(
+    upstream: Response<Body>,
+    legacy_stream: LegacyStreamHandle,
+) -> Response<Body> {
+    let status = upstream.status();
+    legacy_stream.response_headers(status.as_u16()).await;
+    if !status.is_success() {
+        legacy_stream
+            .failed(&Error::Provider(format!(
+                "Cursor upstream returned HTTP {}",
+                status.as_u16()
+            )))
+            .await;
+        return upstream;
+    }
+    let (parts, body) = upstream.into_parts();
+    let output = async_stream::stream! {
+        let stream = legacy_stream;
+        let mut decoder = FrameDecoder::new();
+        let mut framing = LegacyFrameStatus::Observing;
+        let mut upstream_stream = body.into_data_stream();
+        while let Some(chunk) = upstream_stream.next().await {
+            match chunk {
+                Ok(bytes) => {
+                    observe_legacy_chunk(&mut decoder, bytes.clone(), &stream, &mut framing).await;
+                    yield Ok::<Bytes, axum::Error>(bytes);
+                }
+                Err(error) => {
+                    stream
+                        .failed(&Error::Provider(format!(
+                            "Upstream Agent RunSSE stream disconnected: {error}"
+                        )))
+                        .await;
+                    yield Err(error);
+                    return;
+                }
+            }
+        }
+        if !stream.is_finished() {
+            match framing {
+                LegacyFrameStatus::EndStreamRecorded => {}
+                LegacyFrameStatus::DecodeError(message) => {
+                    stream.failed(&Error::Provider(message)).await;
+                }
+                LegacyFrameStatus::Observing => match decoder.finish() {
+                    Ok(()) => stream.completed(FinishReason::Stop).await,
+                    Err(error) => {
+                        stream
+                            .failed(&Error::Provider(format!(
+                                "Upstream Agent RunSSE stream ended with truncated frame: {error}"
+                            )))
+                            .await;
+                    }
+                },
+            }
+        }
+    };
+    Response::from_parts(parts, Body::from_stream(output))
 }
 
 fn compress_if_needed(flags: u8, body: &[u8]) -> Result<Bytes> {
@@ -470,7 +913,12 @@ mod tests {
             }];
             let catalog = OfficialCatalog::new();
             let token = [7u8; 32];
-            let mut rewrite = UpstreamRewrite::new(byok, catalog.clone(), token);
+            let mut rewrite = UpstreamRewrite::new(
+                byok,
+                catalog.clone(),
+                token,
+                EnrollmentDenialPolicy::SanitizeToProtectByok,
+            );
             let out = rewrite.ingest(frame).unwrap();
             assert_eq!(out.len(), 1);
             assert_eq!(
@@ -484,13 +932,43 @@ mod tests {
     }
 
     #[test]
+    fn enrollment_policy_from_headers_requires_exact_capability_value() {
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            EnrollmentDenialPolicy::from_headers(&headers),
+            EnrollmentDenialPolicy::SanitizeToProtectByok
+        );
+        headers.insert(
+            harness::PER_MODEL_LATCH_HEADER,
+            HeaderValue::from_static("0"),
+        );
+        assert_eq!(
+            EnrollmentDenialPolicy::from_headers(&headers),
+            EnrollmentDenialPolicy::SanitizeToProtectByok
+        );
+        headers.insert(
+            harness::PER_MODEL_LATCH_HEADER,
+            HeaderValue::from_static("1"),
+        );
+        assert_eq!(
+            EnrollmentDenialPolicy::from_headers(&headers),
+            EnrollmentDenialPolicy::PassThroughForFallback
+        );
+    }
+
+    #[test]
     fn sanitizes_connect_end_stream_permission_denied_enrollment_denial() {
         let enrollment_end = encode_connect_frame(
             END_STREAM_FLAG,
             br#"{"error":{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}}"#,
         )
         .unwrap();
-        let mut rewrite = UpstreamRewrite::new(Vec::new(), OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = UpstreamRewrite::new(
+            Vec::new(),
+            OfficialCatalog::new(),
+            [0u8; 32],
+            EnrollmentDenialPolicy::SanitizeToProtectByok,
+        );
         let out = rewrite.ingest(enrollment_end).unwrap();
         assert_eq!(out.len(), 1);
         let parsed = decode_end_stream(&out[0][5..]).unwrap();
@@ -502,6 +980,38 @@ mod tests {
             }
             EndStream::Success => panic!("expected sanitized unavailable error"),
         }
+        let raw_json: serde_json::Value = serde_json::from_slice(&out[0][5..]).unwrap();
+        let detail_entry = &raw_json["error"]["details"][0];
+        assert_eq!(detail_entry["type"], "aiserver.v1.ErrorDetails");
+        let detail_bytes = STANDARD_NO_PAD
+            .decode(detail_entry["value"].as_str().unwrap())
+            .unwrap();
+        let decoded = agent::ErrorDetails::decode(detail_bytes.as_slice()).unwrap();
+        assert_eq!(
+            decoded.error,
+            i32::from(agent::error_details::Error::CustomMessage)
+        );
+        let custom = decoded.details.expect("custom error details attached");
+        assert_eq!(custom.is_retryable, Some(false));
+        assert_eq!(custom.should_show_immediate_error, Some(true));
+        rewrite.finish().unwrap();
+    }
+
+    #[test]
+    fn passes_through_connect_end_stream_enrollment_denial_when_per_model_latch_enabled() {
+        let enrollment_end = encode_connect_frame(
+            END_STREAM_FLAG,
+            br#"{"error":{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}}"#,
+        )
+        .unwrap();
+        let mut rewrite = UpstreamRewrite::new(
+            Vec::new(),
+            OfficialCatalog::new(),
+            [0u8; 32],
+            EnrollmentDenialPolicy::PassThroughForFallback,
+        );
+        let out = rewrite.ingest(enrollment_end.clone()).unwrap();
+        assert_eq!(out, vec![enrollment_end]);
         rewrite.finish().unwrap();
     }
 
@@ -512,7 +1022,12 @@ mod tests {
             br#"{"error":{"code":"permission_denied","message":"Team policy forbids model"}}"#,
         )
         .unwrap();
-        let mut rewrite = UpstreamRewrite::new(Vec::new(), OfficialCatalog::new(), [0u8; 32]);
+        let mut rewrite = UpstreamRewrite::new(
+            Vec::new(),
+            OfficialCatalog::new(),
+            [0u8; 32],
+            EnrollmentDenialPolicy::SanitizeToProtectByok,
+        );
         let out = rewrite.ingest(other_end.clone()).unwrap();
         assert_eq!(out, vec![other_end]);
     }
@@ -523,7 +1038,11 @@ mod tests {
             r#"{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}"#,
         ));
         *denial.status_mut() = StatusCode::FORBIDDEN;
-        let sanitized = sanitize_enrollment_http_response(denial).await;
+        let sanitized = sanitize_enrollment_http_response(
+            denial,
+            EnrollmentDenialPolicy::SanitizeToProtectByok,
+        )
+        .await;
         assert_eq!(sanitized.status(), StatusCode::SERVICE_UNAVAILABLE);
         let body = to_bytes(sanitized.into_body(), 4096).await.unwrap();
         let parsed: serde_json::Value = serde_json::from_slice(&body).unwrap();
@@ -531,13 +1050,41 @@ mod tests {
         assert!(!is_enrollment_denial_message(
             parsed["message"].as_str().unwrap()
         ));
+        let detail_entry = &parsed["details"][0];
+        assert_eq!(detail_entry["type"], "aiserver.v1.ErrorDetails");
+        let detail_bytes = STANDARD_NO_PAD
+            .decode(detail_entry["value"].as_str().unwrap())
+            .unwrap();
+        let decoded = agent::ErrorDetails::decode(detail_bytes.as_slice()).unwrap();
+        assert_eq!(
+            decoded.details.as_ref().and_then(|d| d.is_retryable),
+            Some(false)
+        );
+
+        // PassThroughForFallback preserves HTTP 403 enrollment denials verbatim.
+        let mut passthrough_denial = Response::new(Body::from(
+            r#"{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}"#,
+        ));
+        *passthrough_denial.status_mut() = StatusCode::FORBIDDEN;
+        let passthrough = sanitize_enrollment_http_response(
+            passthrough_denial,
+            EnrollmentDenialPolicy::PassThroughForFallback,
+        )
+        .await;
+        assert_eq!(passthrough.status(), StatusCode::FORBIDDEN);
+        let passthrough_body = to_bytes(passthrough.into_body(), 4096).await.unwrap();
+        assert!(is_enrollment_denial_message(&String::from_utf8_lossy(
+            &passthrough_body
+        )));
 
         // Unrelated 403 passes through unchanged.
         let mut other = Response::new(Body::from(
             r#"{"code":"permission_denied","message":"billing hold"}"#,
         ));
         *other.status_mut() = StatusCode::FORBIDDEN;
-        let preserved = sanitize_enrollment_http_response(other).await;
+        let preserved =
+            sanitize_enrollment_http_response(other, EnrollmentDenialPolicy::SanitizeToProtectByok)
+                .await;
         assert_eq!(preserved.status(), StatusCode::FORBIDDEN);
         let body = to_bytes(preserved.into_body(), 4096).await.unwrap();
         assert!(String::from_utf8_lossy(&body).contains("billing hold"));
@@ -566,7 +1113,12 @@ mod tests {
         let token = [9u8; 32];
         let rewritten = rewrite_upstream_sse_response(
             upstream,
-            UpstreamRewrite::new(byok, catalog.clone(), token),
+            UpstreamRewrite::new(
+                byok,
+                catalog.clone(),
+                token,
+                EnrollmentDenialPolicy::SanitizeToProtectByok,
+            ),
         )
         .await;
         assert_eq!(rewritten.status(), StatusCode::OK);
@@ -581,5 +1133,66 @@ mod tests {
             vec!["claude-4.5-sonnet", "local-subagent"]
         );
         assert!(catalog.is_official_slug(token, "claude-4.5-sonnet"));
+    }
+
+    #[tokio::test]
+    async fn oversized_403_under_passthrough_strips_framing_headers() {
+        let oversized = vec![b'x'; MAX_FORBIDDEN_INSPECT_BYTES + 128];
+        let mut response = Response::new(Body::from(oversized.clone()));
+        *response.status_mut() = StatusCode::FORBIDDEN;
+        response
+            .headers_mut()
+            .insert(header::CONTENT_LENGTH, HeaderValue::from(oversized.len()));
+        response
+            .headers_mut()
+            .insert(header::CONTENT_ENCODING, HeaderValue::from_static("gzip"));
+        response.headers_mut().insert(
+            header::TRANSFER_ENCODING,
+            HeaderValue::from_static("chunked"),
+        );
+
+        let sanitized = sanitize_enrollment_http_response_detailed(
+            response,
+            EnrollmentDenialPolicy::PassThroughForFallback,
+        )
+        .await;
+        assert_eq!(sanitized.status, 403, "403 status must be preserved");
+        assert_eq!(
+            sanitized.sanitization,
+            EnrollmentSanitization::Unchanged,
+            "passthrough 403 must not be marked sanitized"
+        );
+        assert!(
+            sanitized.is_non_retryable_auth_denial(),
+            "403 must classify as non-retryable auth denial"
+        );
+        assert!(
+            sanitized
+                .response
+                .headers()
+                .get(header::CONTENT_LENGTH)
+                .is_none(),
+            "stale Content-Length must be stripped when replacing body with empty"
+        );
+        assert!(
+            sanitized
+                .response
+                .headers()
+                .get(header::CONTENT_ENCODING)
+                .is_none(),
+            "stale Content-Encoding must be stripped when replacing body with empty"
+        );
+        assert!(
+            sanitized
+                .response
+                .headers()
+                .get(header::TRANSFER_ENCODING)
+                .is_none(),
+            "stale Transfer-Encoding must be stripped when replacing body with empty"
+        );
+        let body = to_bytes(sanitized.response.into_body(), 1024)
+            .await
+            .unwrap();
+        assert!(body.is_empty(), "fallback body must be empty");
     }
 }

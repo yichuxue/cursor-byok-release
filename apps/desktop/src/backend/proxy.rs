@@ -492,6 +492,8 @@ impl PreparedUpstream {
         let url = upstream_url(&parts.headers, &proxy.upstream, &path)?;
         let mut headers = parts.headers;
         headers.remove(harness::UPSTREAM_URL_HEADER);
+        headers.remove(harness::PER_MODEL_LATCH_HEADER);
+        headers.remove(harness::SELF_CHECK_HEADER);
         headers.remove(header::HOST);
         remove_hop_by_hop_headers(&mut headers);
         Ok(Self {
@@ -852,5 +854,48 @@ mod tests {
         assert_eq!(response.body, Bytes::from_static(b"retried"));
 
         rebind.await.expect("rebind task");
+    }
+
+    #[test]
+    fn prepared_upstream_strips_internal_harness_headers() {
+        let proxy = CursorProxy::at("https://api2.cursor.sh");
+        let (parts, ()) = Request::post("/aiserver.v1.NetworkService/IsConnected")
+            .header(
+                crate::harness::UPSTREAM_URL_HEADER,
+                "https://api2.cursor.sh/aiserver.v1.NetworkService/IsConnected",
+            )
+            .header(crate::harness::PER_MODEL_LATCH_HEADER, "1")
+            .header(crate::harness::SELF_CHECK_HEADER, "1")
+            .header("x-keep", "yes")
+            .body(())
+            .expect("request")
+            .into_parts();
+        let prepared = super::PreparedUpstream::from_parts(&proxy, parts).expect("prepared");
+        assert!(
+            !prepared
+                .headers
+                .contains_key(crate::harness::UPSTREAM_URL_HEADER),
+            "UPSTREAM_URL_HEADER must be stripped"
+        );
+        assert!(
+            !prepared
+                .headers
+                .contains_key(crate::harness::PER_MODEL_LATCH_HEADER),
+            "PER_MODEL_LATCH_HEADER must be stripped"
+        );
+        assert!(
+            !prepared
+                .headers
+                .contains_key(crate::harness::SELF_CHECK_HEADER),
+            "SELF_CHECK_HEADER must be stripped"
+        );
+        assert_eq!(
+            prepared
+                .headers
+                .get("x-keep")
+                .and_then(|value| value.to_str().ok()),
+            Some("yes"),
+            "non-internal headers must pass through"
+        );
     }
 }

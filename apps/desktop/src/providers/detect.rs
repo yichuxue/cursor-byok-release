@@ -18,7 +18,11 @@ use parking_lot::Mutex;
 use serde_json::Value;
 use url::Url;
 
-use crate::{Error, Result};
+use crate::{
+    Error, Result,
+    calls::{CallRecorder, is_sensitive_header},
+    provider::{FinishReason, ModelEvent},
+};
 
 use super::{
     adapters::{ProtocolKind, system_one},
@@ -46,6 +50,8 @@ pub struct Detection {
     pub ms: u32,
     pub base: String,
     pub model: String,
+    /// Recorded call log id (`model-test-...`) when the probe was persisted to `CallStore`.
+    pub call_id: Option<String>,
 }
 
 /// Per-model detections used by "each picked model".
@@ -176,6 +182,7 @@ fn failed(protocol: ProtocolKind, model: &str, base: String, error: String) -> D
         ms: 0,
         base,
         model: model.to_owned(),
+        call_id: None,
     }
 }
 
@@ -323,6 +330,16 @@ impl<'a> Probe<'a> {
     }
 
     async fn one(&self, base_url: &str, protocol: ProtocolKind, model: &str) -> Detection {
+        self.one_recorded(base_url, protocol, model, None).await
+    }
+
+    async fn one_recorded(
+        &self,
+        base_url: &str,
+        protocol: ProtocolKind,
+        model: &str,
+        recorder: Option<&CallRecorder>,
+    ) -> Detection {
         let stored = match detect_base(base_url, protocol) {
             Ok(value) => value,
             Err(error) => return failed(protocol, model, String::new(), error.to_string()),
@@ -358,24 +375,52 @@ impl<'a> Probe<'a> {
             );
         }
         if protocol == ProtocolKind::SystemOne {
-            return self.ask_system_one(&parsed, &host, model, &stored).await;
+            return self
+                .ask_system_one(&parsed, &host, model, &stored, recorder)
+                .await;
         }
         if let Some(reason) = unaskable(model) {
             return failed(protocol, model, stored, reason);
         }
         let streamed = self
-            .ask(&parsed, &host, protocol, model, &stored, Body::Streamed)
+            .ask(
+                &parsed,
+                &host,
+                protocol,
+                model,
+                &stored,
+                Body::Streamed,
+                true,
+                recorder,
+            )
             .await;
         // A relay that keeps its models whole says so at 400/422; it is asked
         // once more without the stream, as Magpie asks a `StreamOff` provider.
         if stream_refused(&streamed) {
             return self
-                .ask(&parsed, &host, protocol, model, &stored, Body::Whole)
+                .ask(
+                    &parsed,
+                    &host,
+                    protocol,
+                    model,
+                    &stored,
+                    Body::Whole,
+                    false,
+                    recorder,
+                )
                 .await;
         }
         streamed
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "probe helper shares already-parsed endpoint parts, fallback flag, and optional call recorder"
+    )]
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "single internal flag controls whether stream_refused skips recording a discarded first attempt"
+    )]
     async fn ask(
         &self,
         parsed: &Url,
@@ -384,19 +429,36 @@ impl<'a> Probe<'a> {
         model: &str,
         stored: &str,
         body: Body,
+        allow_whole_fallback: bool,
+        recorder: Option<&CallRecorder>,
     ) -> Detection {
+        let body_json = tiny_body(protocol, model, body);
+        let mut headers = HashMap::from([
+            ("accept".to_owned(), "text/event-stream".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ]);
+        for (name, value) in auth_headers(protocol, self.secret, parsed) {
+            headers.insert(name, value);
+        }
+        if protocol == ProtocolKind::Anthropic {
+            headers.insert("anthropic-version".to_owned(), "2023-06-01".to_owned());
+        }
         let mut request = self
             .client
             .post(parsed.clone())
             .timeout(DETECT_TIMEOUT)
-            .header("accept", "text/event-stream")
-            .header("content-type", "application/json")
-            .body(tiny_body(protocol, model, body).to_string());
-        for (name, value) in auth_headers(protocol, self.secret, parsed) {
+            .body(body_json.to_string());
+        let mut redacted_headers = serde_json::Map::new();
+        for (name, value) in &headers {
             request = request.header(name, value);
+            if !is_sensitive_header(name) {
+                redacted_headers.insert(name.clone(), Value::String(value.clone()));
+            }
         }
-        if protocol == ProtocolKind::Anthropic {
-            request = request.header("anthropic-version", "2023-06-01");
+        if let Some(recorder) = recorder {
+            recorder
+                .request(Value::Object(redacted_headers), &body_json)
+                .await;
         }
         let started = Instant::now();
         let response = match request.send().await {
@@ -414,17 +476,22 @@ impl<'a> Probe<'a> {
                 return failed(protocol, model, stored.to_owned(), reason);
             }
         };
-        let status = u32::from(response.status().as_u16());
-        let (ok, error) = if (200..300).contains(&status) {
-            match first_word(response).await {
-                Ok(()) => (true, String::new()),
-                Err(reason) => (false, reason),
+        let status_u16 = response.status().as_u16();
+        let status = u32::from(status_u16);
+        let (ok, error, error_body) = if (200..300).contains(&status) {
+            if let Some(recorder) = recorder {
+                recorder.response_headers(status_u16).await;
+            }
+            match first_word(response, recorder).await {
+                Ok(()) => (true, String::new(), None),
+                Err(reason) => (false, reason, None),
             }
         } else {
             let body = read_bounded(response, MAX_PROBE_BODY_BYTES).await;
-            (false, snippet(&body))
+            let error = snippet(&body);
+            (false, error, Some(body))
         };
-        Detection {
+        let detection = Detection {
             protocol,
             ok,
             status: Some(status),
@@ -432,7 +499,18 @@ impl<'a> Probe<'a> {
             ms: elapsed(started),
             base: stored.to_owned(),
             model: model.to_owned(),
+            call_id: None,
+        };
+        if let Some(body) = error_body
+            && !(allow_whole_fallback && stream_refused(&detection))
+            && let Some(recorder) = recorder
+        {
+            recorder.response_headers(status_u16).await;
+            if !body.is_empty() {
+                recorder.response_chunk(&body).await;
+            }
         }
+        detection
     }
 
     async fn ask_system_one(
@@ -441,16 +519,32 @@ impl<'a> Probe<'a> {
         host: &str,
         model: &str,
         stored: &str,
+        recorder: Option<&CallRecorder>,
     ) -> Detection {
+        let body_json = system_one::probe_body(model);
+        let mut headers = HashMap::from([
+            ("accept".to_owned(), "application/json".to_owned()),
+            ("content-type".to_owned(), "application/json".to_owned()),
+        ]);
+        for (name, value) in auth_headers(ProtocolKind::SystemOne, self.secret, parsed) {
+            headers.insert(name, value);
+        }
         let mut request = self
             .client
             .post(parsed.clone())
             .timeout(DETECT_TIMEOUT)
-            .header("accept", "application/json")
-            .header("content-type", "application/json")
-            .body(system_one::probe_body(model).to_string());
-        for (name, value) in auth_headers(ProtocolKind::SystemOne, self.secret, parsed) {
+            .body(body_json.to_string());
+        let mut redacted_headers = serde_json::Map::new();
+        for (name, value) in &headers {
             request = request.header(name, value);
+            if !is_sensitive_header(name) {
+                redacted_headers.insert(name.clone(), Value::String(value.clone()));
+            }
+        }
+        if let Some(recorder) = recorder {
+            recorder
+                .request(Value::Object(redacted_headers), &body_json)
+                .await;
         }
         let started = Instant::now();
         let response = match request.send().await {
@@ -468,11 +562,25 @@ impl<'a> Probe<'a> {
                 return failed(ProtocolKind::SystemOne, model, stored.to_owned(), reason);
             }
         };
-        let status = u32::from(response.status().as_u16());
+        let status_u16 = response.status().as_u16();
+        let status = u32::from(status_u16);
+        if let Some(recorder) = recorder {
+            recorder.response_headers(status_u16).await;
+        }
         let body = read_bounded(response, MAX_PROBE_BODY_BYTES).await;
+        if let Some(recorder) = recorder
+            && !body.is_empty()
+        {
+            recorder.response_chunk(&body).await;
+        }
         let (ok, error) = if (200..300).contains(&status) {
             match system_one::validate_probe_response(&body) {
-                Ok(()) => (true, String::new()),
+                Ok(()) => {
+                    if let Some(recorder) = recorder {
+                        recorder.event(&ModelEvent::TextDelta("ok".into())).await;
+                    }
+                    (true, String::new())
+                }
                 Err(reason) => (false, reason),
             }
         } else {
@@ -486,6 +594,7 @@ impl<'a> Probe<'a> {
             ms: elapsed(started),
             base: stored.to_owned(),
             model: model.to_owned(),
+            call_id: None,
         }
     }
 }
@@ -510,16 +619,38 @@ async fn read_bounded(mut response: reqwest::Response, cap: usize) -> Vec<u8> {
 /// Reads `response` up to the model's first word, as Magpie's `streamAnswer`
 /// does: a stream is answered 200 before the model says anything, and can
 /// still fail inside it. Ending without a word is an answer, as it is there.
-async fn first_word(mut response: reqwest::Response) -> std::result::Result<(), String> {
+async fn first_word(
+    mut response: reqwest::Response,
+    recorder: Option<&CallRecorder>,
+) -> std::result::Result<(), String> {
     let mut lines = StreamLines::default();
+    let mut saw_bytes = false;
     loop {
         match response.chunk().await {
-            Ok(Some(chunk)) => match lines.feed(&chunk) {
-                Verdict::Answer => return Ok(()),
-                Verdict::Failed(reason) => return Err(reason),
-                Verdict::Pending => {}
-            },
-            Ok(None) => return Ok(()),
+            Ok(Some(chunk)) => {
+                if !chunk.is_empty() {
+                    saw_bytes = true;
+                    if let Some(recorder) = recorder {
+                        recorder.response_chunk(&chunk).await;
+                    }
+                }
+                match lines.feed(&chunk) {
+                    Verdict::Answer => {
+                        if let Some(recorder) = recorder {
+                            recorder.event(&ModelEvent::TextDelta("ok".into())).await;
+                        }
+                        return Ok(());
+                    }
+                    Verdict::Failed(reason) => return Err(reason),
+                    Verdict::Pending => {}
+                }
+            }
+            Ok(None) => {
+                if saw_bytes && let Some(recorder) = recorder {
+                    recorder.event(&ModelEvent::TextDelta("ok".into())).await;
+                }
+                return Ok(());
+            }
             Err(error) if error.is_timeout() => {
                 return Err(format!("no answer in {}s", DETECT_TIMEOUT.as_secs()));
             }
@@ -670,9 +801,37 @@ pub(super) async fn test_model(
     protocol: ProtocolKind,
     model: &str,
 ) -> Detection {
-    Probe::new(client, secret)
-        .one(base_url, protocol, model)
-        .await
+    test_model_recorded(client, base_url, secret, protocol, model, None).await
+}
+
+/// Runs [`test_model`] while optionally recording request, response headers,
+/// stream chunks, timing, and terminal outcome to `recorder`.
+pub(super) async fn test_model_recorded(
+    client: &reqwest::Client,
+    base_url: &str,
+    secret: &str,
+    protocol: ProtocolKind,
+    model: &str,
+    recorder: Option<&CallRecorder>,
+) -> Detection {
+    let detection = Probe::new(client, secret)
+        .one_recorded(base_url, protocol, model, recorder)
+        .await;
+    if let Some(recorder) = recorder {
+        if detection.ok {
+            recorder.completed(FinishReason::Stop).await;
+        } else {
+            let message = match detection.status {
+                Some(status) if !(200..300).contains(&status) && !detection.error.is_empty() => {
+                    format!("HTTP {status}: {}", detection.error)
+                }
+                Some(status) if !(200..300).contains(&status) => format!("HTTP {status}"),
+                _ => detection.error.clone(),
+            };
+            recorder.failed(&Error::Provider(message)).await;
+        }
+    }
+    detection
 }
 
 /// Asks Chat, Responses, Anthropic and Gemini at `base_url`, each with the model of

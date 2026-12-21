@@ -424,6 +424,26 @@ cursorProxy:
   proxyUrl: 本地代理
   settingsApplied: Cursor 代理设置已生效
   settingsPending: Cursor 代理设置未生效
+  observedTraffic: "已收到 Cursor 流量：%{count} 次"
+  noObservedTraffic: 尚未收到 Cursor 流量
+  diagnose: 接管自检
+  diagnosing: 自检中…
+  diagnoseFailed: 接管自检执行失败，请稍后重试。
+  diagCa: 本地根证书信任
+  diagProxy: 本地代理监听
+  diagSettings: Cursor 代理设置
+  diagRoundtrip: 代理 HTTPS 回路
+  diagBackend: 本地推理后端
+  diagTraffic: Cursor 实时流量
+  diagAgentsWindow: Agents 窗口 Hook
+  diagPass: 正常
+  diagFail: 异常
+  diagWarn: 待确认
+  diagOptional: 未检测到
+  diagRoundtripOk: "正常（%{ms} ms）"
+  diagTrafficCount: "已收到 %{count} 次"
+  diagTrafficEmpty: 尚未收到流量，请重启 Cursor 或重新配置远程 SSH
+  diagAgentsHookPending: 未开启（使用官方模型或 Agents 窗口时建议开启）
 
 remoteSsh:
   title: 远程 SSH 代理
@@ -574,7 +594,7 @@ advanced:
   modelDisabled: 关闭（转发官方）
   integrationsTitle: Agents 窗口与 Grok CLI
   agentsWindow: Agents 窗口（daemon.cjs）
-  agentsWindowHint: 为 Cursor Agents 窗口独立守护进程注入代理钩子。
+  agentsWindowHint: 为 Cursor agent-host 守护进程注入代理与按模型隔离钩子，支持 Agents 窗口及官方模型与 BYOK 混用。
   agentsWindowEnabled: 已启用
   agentsWindowDisabled: 未启用
   agentsWindowOutdated: 需更新

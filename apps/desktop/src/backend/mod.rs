@@ -46,8 +46,9 @@ use crate::{
         connect_frames::{self, ConnectCode},
         decode_append, subagent_models,
         upstream_sse::{
-            UpstreamRewrite, prepare_upstream_headers, rewrite_upstream_sse_response,
-            sanitize_enrollment_http_response,
+            EnrollmentDenialPolicy, UpstreamRewrite, prepare_upstream_headers,
+            rewrite_upstream_sse_response_recorded, sanitize_enrollment_http_response_detailed,
+            wrap_legacy_upstream_sse_recorded,
         },
         upstream_wire,
     },
@@ -115,6 +116,8 @@ impl Backend {
             providers.clone(),
             knowledge.clone(),
             calls.clone(),
+            catalog.subscribe_default_model(),
+            catalog.subscribe_hide_official_models(),
             catalog.subscribe_auto_review(),
             catalog.subscribe_ask_question(),
             catalog.subscribe_subagent_mode(),
@@ -341,6 +344,7 @@ fn router(
         .layer(RequestDecompressionLayer::new().pass_through_unaccepted(true))
         .layer(Extension(proxy))
         .layer(Extension(account::FreeAccountCache::default()))
+        .layer(Extension(analytics::StatsigCache::default()))
         .layer(Extension(knowledge))
         .layer(Extension(inference))
         .layer(Extension(providers))
@@ -572,8 +576,18 @@ fn legacy_agent_model_id(message: &agent::AgentClientMessage) -> Option<&str> {
         })
 }
 
+fn legacy_agent_run_start(message: &agent::AgentClientMessage) -> Option<(&str, &str)> {
+    let Some(agent::agent_client_message::Message::RunRequest(run)) = message.message.as_ref()
+    else {
+        return None;
+    };
+    let model_id = legacy_agent_model_id(message)?;
+    Some((run.conversation_id.as_deref().unwrap_or(""), model_id))
+}
+
 async fn run_sse(
     Extension(proxy): Extension<proxy::CursorProxy>,
+    Extension(inference_service): Extension<InferenceService>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
     if harness::request_uses_local_cursor_token(request.headers()) {
@@ -584,7 +598,24 @@ async fn run_sse(
         );
         return Ok(connect_stream_response(Body::from(frame)));
     }
-    proxy::forward_request(&proxy, request).await
+    let (mut parts, body) = buffered(request).await?;
+    let legacy_stream = extract_sse_request_id(&body)
+        .ok()
+        .and_then(|request_id| inference_service.claim_legacy_stream(&request_id));
+    prepare_upstream_headers(&mut parts.headers);
+    let upstream = match proxy::forward_bytes(&proxy, parts, body).await {
+        Ok(response) => response,
+        Err(error) => {
+            if let Some(stream) = legacy_stream {
+                stream.failed(&error).await;
+            }
+            return Err(error);
+        }
+    };
+    if let Some(stream) = legacy_stream {
+        return Ok(wrap_legacy_upstream_sse_recorded(upstream, stream).await);
+    }
+    Ok(upstream)
 }
 
 fn attach_body_drop_guard<G: Send + 'static>(response: Response<Body>, guard: G) -> Response<Body> {
@@ -610,15 +641,28 @@ async fn run_inference_sse(
     let request_id = extract_sse_request_id(&body)?;
     match inference_service.wait_route(&request_id).await? {
         InferenceRoute::Upstream => {
-            let subscription = inference_service.subscribe_upstream(request_id);
+            let mut subscription = inference_service.subscribe_upstream(request_id);
+            let (recorder, cancel) = subscription.take_recorder();
+            let enrollment_policy = EnrollmentDenialPolicy::from_headers(&parts.headers);
             let token = catalog::OfficialCatalog::token_key(&parts.headers);
             let local_models = providers.configured_models();
             let reserved = official_catalog.slug_set(token);
             let byok = subagent_models::summary_policies(&local_models, &reserved);
             prepare_upstream_headers(&mut parts.headers);
-            let upstream = proxy::forward_bytes(&proxy, parts, body).await?;
-            let rewrite = UpstreamRewrite::new(byok, official_catalog, token);
-            let response = rewrite_upstream_sse_response(upstream, rewrite).await;
+            let upstream = match proxy::forward_bytes(&proxy, parts, body).await {
+                Ok(response) => response,
+                Err(error) => {
+                    if let Some(recorder) = recorder {
+                        recorder.failed(&error).await;
+                    }
+                    drop(cancel);
+                    drop(subscription);
+                    return Err(error);
+                }
+            };
+            let rewrite = UpstreamRewrite::new(byok, official_catalog, token, enrollment_policy);
+            let response =
+                rewrite_upstream_sse_response_recorded(upstream, rewrite, recorder, cancel).await;
             if !response.status().is_success() {
                 drop(subscription);
                 return Ok(response);
@@ -640,6 +684,74 @@ async fn run_inference_sse(
             Ok(connect_stream_response(Body::from_stream(stream)))
         }
     }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BidiFailureScope {
+    InitialFrame,
+    FollowupFrame,
+}
+
+async fn forward_recorded_bidi_append(
+    proxy: &proxy::CursorProxy,
+    mut parts: axum::http::request::Parts,
+    body: Bytes,
+    recorder: Option<crate::calls::CallRecorder>,
+    scope: BidiFailureScope,
+) -> Result<Response<Body>> {
+    let enrollment_policy = EnrollmentDenialPolicy::from_headers(&parts.headers);
+    prepare_upstream_headers(&mut parts.headers);
+    let response = match proxy::forward_bytes(proxy, parts, body).await {
+        Ok(response) => response,
+        Err(error) => {
+            if scope == BidiFailureScope::InitialFrame
+                && let Some(recorder) = recorder
+            {
+                recorder.failed(&error).await;
+            }
+            return Err(error);
+        }
+    };
+    let sanitized = sanitize_enrollment_http_response_detailed(response, enrollment_policy).await;
+    let should_fail = !sanitized.response.status().is_success()
+        && (scope == BidiFailureScope::InitialFrame || sanitized.is_non_retryable_auth_denial());
+    if should_fail && let Some(recorder) = recorder {
+        recorder.response_headers(sanitized.status).await;
+        let detail = sanitized
+            .error_detail
+            .unwrap_or_else(|| format!("Cursor upstream returned HTTP {}", sanitized.status));
+        recorder.failed(&Error::Provider(detail)).await;
+    }
+    Ok(sanitized.response)
+}
+
+async fn legacy_bidi_recorder_and_scope(
+    inference_service: &InferenceService,
+    request_id: &str,
+    payload: &[u8],
+    headers: &axum::http::HeaderMap,
+) -> (Option<crate::calls::CallRecorder>, BidiFailureScope) {
+    let run_start = agent::AgentClientMessage::decode(payload)
+        .ok()
+        .and_then(|legacy| {
+            legacy_agent_run_start(&legacy).map(|(conversation_id, model_id)| {
+                (conversation_id.to_owned(), model_id.to_owned())
+            })
+        });
+    if let Some((conversation_id, model_id)) = run_start {
+        return (
+            Some(
+                inference_service
+                    .start_legacy_upstream_call(request_id, &conversation_id, &model_id, headers)
+                    .await,
+            ),
+            BidiFailureScope::InitialFrame,
+        );
+    }
+    (
+        inference_service.upstream_recorder(request_id),
+        BidiFailureScope::FollowupFrame,
+    )
 }
 
 async fn bidi_append(
@@ -684,6 +796,12 @@ async fn bidi_append(
                 return Ok(response);
             }
             InferenceRoute::Upstream => {
+                let recorder = inference_service.upstream_recorder(&request_id);
+                let scope = if start.is_some() {
+                    BidiFailureScope::InitialFrame
+                } else {
+                    BidiFailureScope::FollowupFrame
+                };
                 let finished = candidate.as_ref().is_ok_and(|message| {
                     matches!(
                         message.message,
@@ -692,11 +810,12 @@ async fn bidi_append(
                         ))
                     )
                 });
-                let response = proxy::forward_bytes(&proxy, parts, body).await?;
+                let response =
+                    forward_recorded_bidi_append(&proxy, parts, body, recorder, scope).await?;
                 if finished {
                     inference_service.finish(&request_id);
                 }
-                return Ok(sanitize_enrollment_http_response(response).await);
+                return Ok(response);
             }
         }
     }
@@ -717,8 +836,10 @@ async fn bidi_append(
         return Err(error);
     }
 
-    let response = proxy::forward_bytes(&proxy, parts, body).await?;
-    Ok(sanitize_enrollment_http_response(response).await)
+    let (legacy_recorder, scope) =
+        legacy_bidi_recorder_and_scope(&inference_service, &request_id, &payload, &parts.headers)
+            .await;
+    forward_recorded_bidi_append(&proxy, parts, body, legacy_recorder, scope).await
 }
 
 fn reject_local_model_fallback(
@@ -886,6 +1007,15 @@ fn router_with_inference_for_test(
     knowledge: KnowledgeService,
     proxy: proxy::CursorProxy,
 ) -> (Router, InferenceService) {
+    let (app, inference, _) = router_with_calls_for_test(knowledge, proxy);
+    (app, inference)
+}
+
+#[cfg(test)]
+fn router_with_calls_for_test(
+    knowledge: KnowledgeService,
+    proxy: proxy::CursorProxy,
+) -> (Router, InferenceService, CallStore) {
     // The store owns the file for the test's lifetime, so the directory has to
     // outlive this function.
     let directory = tempfile::tempdir().expect("temporary call store").keep();
@@ -903,6 +1033,8 @@ fn router_with_inference_for_test(
         providers.clone(),
         knowledge.clone(),
         calls.clone(),
+        catalog.subscribe_default_model(),
+        catalog.subscribe_hide_official_models(),
         catalog.subscribe_auto_review(),
         catalog.subscribe_ask_question(),
         catalog.subscribe_subagent_mode(),
@@ -912,7 +1044,7 @@ fn router_with_inference_for_test(
     let app = router(
         RouterServices {
             providers,
-            calls,
+            calls: calls.clone(),
             inference: inference.clone(),
             proxy,
             knowledge,
@@ -926,7 +1058,7 @@ fn router_with_inference_for_test(
         #[cfg(feature = "cursor-capture")]
         None,
     );
-    (app, inference)
+    (app, inference, calls)
 }
 
 #[cfg(test)]
@@ -1544,6 +1676,161 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bidi_append_passes_through_403_and_strips_per_model_latch_header() {
+        let root = tempfile::tempdir().unwrap();
+        let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let leaked_header = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_probe = Arc::clone(&leaked_header);
+        let server = tokio::spawn(async move {
+            let app = Router::new().fallback(move |request: Request<Body>| {
+                let leaked_probe = Arc::clone(&leaked_probe);
+                async move {
+                    if request
+                        .headers()
+                        .contains_key(crate::harness::PER_MODEL_LATCH_HEADER)
+                    {
+                        leaked_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                    }
+                    (
+                        StatusCode::FORBIDDEN,
+                        r#"{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}"#,
+                    )
+                }
+            });
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let app = router_for_test(knowledge, proxy::CursorProxy::at(&format!("http://{addr}")));
+        let start = run_request_payload("conv-official", "claude-4.5-sonnet");
+        let body = bidi_append_body("official-403-passthrough", 0, start);
+
+        let response = app
+            .oneshot(
+                Request::post("/aiserver.v1.BidiService/BidiAppend")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .header(header::AUTHORIZATION, "Bearer real-token")
+                    .header(crate::harness::PER_MODEL_LATCH_HEADER, "1")
+                    .body(Body::from(body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::FORBIDDEN);
+        let resp_body = to_bytes(response.into_body(), 4096).await.unwrap();
+        let text = String::from_utf8_lossy(&resp_body);
+        assert!(
+            crate::loop_service::upstream_sse::is_enrollment_denial_message(&text),
+            "per-model latch clients must receive the verbatim enrollment denial: {text}"
+        );
+        assert!(
+            !leaked_header.load(std::sync::atomic::Ordering::SeqCst),
+            "internal per-model latch header must be stripped before hitting upstream"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn run_inference_sse_passes_through_permission_denied_and_strips_per_model_latch_header()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let leaked_header = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let leaked_probe = Arc::clone(&leaked_header);
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/aiserver.v1.BidiService/BidiAppend",
+                    post(|| async {
+                        let mut response = Response::new(Body::empty());
+                        response.headers_mut().insert(
+                            header::CONTENT_TYPE,
+                            HeaderValue::from_static("application/proto"),
+                        );
+                        response
+                    }),
+                )
+                .route(
+                    "/aiserver.v1.InferenceService/RunInferenceSSE",
+                    post(move |request: Request<Body>| {
+                        let leaked_probe = Arc::clone(&leaked_probe);
+                        async move {
+                            if request
+                                .headers()
+                                .contains_key(crate::harness::PER_MODEL_LATCH_HEADER)
+                            {
+                                leaked_probe.store(true, std::sync::atomic::Ordering::SeqCst);
+                            }
+                            let frame = connect_frames::encode_connect_frame(
+                                connect_frames::END_STREAM_FLAG,
+                                br#"{"error":{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}}"#,
+                            )
+                            .unwrap();
+                            connect_stream_response(Body::from(frame))
+                        }
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+
+        let app = router_for_test(knowledge, proxy::CursorProxy::at(&format!("http://{addr}")));
+        let start = run_request_payload("conv-official-sse", "claude-4.5-sonnet");
+        let bidi_body = bidi_append_body("official-sse-passthrough", 0, start);
+        let bidi_res = app
+            .clone()
+            .oneshot(
+                Request::post("/aiserver.v1.BidiService/BidiAppend")
+                    .header(header::CONTENT_TYPE, "application/proto")
+                    .header(header::AUTHORIZATION, "Bearer real-token")
+                    .header(crate::harness::PER_MODEL_LATCH_HEADER, "1")
+                    .body(Body::from(bidi_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bidi_res.status(), StatusCode::OK);
+
+        let sse_body = protocol::encode_message(&agent::BidiRequestId {
+            request_id: "official-sse-passthrough".into(),
+        })
+        .unwrap();
+        let sse_response = app
+            .oneshot(
+                Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+                    .header(header::CONTENT_TYPE, "application/connect+proto")
+                    .header(header::AUTHORIZATION, "Bearer real-token")
+                    .header(crate::harness::PER_MODEL_LATCH_HEADER, "1")
+                    .body(Body::from(sse_body))
+                    .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(sse_response.status(), StatusCode::OK);
+        let bytes = to_bytes(sse_response.into_body(), 4096).await.unwrap();
+        let mut decoder = connect_frames::FrameDecoder::new();
+        let frames = decoder.push(bytes).unwrap();
+        assert_eq!(frames.len(), 1);
+        match connect_frames::decode_end_stream(&frames[0].1).unwrap() {
+            connect_frames::EndStream::Error { code, message } => {
+                assert_eq!(code, "permission_denied");
+                assert!(
+                    crate::loop_service::upstream_sse::is_enrollment_denial_message(&message),
+                    "expected verbatim enrollment denial: {message}"
+                );
+            }
+            connect_frames::EndStream::Success => panic!("expected permission_denied end stream"),
+        }
+        assert!(
+            !leaked_header.load(std::sync::atomic::Ordering::SeqCst),
+            "internal per-model latch header must be stripped before hitting upstream"
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
     async fn unknown_content_encoding_passes_through_without_415() {
         let root = tempfile::tempdir().unwrap();
         let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
@@ -1843,6 +2130,442 @@ mod tests {
         );
 
         let _ = hold_tx.send(true);
+        server.abort();
+    }
+
+    async fn spawn_official_recording_stub() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/aiserver.v1.BidiService/BidiAppend",
+                    post(|| async { StatusCode::OK }),
+                )
+                .route(
+                    "/aiserver.v1.InferenceService/RunInferenceSSE",
+                    post(|request: Request<Body>| async move {
+                        let bytes = to_bytes(request.into_body(), 4096).await.unwrap();
+                        match extract_sse_request_id(&bytes).unwrap().as_str() {
+                            "official-ok" => {
+                                let end = connect_frames::encode_connect_frame(
+                                    connect_frames::END_STREAM_FLAG,
+                                    b"{}",
+                                )
+                                .unwrap();
+                                Response::new(Body::from(end))
+                            }
+                            "official-sanitized" | "official-passthrough" => {
+                                let mut resp = Response::new(Body::from(
+                                    r#"{"code":"permission_denied","message":"InferenceService.RunInference is not enabled for this account"}"#,
+                                ));
+                                *resp.status_mut() = StatusCode::FORBIDDEN;
+                                resp
+                            }
+                            _ => {
+                                let mut resp = Response::new(Body::from("unexpected"));
+                                *resp.status_mut() = StatusCode::INTERNAL_SERVER_ERROR;
+                                resp
+                            }
+                        }
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    async fn post_official_turn(
+        app: &Router,
+        request_id: &str,
+        conv_id: &str,
+        model_id: &str,
+        latch_header: Option<&str>,
+    ) -> Response<Body> {
+        let mut bidi = Request::post("/aiserver.v1.BidiService/BidiAppend")
+            .header(header::CONTENT_TYPE, "application/proto")
+            .header(header::AUTHORIZATION, "Bearer real-token");
+        if let Some(value) = latch_header {
+            bidi = bidi.header(crate::harness::PER_MODEL_LATCH_HEADER, value);
+        }
+        let bidi_resp = app
+            .clone()
+            .oneshot(
+                bidi.body(Body::from(bidi_append_body(
+                    request_id,
+                    0,
+                    run_request_payload(conv_id, model_id),
+                )))
+                .unwrap(),
+            )
+            .await
+            .unwrap();
+        assert_eq!(bidi_resp.status(), StatusCode::OK);
+
+        let mut sse = Request::post("/aiserver.v1.InferenceService/RunInferenceSSE")
+            .header(header::CONTENT_TYPE, "application/proto")
+            .header(header::AUTHORIZATION, "Bearer real-token");
+        if let Some(value) = latch_header {
+            sse = sse.header(crate::harness::PER_MODEL_LATCH_HEADER, value);
+        }
+        let body = protocol::encode_message(&agent::BidiRequestId {
+            request_id: request_id.into(),
+        })
+        .unwrap();
+        app.clone()
+            .oneshot(sse.body(Body::from(body)).unwrap())
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn upstream_official_calls_are_recorded_across_success_sanitized_403_and_passthrough_403()
+    {
+        let root = tempfile::tempdir().unwrap();
+        let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
+        let (upstream_url, server) = spawn_official_recording_stub().await;
+        let (app, _inference, calls) =
+            router_with_calls_for_test(knowledge, proxy::CursorProxy::at(&upstream_url));
+
+        let sse1 = post_official_turn(&app, "official-ok", "conv-1", "grok-4.7", None).await;
+        assert_eq!(sse1.status(), StatusCode::OK);
+        let _ = to_bytes(sse1.into_body(), 4096).await.unwrap();
+
+        let sse2 = post_official_turn(&app, "official-sanitized", "conv-2", "grok-4.7", None).await;
+        assert_eq!(sse2.status(), StatusCode::SERVICE_UNAVAILABLE);
+
+        let sse3 = post_official_turn(
+            &app,
+            "official-passthrough",
+            "conv-3",
+            "claude-4.5-sonnet",
+            Some("1"),
+        )
+        .await;
+        assert_eq!(sse3.status(), StatusCode::FORBIDDEN);
+
+        let recorded = calls.llm_calls(20).await.unwrap();
+        let find = |prefix: &str| {
+            recorded
+                .iter()
+                .find(|row| row.call_id.starts_with(prefix))
+                .unwrap()
+        };
+
+        let ok_row = find("cursor:official-ok:");
+        assert_eq!(ok_row.run_id, "cursor-official");
+        assert_eq!(ok_row.provider_type, "cursor");
+        assert_eq!(ok_row.model_id, "grok-4.7");
+        assert_eq!(ok_row.http_status, Some(200));
+        assert_eq!(ok_row.status, crate::calls::CallStatus::Completed);
+
+        let sanitized_row = find("cursor:official-sanitized:");
+        assert_eq!(sanitized_row.http_status, Some(503));
+        assert_eq!(sanitized_row.status, crate::calls::CallStatus::Error);
+        assert!(
+            sanitized_row
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("unpatched daemon"))
+        );
+
+        let passthrough_row = find("cursor:official-passthrough:");
+        assert_eq!(passthrough_row.http_status, Some(403));
+        assert_eq!(passthrough_row.status, crate::calls::CallStatus::Error);
+        assert!(
+            passthrough_row
+                .error_message
+                .as_deref()
+                .is_some_and(|m| m.contains("not enabled for this account"))
+        );
+
+        server.abort();
+    }
+
+    fn legacy_run_request_payload(conversation_id: &str, model_id: &str) -> Vec<u8> {
+        agent::AgentClientMessage {
+            message: Some(agent::agent_client_message::Message::RunRequest(
+                agent::AgentRunRequest {
+                    conversation_id: Some(conversation_id.into()),
+                    model_details: Some(agent::ModelDetails {
+                        model_id: model_id.into(),
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                },
+            )),
+        }
+        .encode_to_vec()
+    }
+
+    async fn post_legacy_run_sse(app: &Router, request_id: &str) -> Response<Body> {
+        app.clone()
+            .oneshot(
+                Request::post("/agent.v1.AgentService/RunSSE")
+                    .header(header::CONTENT_TYPE, "application/connect+proto")
+                    .header(header::AUTHORIZATION, "Bearer real-token")
+                    .body(Body::from(
+                        protocol::encode_message(&agent::BidiRequestId {
+                            request_id: request_id.into(),
+                        })
+                        .unwrap(),
+                    ))
+                    .unwrap(),
+            )
+            .await
+            .unwrap()
+    }
+
+    async fn spawn_legacy_sse_stub() -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/aiserver.v1.BidiService/BidiAppend",
+                    post(|req: Request<Body>| async move {
+                        assert_eq!(
+                            req.headers()
+                                .get(header::ACCEPT_ENCODING)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("identity"),
+                            "BidiAppend must request identity encoding"
+                        );
+                        StatusCode::OK
+                    }),
+                )
+                .route(
+                    "/agent.v1.AgentService/RunSSE",
+                    post(|req: Request<Body>| async move {
+                        assert_eq!(
+                            req.headers()
+                                .get(header::ACCEPT_ENCODING)
+                                .and_then(|v| v.to_str().ok()),
+                            Some("identity"),
+                            "RunSSE must request identity encoding"
+                        );
+                        let bytes = to_bytes(req.into_body(), 4096).await.unwrap();
+                        match extract_sse_request_id(&bytes).unwrap().as_str() {
+                            "legacy-early-ok" => {
+                                let end = connect_frames::encode_connect_frame(
+                                    connect_frames::END_STREAM_FLAG,
+                                    b"{}",
+                                )
+                                .unwrap();
+                                Response::new(Body::from(end))
+                            }
+                            _ => Response::new(Body::from(vec![0_u8, 0, 0, 0, 16, 1, 2])),
+                        }
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn legacy_run_sse_before_bidi_append_records_completed_and_truncated_error() {
+        let root = tempfile::tempdir().unwrap();
+        let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
+        let (upstream_url, server) = spawn_legacy_sse_stub().await;
+        let (app, _inference, calls) =
+            router_with_calls_for_test(knowledge, proxy::CursorProxy::at(&upstream_url));
+
+        // 1. RunSSE arrives and finishes BEFORE BidiAppend(0) starts the recorder.
+        let sse_ok = post_legacy_run_sse(&app, "legacy-early-ok").await;
+        assert_eq!(sse_ok.status(), StatusCode::OK, "legacy ok stream status");
+        let _ = to_bytes(sse_ok.into_body(), 4096).await.unwrap();
+        let bidi_ok = post_bidi_append(
+            &app,
+            "legacy-early-ok",
+            0,
+            legacy_run_request_payload("conv-leg-1", "claude-4.5-sonnet"),
+        )
+        .await;
+        assert_eq!(bidi_ok.status(), StatusCode::OK, "legacy ok bidi status");
+
+        // 2. RunSSE with truncated Connect frame at EOF must record Error, not Completed.
+        let bidi_trunc = post_bidi_append(
+            &app,
+            "legacy-trunc",
+            0,
+            legacy_run_request_payload("conv-leg-2", "claude-4.5-sonnet"),
+        )
+        .await;
+        assert_eq!(
+            bidi_trunc.status(),
+            StatusCode::OK,
+            "legacy trunc bidi status"
+        );
+        let sse_trunc = post_legacy_run_sse(&app, "legacy-trunc").await;
+        assert_eq!(
+            sse_trunc.status(),
+            StatusCode::OK,
+            "legacy trunc stream status"
+        );
+        let _ = to_bytes(sse_trunc.into_body(), 4096).await.unwrap();
+
+        let recorded = calls.llm_calls(20).await.unwrap();
+        let ok_row = recorded
+            .iter()
+            .find(|row| row.call_id.starts_with("cursor:legacy-early-ok:"))
+            .expect("legacy early ok row recorded");
+        assert_eq!(ok_row.http_status, Some(200), "replayed status must be 200");
+        assert_eq!(
+            ok_row.status,
+            crate::calls::CallStatus::Completed,
+            "replayed outcome must be completed"
+        );
+
+        let trunc_row = recorded
+            .iter()
+            .find(|row| row.call_id.starts_with("cursor:legacy-trunc:"))
+            .expect("legacy truncated row recorded");
+        assert_eq!(
+            trunc_row.status,
+            crate::calls::CallStatus::Error,
+            "truncated Connect frame at EOF must fail the call"
+        );
+        server.abort();
+    }
+
+    async fn spawn_followup_sse_stub(
+        hold_rx: tokio::sync::watch::Receiver<bool>,
+    ) -> (String, tokio::task::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            let app = Router::new()
+                .route(
+                    "/aiserver.v1.BidiService/BidiAppend",
+                    post(|req: Request<Body>| async move {
+                        let bytes = to_bytes(req.into_body(), 64 * 1024).await.unwrap();
+                        let parsed = parse_bidi_envelope(&bytes).unwrap();
+                        if parsed.request_id == "followup-transient" && parsed.append_seqno == 1 {
+                            return (StatusCode::INTERNAL_SERVER_ERROR, "transient 500");
+                        }
+                        (StatusCode::OK, "")
+                    }),
+                )
+                .route(
+                    "/aiserver.v1.InferenceService/RunInferenceSSE",
+                    post(move |req: Request<Body>| {
+                        let mut hold_rx = hold_rx.clone();
+                        async move {
+                            let bytes = to_bytes(req.into_body(), 4096).await.unwrap();
+                            let id = extract_sse_request_id(&bytes).unwrap();
+                            let end = connect_frames::encode_connect_frame(
+                                connect_frames::END_STREAM_FLAG,
+                                b"{}",
+                            )
+                            .unwrap();
+                            let stream = async_stream::stream! {
+                                if id == "followup-transient" {
+                                    let _ = hold_rx.changed().await;
+                                }
+                                yield Ok::<Bytes, std::convert::Infallible>(end);
+                            };
+                            Response::new(Body::from_stream(stream))
+                        }
+                    }),
+                );
+            let _ = axum::serve(listener, app).await;
+        });
+        (format!("http://{addr}"), server)
+    }
+
+    #[tokio::test]
+    async fn unpolled_sse_drop_cancels_and_transient_followup_bidi_does_not_fail_call() {
+        let root = tempfile::tempdir().unwrap();
+        let knowledge = KnowledgeService::with_root(root.path().join("rules")).unwrap();
+        let (hold_tx, hold_rx) = tokio::sync::watch::channel(false);
+        let (upstream_url, server) = spawn_followup_sse_stub(hold_rx).await;
+        let (app, _inference, calls) =
+            router_with_calls_for_test(knowledge, proxy::CursorProxy::at(&upstream_url));
+
+        // 1. Dropping RunInferenceSSE Response<Body> before first poll cancels the call.
+        let unpolled_bidi = post_bidi_append(
+            &app,
+            "unpolled-drop",
+            0,
+            run_request_payload("conv-unpolled", "claude-4.5-sonnet"),
+        )
+        .await;
+        assert_eq!(
+            unpolled_bidi.status(),
+            StatusCode::OK,
+            "unpolled bidi start"
+        );
+        let unpolled = post_run_inference_sse(&app, "unpolled-drop").await;
+        assert_eq!(unpolled.status(), StatusCode::OK, "unpolled sse status");
+        drop(unpolled);
+
+        // 2. Transient HTTP 500 on follow-up BidiAppend must NOT fail an active SSE call.
+        let followup_bidi = post_bidi_append(
+            &app,
+            "followup-transient",
+            0,
+            run_request_payload("conv-followup", "claude-4.5-sonnet"),
+        )
+        .await;
+        assert_eq!(
+            followup_bidi.status(),
+            StatusCode::OK,
+            "followup bidi start"
+        );
+        let active_sse = post_run_inference_sse(&app, "followup-transient").await;
+        assert_eq!(active_sse.status(), StatusCode::OK, "active sse status");
+        let transient = post_bidi_append(
+            &app,
+            "followup-transient",
+            1,
+            pb::RunInferenceClientMessage {
+                message: Some(pb::run_inference_client_message::Message::ClientHeartbeat(
+                    pb::RunInferenceClientHeartbeat::default(),
+                )),
+            }
+            .encode_to_vec(),
+        )
+        .await;
+        assert_eq!(
+            transient.status(),
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "transient 500 passes through"
+        );
+        let _ = hold_tx.send(true);
+        let _ = to_bytes(active_sse.into_body(), 4096).await.unwrap();
+
+        let deadline = tokio::time::Instant::now() + std::time::Duration::from_secs(2);
+        let mut unpolled_status = crate::calls::CallStatus::Running;
+        while tokio::time::Instant::now() < deadline {
+            let rows = calls.llm_calls(20).await.unwrap();
+            if let Some(row) = rows
+                .iter()
+                .find(|row| row.call_id.starts_with("cursor:unpolled-drop:"))
+            {
+                unpolled_status = row.status;
+                if unpolled_status == crate::calls::CallStatus::Cancelled {
+                    break;
+                }
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+        assert_eq!(
+            unpolled_status,
+            crate::calls::CallStatus::Cancelled,
+            "dropping unpolled SSE response must cancel call instead of leaving it running"
+        );
+
+        let rows = calls.llm_calls(20).await.unwrap();
+        let followup_row = rows
+            .iter()
+            .find(|row| row.call_id.starts_with("cursor:followup-transient:"))
+            .expect("followup call recorded");
+        assert_eq!(
+            followup_row.status,
+            crate::calls::CallStatus::Completed,
+            "transient follow-up BidiAppend 500 must not mark active SSE call as error"
+        );
         server.abort();
     }
 }

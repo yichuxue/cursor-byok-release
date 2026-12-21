@@ -397,6 +397,8 @@ impl LocalMagpie {
             base_url,
             protocol: model.protocol.unwrap_or(ProtocolKind::OpenAiChat),
             upstream_model_id: model.id.clone(),
+            display_name: model.display_name.clone(),
+            price: model.price.clone(),
             secret: LOCAL_MAGPIE_TOKEN.to_owned(),
         })
     }

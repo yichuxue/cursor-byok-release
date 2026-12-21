@@ -15,7 +15,9 @@ pub(crate) const RUN_READY_TAG_PROMPT_METADATA: u32 = 4;
 pub(crate) const RUN_READY_TAG_CONFIG_FINGERPRINT: u32 = 17;
 pub(crate) const PROMPT_METADATA_TAG_SUBAGENT_CONFIG: u32 = 49;
 
+const SERVER_CONFIG_TAG_CHAT_CONFIG: u32 = 5;
 const SERVER_CONFIG_TAG_HTTP2_CONFIG: u32 = 7;
+const CHAT_CONFIG_TAG_STATSIG_POLL_INTERVAL_MS: u32 = 13;
 
 const WIRE_VARINT: u8 = 0;
 const WIRE_64: u8 = 1;
@@ -149,18 +151,47 @@ pub(crate) fn encode_varint_field(number: u32, value: u64) -> Vec<u8> {
     out
 }
 
-/// Patches ONLY tag 7 (`http2_config`) of an upstream `ServerConfigResponse`
-/// protobuf message while preserving every other field (Bugbot, Tab, Sync, etc.)
-/// byte-for-byte.
-pub(crate) fn patch_server_config_http2(payload: &[u8], http2_config: i32) -> Result<Vec<u8>> {
+/// Patches tag 7 (`http2_config`) and nested tag 5 -> tag 13
+/// (`chat_config.client_statsig_poll_interval_ms`) of an upstream
+/// `GetServerConfigResponse` protobuf message while preserving every other
+/// field (Bugbot, Tab, Sync, remaining `chat_config` fields, etc.) byte-for-byte.
+pub(crate) fn patch_server_config(
+    payload: &[u8],
+    http2_config: i32,
+    statsig_poll_interval_ms: i32,
+) -> Result<Vec<u8>> {
     let fields = scan_fields(payload)?;
-    let mut out = Vec::with_capacity(payload.len() + 4);
+    let mut out = Vec::with_capacity(payload.len() + 16);
+    let mut chat_config_bytes = Vec::new();
     for field in fields {
         if field.number == SERVER_CONFIG_TAG_HTTP2_CONFIG {
             continue;
         }
+        if field.number == SERVER_CONFIG_TAG_CHAT_CONFIG && field.wire_type == WIRE_LEN {
+            chat_config_bytes.extend_from_slice(field.value);
+            continue;
+        }
         out.extend_from_slice(field.raw);
     }
+
+    let mut patched_chat = Vec::with_capacity(chat_config_bytes.len() + 8);
+    if !chat_config_bytes.is_empty() {
+        for field in scan_fields(&chat_config_bytes)? {
+            if field.number == CHAT_CONFIG_TAG_STATSIG_POLL_INTERVAL_MS {
+                continue;
+            }
+            patched_chat.extend_from_slice(field.raw);
+        }
+    }
+    patched_chat.extend(encode_varint_field(
+        CHAT_CONFIG_TAG_STATSIG_POLL_INTERVAL_MS,
+        u64::from(statsig_poll_interval_ms.cast_unsigned()),
+    ));
+    out.extend(encode_length_delimited_field(
+        SERVER_CONFIG_TAG_CHAT_CONFIG,
+        &patched_chat,
+    ));
+
     let raw_varint = u64::from(http2_config.cast_unsigned());
     out.extend(encode_varint_field(
         SERVER_CONFIG_TAG_HTTP2_CONFIG,
@@ -605,15 +636,21 @@ mod tests {
     }
 
     #[test]
-    fn patch_server_config_http2_preserves_unknown_fields_and_rewrites_tag_7() {
+    fn patch_server_config_preserves_unknown_fields_and_rewrites_http2_and_statsig_poll() {
+        let mut raw_chat = Vec::new();
+        raw_chat.extend(encode_varint_field(2, 128_000)); // full_context_token_limit
+        raw_chat.extend(encode_varint_field(13, 300_000)); // original client_statsig_poll_interval_ms
+        raw_chat.extend(encode_length_delimited_field(7, b"summary-prompt"));
+
         let mut raw = Vec::new();
+        raw.extend(encode_length_delimited_field(5, &raw_chat));
         raw.extend(encode_length_delimited_field(6, b"upstream-v2"));
         raw.extend(encode_varint_field(7, 2)); // original http2_config = 2
         raw.extend(encode_length_delimited_field(19, b"bugbot-config"));
         raw.extend(encode_varint_field(28, 1));
         raw.extend(encode_length_delimited_field(99, b"tab-sync-payload"));
 
-        let patched = patch_server_config_http2(&raw, 1).unwrap();
+        let patched = patch_server_config(&raw, 1, 30_000).unwrap();
         let fields = scan_fields(&patched).unwrap();
         assert!(
             fields
@@ -633,6 +670,23 @@ mod tests {
         let tag7: Vec<_> = fields.iter().filter(|f| f.number == 7).collect();
         assert_eq!(tag7.len(), 1);
         assert_eq!(decode_varint(tag7[0].value, 0).unwrap().0, 1);
+
+        let tag5: Vec<_> = fields.iter().filter(|f| f.number == 5).collect();
+        assert_eq!(tag5.len(), 1);
+        let chat_fields = scan_fields(tag5[0].value).unwrap();
+        assert!(
+            chat_fields
+                .iter()
+                .any(|f| f.number == 2 && decode_varint(f.value, 0).unwrap().0 == 128_000)
+        );
+        assert!(
+            chat_fields
+                .iter()
+                .any(|f| f.number == 7 && f.value == b"summary-prompt")
+        );
+        let tag13: Vec<_> = chat_fields.iter().filter(|f| f.number == 13).collect();
+        assert_eq!(tag13.len(), 1);
+        assert_eq!(decode_varint(tag13[0].value, 0).unwrap().0, 30_000);
     }
 
     #[test]

@@ -181,6 +181,13 @@
       }
       argv.push("--http-compatibility", "http1.1");
     }
+
+    try {
+__CBN_LATCH_HOOK__
+      installPerModelEnrollmentLatch();
+    } catch (error) {
+      reportError("install per-model enrollment latch", error);
+    }
   } catch (error) {
     reportError("init", error);
   }

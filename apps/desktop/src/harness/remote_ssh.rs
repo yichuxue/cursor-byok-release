@@ -1760,6 +1760,74 @@ fn sanitize_client_ids(primary: Option<&str>, extras: &[String]) -> Vec<String> 
     ids
 }
 
+const REMOTE_LATCH_MARKER_START: &str = "/* >>> cursor-byok remote-latch >>> */";
+const REMOTE_LATCH_MARKER_END: &str = "/* <<< cursor-byok remote-latch <<< */";
+const REMOTE_LATCH_PATCHER_TEMPLATE: &str = include_str!("remote_daemon_latch_patcher.cjs");
+const REMOTE_LATCH_BLOCK_PLACEHOLDER: &str = "__CBN_REMOTE_LATCH_BLOCK_JSON__";
+
+fn render_remote_latch_block() -> String {
+    let hook = super::daemon_patch::LATCH_HOOK_TEMPLATE;
+    format!(
+        r#"{REMOTE_LATCH_MARKER_START}
+;(function () {{
+  try {{
+    const env = process.env;
+    if (!env.LC_CURSOR_BYOK || (!env.HTTPS_PROXY && !env.https_proxy)) {{
+      return;
+    }}
+    const argv = process.argv;
+    if (!argv.includes("--help") && !argv.includes("-h")) {{
+      for (let i = argv.length - 1; i >= 2; i -= 1) {{
+        if (argv[i] === "--http-compatibility") {{
+          const hasValue =
+            i + 1 < argv.length &&
+            typeof argv[i + 1] === "string" &&
+            !argv[i + 1].startsWith("--");
+          argv.splice(i, hasValue ? 2 : 1);
+        }} else if (
+          typeof argv[i] === "string" &&
+          argv[i].startsWith("--http-compatibility=")
+        ) {{
+          argv.splice(i, 1);
+        }}
+      }}
+      argv.push("--http-compatibility", "http1.1");
+    }}
+{hook}
+    installPerModelEnrollmentLatch();
+  }} catch (error) {{
+    try {{
+      const detail = error && error.message ? error.message : String(error);
+      process.stderr.write(`[cursor-byok] remote latch hook: ${{detail}}\n`);
+    }} catch (_) {{}}
+  }}
+}})();
+{REMOTE_LATCH_MARKER_END}"#
+    )
+}
+
+fn render_remote_latch_patcher() -> String {
+    let block = render_remote_latch_block();
+    let json = serde_json::to_string(&block)
+        .expect("serializing remote latch block never fails")
+        .replace('\u{2028}', "\\u2028")
+        .replace('\u{2029}', "\\u2029");
+    REMOTE_LATCH_PATCHER_TEMPLATE.replace(REMOTE_LATCH_BLOCK_PLACEHOLDER, &json)
+}
+
+const RUN_REMOTE_LATCH_PATCHER_SH: &str = r#"run_remote_latch_patcher() {
+  _cb_patcher="$HOME/.cursor-byok/patch-daemon-latch.cjs"
+  [ -f "$_cb_patcher" ] || return 0
+  _cb_node="$(sh -c 'for _c in "$HOME"/.cursor-server/bin/*/node "$HOME"/.cursor-server/bin/*/*/node "$HOME"/.cursor-server/cli/servers/*/server/node "$HOME"/.grok/agent-host-daemon/accounts/*/runtime/*/node "$HOME"/.grok/agent-host-daemon/runtime/*/node "$HOME"/.cursor/agent-host-daemon/accounts/*/runtime/*/node "$HOME"/.cursor/agent-host-daemon/runtime/*/node; do [ -f "$_c" ] && [ -x "$_c" ] && printf "%s\n" "$_c" && exit 0; done; exit 0')" || true
+  if [ -z "$_cb_node" ] && command -v node >/dev/null 2>&1; then
+    _cb_node="$(command -v node)" || true
+  fi
+  if [ -n "$_cb_node" ]; then
+    "$_cb_node" "$_cb_patcher" "$@" 2>/dev/null || true
+  fi
+  unset _cb_patcher _cb_node
+}"#;
+
 fn render_profile_router_block() -> String {
     let no_proxy_snippet = POSIX_NO_PROXY_SNIPPET
         .lines()
@@ -1812,6 +1880,14 @@ case "$-" in
             export NODE_EXTRA_CA_CERTS="$HOME/.cursor-byok/clients/$_cb_id.crt"
             export GROK_HTTP_COMPATIBILITY=http1.1
             export AGENT_HOST_DAEMON_LAUNCHER_ADDED_ENV="${{AGENT_HOST_DAEMON_LAUNCHER_ADDED_ENV:+$AGENT_HOST_DAEMON_LAUNCHER_ADDED_ENV,}}HTTPS_PROXY,https_proxy,HTTP_PROXY,http_proxy,NO_PROXY,no_proxy,NODE_USE_ENV_PROXY,NODE_USE_SYSTEM_CA,NODE_EXTRA_CA_CERTS,GROK_HTTP_COMPATIBILITY,LC_CURSOR_BYOK"
+            if [ -f "$HOME/.cursor-byok/patch-daemon-latch.cjs" ] && [ ! -d "$HOME/.cursor-byok/.lock" ]; then
+              _cb_node="$(sh -c 'for _c in "$HOME"/.cursor-server/bin/*/node "$HOME"/.cursor-server/bin/*/*/node "$HOME"/.cursor-server/cli/servers/*/server/node "$HOME"/.grok/agent-host-daemon/accounts/*/runtime/*/node "$HOME"/.grok/agent-host-daemon/runtime/*/node "$HOME"/.cursor/agent-host-daemon/accounts/*/runtime/*/node "$HOME"/.cursor/agent-host-daemon/runtime/*/node; do [ -f "$_c" ] && [ -x "$_c" ] && printf "%s\n" "$_c" && exit 0; done; exit 0')" || true
+              if [ -z "$_cb_node" ] && command -v node >/dev/null 2>&1; then
+                _cb_node="$(command -v node)" || true
+              fi
+              [ -n "$_cb_node" ] && "$_cb_node" "$HOME/.cursor-byok/patch-daemon-latch.cjs" 2>/dev/null || true
+              unset _cb_node
+            fi
             unset _cb_proxy _cbn_no_proxy _cbn_seen _cbn_rest _cbn_item _cbn_norm _cbn_host _cbn_port
           fi
           unset _cb_id _cb_port _cb_listening
@@ -1844,6 +1920,7 @@ fn build_remote_install_script(
     let superseded_list = superseded.join(" ");
     let all_ids = sanitize_client_ids(Some(client_id), &superseded).join(" ");
     let profile_block = render_profile_router_block();
+    let latch_patcher = render_remote_latch_patcher();
 
     Ok(format!(
         r#"set -eu
@@ -1868,6 +1945,14 @@ cat <<'__CURSOR_BYOK_CA_EOF__' > "$ca_tmp"
 __CURSOR_BYOK_CA_EOF__
 chmod 644 "$ca_tmp"
 mv -f "$ca_tmp" "$HOME/.cursor-byok/clients/{client_id}.crt"
+
+patcher_tmp="$HOME/.cursor-byok/.patch-daemon-latch.tmp.$$"
+register_tmp "$patcher_tmp"
+cat <<'__CURSOR_BYOK_LATCH_PATCHER_EOF__' > "$patcher_tmp"
+{latch_patcher}
+__CURSOR_BYOK_LATCH_PATCHER_EOF__
+chmod 644 "$patcher_tmp"
+mv -f "$patcher_tmp" "$HOME/.cursor-byok/patch-daemon-latch.cjs"
 
 for _old_id in {superseded_list}; do
   rm -f "$HOME/.cursor-byok/clients/$_old_id.crt"
@@ -1904,6 +1989,9 @@ upsert_profile_block "$HOME/.profile"
 if [ -f "$HOME/.zprofile" ] || case "${{SHELL:-}}" in */zsh) true ;; *) false ;; esac; then
   upsert_profile_block "$HOME/.zprofile"
 fi
+
+{RUN_REMOTE_LATCH_PATCHER_SH}
+run_remote_latch_patcher
 
 {STOP_OWN_DAEMON_SH}
 stop_own_daemon "{all_ids}" "{acct}"
@@ -1944,6 +2032,8 @@ strip_block() {{
   mv -f "$_tmp" "$_target"
 }}
 
+{RUN_REMOTE_LATCH_PATCHER_SH}
+
 for _id in {ids_list}; do
   rm -f "$HOME/.cursor-byok/clients/$_id.crt"
 done
@@ -1954,6 +2044,8 @@ if [ ! -d "$HOME/.cursor-byok/clients" ]; then
   strip_block "$HOME/.bash_login"
   strip_block "$HOME/.profile"
   strip_block "$HOME/.zprofile"
+  run_remote_latch_patcher --strip
+  rm -f "$HOME/.cursor-byok/patch-daemon-latch.cjs"
   rm -f "$HOME/.cursor-byok/ca.crt"
 fi
 
@@ -2095,7 +2187,9 @@ mod tests {
         upsert_remote_forward_in_text, validate_alias,
     };
     #[cfg(unix)]
-    use super::{REMOTE_LOCK_AND_HELPERS_SH, render_profile_router_block};
+    use super::{
+        REMOTE_LOCK_AND_HELPERS_SH, RUN_REMOTE_LATCH_PATCHER_SH, render_profile_router_block,
+    };
 
     const SAMPLE_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
     const OTHER_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n";
@@ -2772,6 +2866,373 @@ Host alpha
         assert!(
             decoy_word.exists(),
             "unrelated file matching word-split prefix must stay intact"
+        );
+    }
+
+    #[cfg(unix)]
+    const SAMPLE_REMOTE_LATCH_DAEMON: &str = r#"#!/usr/bin/env node
+var RUN_INFERENCE_NOT_ENROLLED_MESSAGE, LocalLoopEnrollmentLatch, init_local_loop_enrollment_denial = () => {
+  RUN_INFERENCE_NOT_ENROLLED_MESSAGE = "InferenceService.RunInference is not enabled for this account";
+  LocalLoopEnrollmentLatch = class {
+    constructor() { this.latched = false; this.denials = 0; this.gateReadOff = false; }
+    get holding() { return this.latched; }
+    recordDenial() { if (!this.latched) { this.latched = true; this.denials += 1; this.gateReadOff = false; } }
+    observeGate() { return this.latched; }
+  };
+};
+function createSharedLoopTurnRouter(options) {
+  return async () => {
+    if (options.enrollmentLatch?.observeGate(true) === true) return { runtime: "connect", reason: "enrollment-denied" };
+    return { runtime: "managed-local", reason: "eligible" };
+  };
+}
+var RoutingHostAgentAdapter, init_routing_host_agent_adapter = () => {
+  RoutingHostAgentAdapter = class {
+    constructor(route, managedLocal, latch) { this.route = route; this.managedLocal = managedLocal; this.latch = latch; }
+    async run(options) {
+      const d = await this.route(options);
+      if (d.runtime === "connect") return { runtime: "connect", retried: false };
+      return this.runOnLocalLoop(options, this.managedLocal, this.latch);
+    }
+    async runOnLocalLoop(options, managedLocal, latch) {
+      try { return await managedLocal.run(options); }
+      catch (err) { latch.recordDenial(); return { runtime: "connect", retried: true }; }
+    }
+  };
+};
+async function runDaemonProcess(cliArgs) {
+  init_local_loop_enrollment_denial();
+  init_routing_host_agent_adapter();
+  const rootLatch = new LocalLoopEnrollmentLatch();
+  const route = createSharedLoopTurnRouter({ enrollmentLatch: rootLatch });
+  const managedLocal = {
+    async run(options) {
+      if (options.runOptions.requestedModel.modelId === "claude-4.5-sonnet") throw new Error(RUN_INFERENCE_NOT_ENROLLED_MESSAGE);
+      return { runtime: "managed-local", retried: false };
+    }
+  };
+  const adapter = new RoutingHostAgentAdapter(route, managedLocal, rootLatch);
+  const turn = (modelId) => ({ runOptions: { requestedModel: { modelId } } });
+  const officialFirst = await adapter.run(turn("claude-4.5-sonnet"));
+  const byokAfter = await adapter.run(turn("custom:p/m"));
+  const http = require("node:http");
+  let headerSeen = null;
+  const server = http.createServer((req, res) => {
+    headerSeen = req.headers["x-cursor-byok-per-model-latch"] ?? null;
+    res.writeHead(200);
+    res.end("ok");
+  });
+  await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const port = server.address().port;
+  await new Promise((resolve, reject) => {
+    const req = http.request("http://api2.cursor.sh/aiserver.v1.InferenceService/RunInferenceSSE", {
+      method: "POST",
+      createConnection: () => require("node:net").connect(port, "127.0.0.1"),
+    }, (res) => { res.resume(); res.on("end", resolve); });
+    req.on("error", reject);
+    req.end();
+  });
+  server.close();
+  process.stdout.write(JSON.stringify({ officialFirst, byokAfter, headerSeen, cliArgs }));
+  return 0;
+}
+runDaemonProcess(process.argv.slice(2)).then(exitCode=>{if(exitCode!==0){process.exit(exitCode)}});
+"#;
+
+    #[cfg(unix)]
+    fn create_sample_remote_daemons(home: &std::path::Path) -> [std::path::PathBuf; 4] {
+        let daemon_rel = std::path::Path::new("extensions")
+            .join("cursor-agent-host")
+            .join("dist")
+            .join("agent-host-daemon")
+            .join("dist")
+            .join("bin")
+            .join("daemon.cjs");
+        let paths = [
+            home.join(".cursor-server")
+                .join("bin")
+                .join("commit1")
+                .join(&daemon_rel),
+            home.join(".cursor-server")
+                .join("bin")
+                .join("linux-x64")
+                .join("commit2")
+                .join(&daemon_rel),
+            home.join(".grok")
+                .join("agent-host-daemon")
+                .join("daemon")
+                .join("ver-1")
+                .join("bin")
+                .join("daemon.cjs"),
+            home.join(".grok")
+                .join("agent-host-daemon")
+                .join("accounts")
+                .join("acct-1")
+                .join("daemon")
+                .join("ver-2")
+                .join("bin")
+                .join("daemon.cjs"),
+        ];
+        for path in &paths {
+            fs::create_dir_all(path.parent().unwrap()).unwrap();
+            fs::write(path, SAMPLE_REMOTE_LATCH_DAEMON).unwrap();
+        }
+        paths
+    }
+
+    #[cfg(unix)]
+    fn find_test_node() -> Option<std::path::PathBuf> {
+        let cursor_node = std::path::PathBuf::from(
+            "/Applications/Cursor.app/Contents/Resources/app/resources/helpers/node",
+        );
+        let node = if cursor_node.is_file() {
+            cursor_node
+        } else {
+            std::path::PathBuf::from("node")
+        };
+        std::process::Command::new(&node)
+            .arg("-v")
+            .output()
+            .is_ok_and(|out| out.status.success())
+            .then_some(node)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn remote_latch_patcher_applies_isolates_and_strips_bit_for_bit() {
+        use std::process::Command;
+
+        let Some(node) = find_test_node() else {
+            return;
+        };
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let all_daemons = create_sample_remote_daemons(home);
+        let daemon = &all_daemons[0];
+        let grok_account_daemon = &all_daemons[3];
+
+        let script_path = home.join("patch-daemon-latch.cjs");
+        fs::write(&script_path, super::render_remote_latch_patcher()).unwrap();
+
+        // Apply twice (second must be idempotent no-op).
+        for _ in 0..2 {
+            let apply = Command::new(&node)
+                .arg(&script_path)
+                .env("HOME", home)
+                .output()
+                .unwrap();
+            assert!(
+                apply.status.success(),
+                "remote latch patcher failed: {}",
+                String::from_utf8_lossy(&apply.stderr)
+            );
+        }
+        for path in &all_daemons {
+            let rewritten = fs::read_to_string(path).unwrap();
+            assert_eq!(
+                rewritten.matches(super::REMOTE_LATCH_MARKER_START).count(),
+                1,
+                "expected remote latch marker in {}",
+                path.display()
+            );
+        }
+
+        // Active Remote-SSH BYOK session: isolates latch per model, forces HTTP/1.1, and attaches capability header.
+        let active_out = Command::new(&node)
+            .arg(grok_account_daemon)
+            .args(["--http-compatibility", "http2", "--flag"])
+            .env("LC_CURSOR_BYOK", "abcdef012345:25000")
+            .env("HTTPS_PROXY", "http://127.0.0.1:25000")
+            .output()
+            .unwrap();
+        assert!(
+            active_out.status.success(),
+            "patched remote daemon failed: {}",
+            String::from_utf8_lossy(&active_out.stderr)
+        );
+        let active: serde_json::Value = serde_json::from_slice(&active_out.stdout).unwrap();
+        assert_eq!(active["officialFirst"]["runtime"], "connect");
+        assert_eq!(active["byokAfter"]["runtime"], "managed-local");
+        assert_eq!(active["headerSeen"], "1");
+        assert_eq!(
+            active["cliArgs"],
+            serde_json::json!(["--flag", "--http-compatibility", "http1.1"]),
+            "active remote session must force --http-compatibility http1.1"
+        );
+
+        // Unrelated SSH session (no LC_CURSOR_BYOK): complete no-op and argv untouched.
+        let inactive_out = Command::new(&node)
+            .arg(daemon)
+            .args(["--http-compatibility", "http2", "--flag"])
+            .env_remove("LC_CURSOR_BYOK")
+            .env_remove("HTTPS_PROXY")
+            .env_remove("https_proxy")
+            .output()
+            .unwrap();
+        assert!(inactive_out.status.success());
+        let inactive: serde_json::Value = serde_json::from_slice(&inactive_out.stdout).unwrap();
+        assert_eq!(inactive["byokAfter"]["runtime"], "connect");
+        assert_eq!(inactive["headerSeen"], serde_json::Value::Null);
+        assert_eq!(
+            inactive["cliArgs"],
+            serde_json::json!(["--http-compatibility", "http2", "--flag"]),
+            "inactive remote session must leave process.argv untouched"
+        );
+
+        // Strip restores original bytes bit-for-bit across all discovered daemons.
+        let strip = Command::new(&node)
+            .args([script_path.to_str().unwrap(), "--strip"])
+            .env("HOME", home)
+            .output()
+            .unwrap();
+        assert!(strip.status.success());
+        for path in &all_daemons {
+            assert_eq!(
+                fs::read_to_string(path).unwrap(),
+                SAMPLE_REMOTE_LATCH_DAEMON,
+                "strip did not restore {}",
+                path.display()
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn run_remote_latch_patcher_and_profile_block_succeed_under_set_eu_without_bundled_node() {
+        use std::os::unix::fs::PermissionsExt as _;
+        use std::process::Command;
+
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        let cb_dir = home.join(".cursor-byok");
+        fs::create_dir_all(cb_dir.join("clients")).unwrap();
+        fs::write(cb_dir.join("clients").join("abcdef012345.crt"), "CERT").unwrap();
+        fs::write(cb_dir.join("patch-daemon-latch.cjs"), "process.exit(0);\n").unwrap();
+
+        let patcher_script = format!("{RUN_REMOTE_LATCH_PATCHER_SH}\nrun_remote_latch_patcher\n");
+        let patcher_out = Command::new("/bin/sh")
+            .args(["-eu", "-c", &patcher_script])
+            .env("HOME", home)
+            .env("PATH", "/bin:/usr/bin")
+            .output()
+            .unwrap();
+        assert!(
+            patcher_out.status.success(),
+            "run_remote_latch_patcher aborted under sh -eu with empty HOME: {}",
+            String::from_utf8_lossy(&patcher_out.stderr)
+        );
+
+        let profile_script = format!(
+            "ss() {{ echo 'LISTEN 0 128 127.0.0.1:25002'; }}\n{}\n",
+            render_profile_router_block()
+        );
+        let profile_out = Command::new("/bin/sh")
+            .args(["-eu", "-c", &profile_script])
+            .env("HOME", home)
+            .env("PATH", "/bin:/usr/bin")
+            .env("LC_CURSOR_BYOK", "abcdef012345:25002")
+            .output()
+            .unwrap();
+        assert!(
+            profile_out.status.success(),
+            "profile router block aborted under sh -eu with empty HOME: {}",
+            String::from_utf8_lossy(&profile_out.stderr)
+        );
+
+        // Directory named `node` must be skipped, and active `.lock` must skip patching.
+        fs::create_dir_all(home.join(".cursor-server/bin/00-dir/node")).unwrap();
+        let marker = home.join("patcher-ran");
+        let fake_node_bin = home.join(".cursor-server/bin/01-bin/node");
+        fs::create_dir_all(fake_node_bin.parent().unwrap()).unwrap();
+        fs::write(&fake_node_bin, "#!/bin/sh\n: > \"$HOME/patcher-ran\"\n").unwrap();
+        fs::set_permissions(&fake_node_bin, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let lock_dir = cb_dir.join(".lock");
+        fs::create_dir_all(&lock_dir).unwrap();
+        let while_locked = Command::new("/bin/sh")
+            .args(["-eu", "-c", &profile_script])
+            .env("HOME", home)
+            .env("PATH", "/bin:/usr/bin")
+            .env("LC_CURSOR_BYOK", "abcdef012345:25002")
+            .output()
+            .unwrap();
+        assert!(
+            while_locked.status.success(),
+            "profile router block failed while .lock present: {}",
+            String::from_utf8_lossy(&while_locked.stderr)
+        );
+        assert!(
+            !marker.exists(),
+            "profile router block must skip patch-daemon-latch.cjs while .lock exists"
+        );
+
+        fs::remove_dir(&lock_dir).unwrap();
+        let after_unlock = Command::new("/bin/sh")
+            .args(["-eu", "-c", &profile_script])
+            .env("HOME", home)
+            .env("PATH", "/bin:/usr/bin")
+            .env("LC_CURSOR_BYOK", "abcdef012345:25002")
+            .output()
+            .unwrap();
+        assert!(
+            after_unlock.status.success(),
+            "profile router block failed after .lock removed: {}",
+            String::from_utf8_lossy(&after_unlock.stderr)
+        );
+        assert!(
+            marker.exists(),
+            "profile router block should invoke real executable node and skip directory named node"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn profile_router_block_runs_cleanly_under_zsh_without_matching_globs() {
+        use std::process::Command;
+
+        if !Command::new("zsh")
+            .arg("--version")
+            .output()
+            .is_ok_and(|out| out.status.success())
+        {
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let home = dir.path();
+        fs::create_dir_all(home.join(".cursor-byok").join("clients")).unwrap();
+        fs::write(
+            home.join(".cursor-byok")
+                .join("clients")
+                .join("abcdef012345.crt"),
+            "CERT",
+        )
+        .unwrap();
+        fs::write(
+            home.join(".cursor-byok").join("patch-daemon-latch.cjs"),
+            "process.exit(0);\n",
+        )
+        .unwrap();
+
+        let block = super::render_profile_router_block();
+        let script = format!(
+            "setopt NOMATCH\nss() {{ echo 'LISTEN 0 128 127.0.0.1:25001'; }}\n{block}\nprintf 'OK:%s\\n' \"$HTTPS_PROXY\"\n"
+        );
+        let out = Command::new("zsh")
+            .args(["-l", "-c", &script])
+            .env("HOME", home)
+            .env("LC_CURSOR_BYOK", "abcdef012345:25001")
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "profile router block failed under zsh NOMATCH: stderr={}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            String::from_utf8_lossy(&out.stdout).contains("OK:http://127.0.0.1:25001"),
+            "stdout={}",
+            String::from_utf8_lossy(&out.stdout)
         );
     }
 }

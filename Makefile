@@ -3,6 +3,11 @@
 .PHONY: release-macos release-windows release-publish
 
 DESKTOP_MANIFEST := apps/desktop/Cargo.toml
+LOCAL_NSH_BIN := $(firstword $(wildcard $(CURDIR)/target/nsh-*/nsh/bin))
+ifneq ($(LOCAL_NSH_BIN),)
+export PATH := $(LOCAL_NSH_BIN):$(PATH)
+endif
+RELEASE_TARGETS := aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc x86_64-unknown-linux-gnu
 
 check: check-tools
 	node .github/scripts/check-release.mjs
@@ -10,8 +15,14 @@ check: check-tools
 	python3 -B -m unittest discover -s support/release -p "test_*.py"
 	cargo fmt --all -- --check
 	cargo clippy --locked --workspace --all-targets -- -D warnings
+	cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
 	cargo test --locked --workspace --exclude nsh-app-cursor-byok
 	cargo test --locked -p nsh-app-cursor-byok --lib
+	@for target in $(RELEASE_TARGETS); do \
+		cargo tree --locked --manifest-path $(DESKTOP_MANIFEST) --package nsh-app-cursor-byok --target "$$target" --edges normal,build --prefix none >/dev/null || exit 1; \
+	done
+	@host_target=$$(rustc -vV | sed -n 's/^host: //p' | tr -d '\r'); \
+		evidence_dir=$$(python3 -B support/release/evidence.py desktop --target "$$host_target" | tr -d '\r') && rm -rf "$$evidence_dir"
 	$(MAKE) check-nsh
 
 dev-desktop: check-nsh-version
