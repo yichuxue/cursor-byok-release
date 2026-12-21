@@ -14,7 +14,7 @@ name = "cursor-protocol-extractor"
 path = "src/main.rs"
 
 [dependencies]
-oxc = { version = "0.159", features = ["ast_visit"] }
+oxc = { version = "0.163", features = ["ast_visit"] }
 regex = "1"
 thiserror = "2"
 
