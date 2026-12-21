@@ -8,7 +8,7 @@ on:
         required: true
         type: string
       force_publish:
-        description: Replace existing OSS artifacts for this version (--force)
+        description: Replace existing OSS and GitHub Release artifacts for this version (--force)
         required: false
         default: false
         type: boolean
@@ -33,6 +33,8 @@ jobs:
     timeout-minutes: 10
     outputs:
       should_publish: ${{ steps.release.outputs.should_publish }}
+      should_publish_oss: ${{ steps.release.outputs.should_publish_oss }}
+      should_publish_github: ${{ steps.release.outputs.should_publish_github }}
       version: ${{ steps.version.outputs.version }}
       commit: ${{ steps.version.outputs.commit }}
       force_publish: ${{ inputs.force_publish == true && 'true' || 'false' }}
@@ -90,31 +92,64 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
 
-      - name: Check whether this version is already published on OSS
+      - name: Check whether this version is already published on OSS and GitHub
         id: release
         env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
+          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           FORCE_PUBLISH: ${{ inputs.force_publish == true && 'true' || 'false' }}
           EVENT_NAME: ${{ github.event_name }}
         shell: bash
         run: |
+          set -euo pipefail
+          oss_published=false
+          github_published=false
+
           if [[ "${FORCE_PUBLISH}" != "true" ]]; then
             set +e
             python3 -B support/release/release.py check-published --version "${VERSION}"
-            status=$?
+            oss_status=$?
             set -e
-            if [[ "${status}" -eq 2 ]]; then
-              if [[ "${EVENT_NAME}" == "push" ]]; then
-                echo "Version ${VERSION} is already published on OSS; skipping duplicate tag run."
-                echo "should_publish=false" >> "${GITHUB_OUTPUT}"
-                exit 0
-              fi
-              exit 1
-            elif [[ "${status}" -ne 0 ]]; then
-              exit "${status}"
+            if [[ "${oss_status}" -eq 2 ]]; then
+              oss_published=true
+            elif [[ "${oss_status}" -ne 0 ]]; then
+              exit "${oss_status}"
+            fi
+
+            github_states=$(
+              gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end'
+            )
+            if grep -qx "published" <<< "${github_states}"; then
+              github_published=true
             fi
           fi
+
+          if [[ "${FORCE_PUBLISH}" == "true" ]]; then
+            should_publish_oss=true
+            should_publish_github=true
+          else
+            [[ "${oss_published}" == "false" ]] && should_publish_oss=true || should_publish_oss=false
+            [[ "${github_published}" == "false" ]] && should_publish_github=true || should_publish_github=false
+          fi
+
+          if [[ "${should_publish_oss}" == "false" && "${should_publish_github}" == "false" ]]; then
+            if [[ "${EVENT_NAME}" == "push" ]]; then
+              echo "Version ${VERSION} is already published on both OSS and GitHub Releases; skipping duplicate tag run."
+              echo "should_publish=false" >> "${GITHUB_OUTPUT}"
+              echo "should_publish_oss=false" >> "${GITHUB_OUTPUT}"
+              echo "should_publish_github=false" >> "${GITHUB_OUTPUT}"
+              exit 0
+            fi
+            echo "Version ${VERSION} is already published on both OSS and GitHub Releases; pass force_publish=true to replace." >&2
+            exit 1
+          fi
+
+          echo "Publish plan for v${VERSION}: oss=${should_publish_oss} github=${should_publish_github}"
           echo "should_publish=true" >> "${GITHUB_OUTPUT}"
+          echo "should_publish_oss=${should_publish_oss}" >> "${GITHUB_OUTPUT}"
+          echo "should_publish_github=${should_publish_github}" >> "${GITHUB_OUTPUT}"
 
   checks:
     name: Release checks
@@ -383,7 +418,7 @@ jobs:
     permissions:
       contents: read
     timeout-minutes: 30
-    if: needs.prepare.outputs.should_publish == 'true'
+    if: needs.prepare.outputs.should_publish_oss == 'true'
     runs-on: ubuntu-24.04
 
     steps:
@@ -460,3 +495,166 @@ jobs:
           else
             python -B support/release/release.py publish --key "${KEY_FILE}"
           fi
+
+  publish-github:
+    name: Publish GitHub Release
+    needs: [prepare, checks, build-macos, build-windows, publish-oss]
+    permissions:
+      contents: write
+    timeout-minutes: 15
+    if: >-
+      !cancelled() &&
+      always() &&
+      needs.prepare.result == 'success' &&
+      needs.checks.result == 'success' &&
+      needs.build-macos.result == 'success' &&
+      needs.build-windows.result == 'success' &&
+      (needs.publish-oss.result == 'success' || needs.publish-oss.result == 'skipped') &&
+      needs.prepare.outputs.should_publish_github == 'true'
+    runs-on: ubuntu-24.04
+
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.prepare.outputs.commit }}
+
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+
+      - name: Download macOS arm64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-aarch64
+          path: dist
+
+      - name: Download macOS x86_64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-macos-x86_64
+          path: dist
+
+      - name: Download Windows x86_64 artifacts
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: release-windows-x86_64
+          path: dist
+
+      - name: Download macOS arm64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-macos-aarch64
+          path: evidence/macos-aarch64
+
+      - name: Download macOS x86_64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-macos-x86_64
+          path: evidence/macos-x86_64
+
+      - name: Download Windows x86_64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-windows-x86_64
+          path: evidence/windows-x86_64
+
+      - name: Verify staged artifacts and assemble SHA256SUMS.txt
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          cat \
+            evidence/macos-aarch64/SHA256SUMS \
+            evidence/macos-x86_64/SHA256SUMS \
+            evidence/windows-x86_64/SHA256SUMS \
+            | tr -d '\r' \
+            | LC_ALL=C sort -k2,2 \
+            > dist/SHA256SUMS.txt
+          (cd dist && sha256sum -c SHA256SUMS.txt)
+          for artifact in \
+            "cursor-byok-${VERSION}-macos-arm64.dmg" \
+            "cursor-byok-${VERSION}-macos-aarch64.app.tar.gz" \
+            "cursor-byok-${VERSION}-macos-x64.dmg" \
+            "cursor-byok-${VERSION}-macos-x86_64.app.tar.gz" \
+            "cursor-byok-${VERSION}-windows-x64-setup.exe" \
+            "cursor-byok-${VERSION}-windows-amd64.zip"; do
+            test -f "dist/${artifact}"
+          done
+
+      - name: Render GitHub Release notes
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          node .github/scripts/render-github-release-notes.mjs \
+            --version "${VERSION}" \
+            --repository "${GITHUB_REPOSITORY}" \
+            --output RELEASE_NOTES.md
+
+      - name: Create or update GitHub Release and upload assets
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          VERSION: ${{ needs.prepare.outputs.version }}
+          RELEASE_TAG: v${{ needs.prepare.outputs.version }}
+          FORCE_PUBLISH: ${{ needs.prepare.outputs.force_publish }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          release_states=$(
+            gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end'
+          )
+          if grep -qx "published" <<< "${release_states}"; then
+            release_state="published"
+          elif grep -qx "draft" <<< "${release_states}"; then
+            release_state="draft"
+          else
+            release_state=""
+          fi
+          if [[ -z "${release_state}" ]]; then
+            gh release create "${RELEASE_TAG}" \
+              --draft \
+              --verify-tag \
+              --title "Cursor BYOK ${RELEASE_TAG}" \
+              --notes-file RELEASE_NOTES.md
+          elif [[ "${release_state}" == "draft" || "${FORCE_PUBLISH}" == "true" ]]; then
+            gh release edit "${RELEASE_TAG}" \
+              --title "Cursor BYOK ${RELEASE_TAG}" \
+              --notes-file RELEASE_NOTES.md
+          else
+            echo "GitHub Release ${RELEASE_TAG} is already published; pass force_publish=true to replace." >&2
+            exit 1
+          fi
+
+          gh release upload "${RELEASE_TAG}" \
+            "dist/cursor-byok-${VERSION}-macos-arm64.dmg" \
+            "dist/cursor-byok-${VERSION}-macos-aarch64.app.tar.gz" \
+            "dist/cursor-byok-${VERSION}-macos-x64.dmg" \
+            "dist/cursor-byok-${VERSION}-macos-x86_64.app.tar.gz" \
+            "dist/cursor-byok-${VERSION}-windows-x64-setup.exe" \
+            "dist/cursor-byok-${VERSION}-windows-amd64.zip" \
+            "dist/SHA256SUMS.txt" \
+            LICENSE \
+            THIRD-PARTY-LICENSES.md \
+            --clobber
+
+          assets=$(gh release view "${RELEASE_TAG}" --json assets --jq '[.assets[].name]')
+          for expected in \
+            "cursor-byok-${VERSION}-macos-arm64.dmg" \
+            "cursor-byok-${VERSION}-macos-aarch64.app.tar.gz" \
+            "cursor-byok-${VERSION}-macos-x64.dmg" \
+            "cursor-byok-${VERSION}-macos-x86_64.app.tar.gz" \
+            "cursor-byok-${VERSION}-windows-x64-setup.exe" \
+            "cursor-byok-${VERSION}-windows-amd64.zip" \
+            "SHA256SUMS.txt"; do
+            echo "${assets}" | jq -e --arg name "${expected}" 'index($name) != null' >/dev/null
+          done
+
+          gh release edit "${RELEASE_TAG}" \
+            --draft=false \
+            --latest \
+            --title "Cursor BYOK ${RELEASE_TAG}" \
+            --notes-file RELEASE_NOTES.md

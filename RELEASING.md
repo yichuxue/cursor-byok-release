@@ -6,11 +6,12 @@ Cursor BYOK v3.0.0 采用单一 Cargo 工作区 + 单 crate NSH 桌面应用架�
 
 ```text
 GitHub Actions (.github/workflows/release.yml) / 本机发布流程
-├── prepare        校验版本、标签、发布说明与 OSS 未重复发布状态
-├── checks         运行完整 ci.yml（repository + Rust 三平台 + macOS NSH check/test/build）
-├── build-macos    macos-aarch64 / macos-x86_64：nsh package → Developer ID 签名与公证 → .app.tar.gz + .dmg + 离线证据
-├── build-windows  windows-x86_64：build-windows.ps1 → release.py build-windows → .zip + NSIS setup.exe + 离线证据
-└── publish-oss    汇总暂存产物 → 生成 latest.json 与 Ed25519 latest.json.sig → 上传 OSS → 匿名 HTTPS 回读验签
+├── prepare         校验版本、标签、发布说明，并分别检查 OSS 与 GitHub Releases 未重复发布状态
+├── checks          运行完整 ci.yml（repository + Rust 三平台 + macOS NSH check/test/build）
+├── build-macos     macos-aarch64 / macos-x86_64：nsh package → Developer ID 签名与公证 → .app.tar.gz + .dmg + 离线证据
+├── build-windows   windows-x86_64：build-windows.ps1 → release.py build-windows → .zip + NSIS setup.exe + 离线证据
+├── publish-oss     汇总暂存产物 → 生成 latest.json 与 Ed25519 latest.json.sig → 上传 OSS → 匿名 HTTPS 回读验签
+└── publish-github  汇总全平台安装包与 SHA256SUMS.txt → 渲染更新记录与下载表 → 草稿上传校验后正式发布 GitHub Release
 ```
 
 ## 发行配置与离线证据
@@ -135,7 +136,7 @@ signing/                        # 已由 .gitignore 忽略，绝不提交
    git push origin v<版本>
    ```
 
-   标签推送会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：依次完成版本与未发布校验、全套 CI、macOS arm64/x64 签名公证打包、Windows x64 zip + NSIS 安装程序打包，以及签名并发布到阿里云 OSS。若需重跑未完成发布的标签，可在 GitHub Actions 中手动触发 `workflow_dispatch` 并传入 `tag`。
+   标签推送会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：依次完成版本与双通道未发布校验、全套 CI、macOS arm64/x64 签名公证打包、Windows x64 zip + NSIS 安装程序打包、签名并发布到阿里云 OSS，以及将全平台安装包、`SHA256SUMS.txt` 与版本更新记录同步发布到 GitHub Releases。若需补发或重跑未完成发布的标签，可在 GitHub Actions 中手动触发 `workflow_dispatch` 并传入 `tag`。
 
 ### 方式 B：本机手动构建并发布
 
