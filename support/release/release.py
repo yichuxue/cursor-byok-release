@@ -7,7 +7,7 @@ support/release/channel.json. Credentials come from OSS_ACCESS_KEY_ID and
 OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repository. Publishing needs
 the oss2 package and signatures are created/checked with the cryptography package.
 
-Commands: keycheck, keygen, build-macos, build-windows, plan, publish.
+Commands: keycheck, keygen, check-published, build-macos, build-windows, plan, publish.
 """
 from __future__ import annotations
 
@@ -1140,6 +1140,59 @@ def verify_public(
     print(f"verified {len(uploads)} public objects under {channel.base_url}")
 
 
+def check_not_published(
+    version: str | None = None,
+    channel: Channel | None = None,
+    open_url=urllib.request.urlopen,
+) -> None:
+    """Fail if ``version`` is already live in latest.json or has published artifacts on OSS."""
+    version = version or app_version()
+    if not VERSION_PATTERN.fullmatch(version):
+        raise ReleaseError(f"invalid release version {version!r}")
+    channel = channel or load_channel()
+
+    manifest_url = f"{channel.base_url}/{MANIFEST}"
+    manifest_req = urllib.request.Request(
+        manifest_url, headers={"Cache-Control": "no-cache"}, method="GET"
+    )
+    try:
+        with open_url(manifest_req, timeout=30) as response:
+            body = response.read()
+    except urllib.error.HTTPError as error:
+        if error.code != 404:
+            raise ReleaseError(f"cannot check {manifest_url} (HTTP {error.code})") from error
+    except OSError as error:
+        raise ReleaseError(f"cannot reach {manifest_url}: {error}") from error
+    else:
+        try:
+            payload = json.loads(body)
+        except ValueError as error:
+            raise ReleaseError(f"{manifest_url} is not valid JSON: {error}") from error
+        if payload.get("version") == version:
+            raise ReleaseError(
+                f"version {version} is already published at {manifest_url}; "
+                "bump the version or re-run with force_publish=true"
+            )
+
+    for suffix in ARTIFACT_SUFFIXES.values():
+        url = f"{channel.base_url}/{version}/cursor-byok-{version}{suffix}"
+        request = urllib.request.Request(url, method="HEAD")
+        try:
+            with open_url(request, timeout=30):
+                pass
+        except urllib.error.HTTPError as error:
+            if error.code == 404:
+                continue
+            raise ReleaseError(f"cannot check {url} (HTTP {error.code})") from error
+        except OSError as error:
+            raise ReleaseError(f"cannot reach {url}: {error}") from error
+        raise ReleaseError(
+            f"version {version} already has published artifact {url}; "
+            "bump the version or re-run with force_publish=true"
+        )
+    print(f"version {version} is not published on {channel.base_url}")
+
+
 def publish(
     stage: Path | None = None,
     force: bool = False,
@@ -1221,6 +1274,12 @@ def main(argv=None) -> int:
     gen = commands.add_parser("keygen", help="generate a new updater keypair")
     gen.add_argument("--key", type=Path, default=DEFAULT_KEY)
 
+    published = commands.add_parser(
+        "check-published",
+        help="fail if a version is already published on the OSS update channel",
+    )
+    published.add_argument("--version", default=None, help="release version (defaults to nsh.json)")
+
     macos = commands.add_parser("build-macos", help="build, code-sign and stage the macOS update")
     macos.add_argument("--target", default=MACOS_TARGET, help="Rust target triple")
     macos.add_argument(
@@ -1258,6 +1317,8 @@ def main(argv=None) -> int:
                 f"updater_pubkey = {json.dumps(pub)}\n"
                 f"nsh updater.publicKey = {json.dumps(nsh_public_key(pub))}"
             )
+        elif args.command == "check-published":
+            check_not_published(args.version)
         elif args.command == "build-macos":
             build_macos(args.target, None if args.no_installer else MACOS_INSTALLER)
         elif args.command == "build-windows":

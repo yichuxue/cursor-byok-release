@@ -818,5 +818,55 @@ class CommandLineTests(ReleaseTestCase):
         self.assertEqual(json.loads((self.stage / "latest.json").read_text())["version"], "1.2.3")
 
 
+class CheckPublishedTests(ReleaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.oss = FakeOss()
+        self.addCleanup(self.oss.close)
+
+    def test_allows_unpublished_version_when_channel_is_empty(self):
+        release.check_not_published("1.2.3", channel=self.oss.channel)
+        self.assertIn("1.2.3 is not published", self.stdout.getvalue())
+
+    def test_allows_newer_version_when_older_version_is_live(self):
+        self.stage_macos()
+        self.stage_windows()
+        release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        release.check_not_published("1.2.4", channel=self.oss.channel)
+
+    def test_blocks_version_already_live_in_latest_json(self):
+        self.stage_macos()
+        self.stage_windows()
+        release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        with self.assertRaisesRegex(release.ReleaseError, "already published at .*latest.json"):
+            release.check_not_published("1.2.3", channel=self.oss.channel)
+
+    def test_blocks_older_version_whose_artifacts_still_exist_on_oss(self):
+        self.stage_macos()
+        self.stage_windows()
+        release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        self.oss.bucket().put_object("latest.json", json.dumps({"version": "1.2.4"}).encode("utf-8"))
+        with self.assertRaisesRegex(release.ReleaseError, "already has published artifact"):
+            release.check_not_published("1.2.3", channel=self.oss.channel)
+
+    def test_fails_closed_on_unexpected_http_error(self):
+        def failing_open(req, timeout=30):
+            raise release.urllib.error.HTTPError(req.full_url, 503, "Unavailable", {}, None)
+
+        with self.assertRaisesRegex(release.ReleaseError, "HTTP 503"):
+            release.check_not_published("1.2.3", channel=self.oss.channel, open_url=failing_open)
+
+    def test_cli_check_published_exits_nonzero_when_published(self):
+        self.stage_macos()
+        self.stage_windows()
+        release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        stderr = io.StringIO()
+        with mock.patch.object(release, "load_channel", return_value=self.oss.channel):
+            with contextlib.redirect_stderr(stderr):
+                self.assertEqual(release.main(["check-published", "--version", "1.2.3"]), 1)
+            self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 0)
+        self.assertIn("already published", stderr.getvalue())
+
+
 if __name__ == "__main__":
     unittest.main()

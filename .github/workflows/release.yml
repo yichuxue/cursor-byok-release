@@ -20,8 +20,8 @@ permissions:
   contents: read
 
 concurrency:
-  group: desktop-release
-  cancel-in-progress: false
+  group: desktop-release-${{ inputs.tag || github.ref_name }}
+  cancel-in-progress: true
 
 jobs:
   prepare:
@@ -87,22 +87,15 @@ jobs:
           echo "version=${version}" >> "${GITHUB_OUTPUT}"
           echo "commit=${commit}" >> "${GITHUB_OUTPUT}"
 
-      - name: Check whether this version is already published
+      - name: Check whether this version is already published on OSS
         id: release
         env:
-          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           VERSION: ${{ steps.version.outputs.version }}
-          RELEASE_TAG: ${{ inputs.tag || github.ref_name }}
           FORCE_PUBLISH: ${{ inputs.force_publish == true && 'true' || 'false' }}
         shell: bash
         run: |
           if [[ "${FORCE_PUBLISH}" != "true" ]]; then
-            state=$(gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-              --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end')
-            if [[ "${state}" = "published" ]]; then
-              echo "Version ${VERSION} is already published; use a new version." >&2
-              exit 1
-            fi
+            python3 -B support/release/release.py check-published --version "${VERSION}"
           fi
           echo "should_publish=true" >> "${GITHUB_OUTPUT}"
 
@@ -371,6 +364,9 @@ jobs:
   publish-oss:
     name: Publish release to Aliyun OSS
     needs: [prepare, checks, build-macos, build-windows]
+    concurrency:
+      group: desktop-release-oss-publish
+      cancel-in-progress: false
     permissions:
       contents: read
     timeout-minutes: 30
