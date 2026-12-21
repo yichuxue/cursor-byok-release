@@ -395,11 +395,13 @@ async fn finishing_an_unsubscribed_run_retains_replay_for_finished_ttl_then_reap
     )
     .await
     .unwrap();
-    for _ in 0..32 {
-        if run.output.is_closed() {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    loop {
+        tokio::task::yield_now().await;
+        if run.output.is_closed() || std::time::Instant::now() >= deadline {
             break;
         }
-        tokio::task::yield_now().await;
+        std::thread::sleep(Duration::from_millis(1));
     }
     assert!(run.output.is_closed());
     // Route and replay history stay available after FinishRun so a late SSE

@@ -520,8 +520,6 @@ mod windows_keyfile {
         let sharing_violation = i32::try_from(ERROR_SHARING_VIOLATION).ok();
         for attempt in 0..10 {
             match fs::remove_file(path) {
-                Ok(()) => return,
-                Err(error) if error.kind() == ErrorKind::NotFound => return,
                 Err(error)
                     if (error.raw_os_error() == sharing_violation
                         || error.kind() == ErrorKind::PermissionDenied)
@@ -529,7 +527,7 @@ mod windows_keyfile {
                 {
                     std::thread::sleep(Duration::from_millis(5));
                 }
-                Err(_) => return,
+                Ok(()) | Err(_) => return,
             }
         }
     }
@@ -556,6 +554,7 @@ mod windows_keyfile {
         data_dir: &Path,
         mode: KeyLoadMode,
     ) -> Result<Zeroizing<[u8; KEY_LEN]>> {
+        const MAX_MOVE_RETRIES: usize = 20;
         let path = key_path(data_dir);
         match read_verified(&path) {
             Ok(key) => return Ok(key),
@@ -594,7 +593,6 @@ mod windows_keyfile {
             }
         };
 
-        const MAX_MOVE_RETRIES: usize = 20;
         for attempt in 0..MAX_MOVE_RETRIES {
             // SAFETY: `tmp_wide` and `final_wide` are valid NUL-terminated UTF-16 paths; flags=0
             // refuses to replace an existing destination file.
@@ -651,8 +649,10 @@ mod windows_keyfile {
 mod tests {
     use std::fs;
 
+    #[cfg(unix)]
+    use super::KEY_LEN;
     use super::{
-        CredentialCipher, ENCRYPTED_PREFIX, KEY_FILE_NAME, KEY_LEN, decrypt_secret, encrypt_secret,
+        CredentialCipher, ENCRYPTED_PREFIX, KEY_FILE_NAME, decrypt_secret, encrypt_secret,
         is_encrypted,
     };
 

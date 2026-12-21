@@ -2088,13 +2088,14 @@ mod tests {
     use std::{collections::HashSet, fs};
 
     use super::{
-        ClientIdentity, MANAGED_HOST_BLOCK_COMMENT, PortRequirement, REMOTE_LOCK_AND_HELPERS_SH,
-        RemoteSshStatusView, build_remote_install_script, build_remote_remove_script,
-        classify_remote_ssh_failure, cursor_ssh_hosts_in, is_lower_hex, list_hosts_with_cursor_set,
-        molten_account_hash_at, parse_hosts, remove_remote_forward_in_text,
-        render_profile_router_block, resolve_proxy_port, upsert_remote_forward_in_text,
-        validate_alias,
+        ClientIdentity, MANAGED_HOST_BLOCK_COMMENT, PortRequirement, RemoteSshStatusView,
+        build_remote_install_script, build_remote_remove_script, classify_remote_ssh_failure,
+        cursor_ssh_hosts_in, is_lower_hex, list_hosts_with_cursor_set, molten_account_hash_at,
+        parse_hosts, remove_remote_forward_in_text, resolve_proxy_port,
+        upsert_remote_forward_in_text, validate_alias,
     };
+    #[cfg(unix)]
+    use super::{REMOTE_LOCK_AND_HELPERS_SH, render_profile_router_block};
 
     const SAMPLE_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
     const OTHER_CA_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIC\n-----END CERTIFICATE-----\n";

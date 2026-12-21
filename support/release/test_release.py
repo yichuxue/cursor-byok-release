@@ -183,6 +183,7 @@ class FakeOss:
         self.objects[key] = {
             "Cache-Control": release.IMMUTABLE,
             "md5": hashlib.md5(content).hexdigest().upper(),
+            "body": content,
         }
 
     def uploads(self) -> list[tuple[str, str]]:
@@ -811,7 +812,7 @@ class PlanTests(ReleaseTestCase):
         )
 
 
-@unittest.skipUnless(oss2, "oss2 is not installed")
+@unittest.skipUnless(oss2 and Ed25519PrivateKey, "oss2 and cryptography are required")
 class PublishTests(ReleaseTestCase):
     def setUp(self):
         super().setUp()
@@ -893,12 +894,14 @@ class CheckPublishedTests(ReleaseTestCase):
         release.check_not_published("1.2.3", channel=self.oss.channel)
         self.assertIn("1.2.3 is not published", self.stdout.getvalue())
 
+    @unittest.skipUnless(oss2 and Ed25519PrivateKey, "oss2 and cryptography are required")
     def test_allows_newer_version_when_older_version_is_live(self):
         self.stage_macos()
         self.stage_windows()
         release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
         release.check_not_published("1.2.4", channel=self.oss.channel)
 
+    @unittest.skipUnless(oss2 and Ed25519PrivateKey, "oss2 and cryptography are required")
     def test_blocks_version_already_live_in_latest_json(self):
         self.stage_macos()
         self.stage_windows()
@@ -906,6 +909,7 @@ class CheckPublishedTests(ReleaseTestCase):
         with self.assertRaisesRegex(release.ReleaseError, "already published at .*latest.json"):
             release.check_not_published("1.2.3", channel=self.oss.channel)
 
+    @unittest.skipUnless(oss2 and Ed25519PrivateKey, "oss2 and cryptography are required")
     def test_blocks_older_version_whose_artifacts_still_exist_on_oss(self):
         self.stage_macos()
         self.stage_windows()
@@ -915,15 +919,16 @@ class CheckPublishedTests(ReleaseTestCase):
             release.check_not_published("1.2.3", channel=self.oss.channel)
 
     def test_blocks_version_when_only_installer_artifact_exists_on_oss(self):
-        self.oss.bucket().put_object("1.2.5/cursor-byok-1.2.5-macos-arm64.dmg", b"dmg")
+        self.oss.store("1.2.5/cursor-byok-1.2.5-macos-arm64.dmg", b"dmg")
         with self.assertRaisesRegex(release.AlreadyPublishedError, "already has published artifact"):
             release.check_not_published("1.2.5", channel=self.oss.channel)
 
     def test_rejects_non_object_latest_json_with_release_error(self):
-        self.oss.bucket().put_object("latest.json", b"null")
+        self.oss.store("latest.json", b"null")
         with self.assertRaisesRegex(release.ReleaseError, "must be a JSON object"):
             release.check_not_published("1.2.3", channel=self.oss.channel)
 
+    @unittest.skipUnless(oss2 and Ed25519PrivateKey, "oss2 and cryptography are required")
     def test_publish_refuses_downgrade_unless_forced(self):
         self.stage_macos()
         self.stage_windows()
@@ -946,15 +951,13 @@ class CheckPublishedTests(ReleaseTestCase):
             release.check_not_published("1.2.3", channel=self.oss.channel, open_url=failing_open)
 
     def test_cli_check_published_exits_2_when_published_and_1_on_error(self):
-        self.stage_macos()
-        self.stage_windows()
-        release.publish(self.stage, channel=self.oss.channel, bucket=self.oss.bucket(), key=self.key)
+        self.oss.store("latest.json", json.dumps({"version": "1.2.3"}).encode("utf-8"))
         stderr = io.StringIO()
         with mock.patch.object(release, "load_channel", return_value=self.oss.channel):
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(release.main(["check-published", "--version", "1.2.3"]), 2)
             self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 0)
-            self.oss.bucket().put_object("latest.json", b"[]")
+            self.oss.store("latest.json", b"[]")
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 1)
         self.assertIn("already published", stderr.getvalue())
