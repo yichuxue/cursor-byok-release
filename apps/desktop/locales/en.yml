@@ -1,16 +1,8 @@
 setup:
   add: Add your first model
-  addHint: Add a channel for your provider, then fetch its models or enter a model ID. Saving does not send a test request.
-  enable: Choose a model to use
   enableHint: Edit an existing channel, select a model, and save before testing.
-  enableAction: Manage channels
-  key: Add channel API key
   keyHint: Edit the model’s channel and enter an API key before testing.
   choose: Click Test next to a model or Test all to check provider connectivity.
-  test: Try a model
-  testHint: Open Models to test your saved models. Results appear inline next to each row.
-  testAction: Test models
-  scope: Testing only checks provider connectivity. Trust the local root CA in System settings before turning on Cursor takeover.
 usage:
   history: View calls by status
   openStatus: "View %{status} calls in this selection (%{count})"
@@ -286,15 +278,6 @@ modelTest:
 
 pricing:
   action: Pricing
-  global: Global prices
-  globalEdit: Set global prices
-  globalHint: Models use global prices unless set to “Custom” or “No estimate”. Global prices start at the built-in rates.
-  globalScope: Applies only to new requests. Saving preserves past estimates and sends no model request.
-  globalMissing: Global prices are unknown. Enter and save all four prices.
-  globalLoading: Loading global prices…
-  globalLoadFailed: Could not load global prices. Try again.
-  globalSaveFailed: Could not save global prices. Check the prices and try again.
-  inherit: Use global prices
   unknown: No estimate
   custom: Custom
   unit: USD per million tokens
@@ -302,9 +285,7 @@ pricing:
   output: Output
   cacheRead: Cache read
   cacheWrite: Cache write
-  inheritHint: If you haven’t set global prices, the built-in rates apply. Estimates stop if global prices are unavailable.
-  noGlobal: Global prices are unavailable. Costs for this model are not estimated.
-  unknownHint: Skip estimates for this model even if global prices are available. This does not mean it is free.
+  unknownHint: Skip cost estimates for this model. This does not mean it is free.
   customHint: Fill in all four prices. Enter 0 for free tokens and use a period for decimals.
   scope: Only new requests for this model on this channel are affected. Saving does not change past estimates or send a request.
   invalid: Enter 0 or a positive number such as 0.25. Do not use spaces, thousands separators or exponents.
@@ -353,17 +334,32 @@ channels:
   invalidUrl: Enter an HTTP or HTTPS URL without credentials, a query, or a fragment.
   endpointUrl: Enter the service base URL, not a complete models or inference endpoint.
   keyRequired: Enter an API key.
+  enabledKeyRequired: Keep at least one enabled API key.
+  addKey: Add key
+  removeKey: Remove API key
+  enableKey: Enable API key
+  keyName: API key name
+  keyNameHint: Name
+  keyDefaultName: "Key %{index}"
+  keyPlaceholder: "API key #%{index}"
+  keysRoundRobin: "%{enabled}/%{total} active · round-robin"
+  keysBadge: "%{count} keys"
+  keysBadgePartial: "%{enabled}/%{total} keys"
+  keysBadgeHint: "Requests automatically route and rotate across enabled API keys supporting each model (%{enabled} active)"
   showKey: Show API key
   hideKey: Hide API key
   keepKey: Leave blank to keep the current API key
-  newKey: The service URL or protocol changed. Enter the API key again.
+  newKey: The service URL changed. Enter the API key again.
   rotateKey: Leave blank to keep the current API key, or enter a new one to replace it.
-  resetKeys: The address or protocol changed. Enter the API key for this destination.
+  resetKeys: The service URL changed. Enter the API key for this destination.
   noKey: No API key is configured for this channel. Edit the channel to add one.
   stale: Channel changed. Reopen the editor.
   fetch: Fetch models
   loading: Fetching…
-  fetchNote: Uses your key at this URL to list models. No chat is sent.
+  fetchNote: Queries models concurrently across all enabled keys. No chat is sent.
+  groupFailed: Failed
+  groupEmpty: No models returned for this key
+  otherModels: Saved & manual
   specs: Specs
   specsNote: Provider declaration · Not verified
   specsHint: Only this response is shown; viewing makes no changes. Saving the channel auto-fills declared context windows for models without custom limits, leaving max output unset.
@@ -409,39 +405,6 @@ nav:
   error: Operation failed. Check your settings and try again.
   retry: Retry
   quit: Quit
-
-external:
-  title: External API
-  inactive: "Off"
-  running: Running
-  starting: Starting…
-  stopping: Stopping…
-  failed: Error
-  scope: Local apps only (127.0.0.1). Runs independently of Cursor takeover.
-  routes: "Models /models · Chat /chat/completions · Responses /responses · Messages /messages · Authorization: Bearer <key>"
-  open: Start…
-  configure: Configure
-  stop: Stop
-  select: Select address
-  shortcut: "Press %{shortcut} to copy the address"
-  startQuestion: Start the local external API?
-  configureQuestion: Configure local external API
-  disclosure: Listens only on 127.0.0.1. Any local app with this key can call all public models. Charges may apply.
-  port: Port (optional)
-  automatic: Automatic
-  portHint: Leave blank or enter 1024–65535. If the port is in use, the API will not start on another port.
-  key: Separate access key
-  keepKey: Leave blank to keep saved key
-  keyHint: Generate a random key of 32–128 characters using only A–Z, a–z, 0–9, underscores and hyphens. Never use a provider key.
-  keepKeyHint: Leave blank to keep the encrypted saved key, or enter a new 32–128 character key (A–Z, a–z, 0–9, _, -) to rotate it.
-  lifetime: Port, auto-start state, and encrypted key are saved in the local database. Stopping disables auto-start while keeping your saved port and key.
-  confirmStart: Start API
-  confirmConfigure: Save and start
-  portUnavailable: This port is unavailable. Choose a different port or leave it blank.
-  invalid: Invalid port or access key.
-  startFailed: Could not confirm startup. Check status.
-  stopFailed: Could not confirm shutdown. Check status.
-  expired: Status changed. Close and check again.
 
 cursorProxy:
   title: Cursor integration
@@ -496,11 +459,18 @@ remoteSsh:
   errorNotInstalled: "Could not configure %{host}: ssh command was not found."
   errorAuthFailed: "Key-based SSH login to %{host} failed. Set up public-key auth and verify the host key first."
   errorEnvRejected: "Could not configure %{host}: remote sshd blocked LC_* variables. Enable AcceptEnv LANG LC_* in /etc/ssh/sshd_config."
+  errorUnsupportedOs: "Could not configure %{host}: only remote Linux hosts are supported."
   errorTimeout: "Connection to %{host} timed out. Check network or SSH settings."
   errorFailed: "Remote SSH setup for %{host} failed. Check SSH connectivity and try again."
   removeFailed: "Could not remove %{host}. Check ~/.ssh/config permissions and try again."
 
 settings:
+  tabGroup: System settings sections
+  tabGeneral: General
+  tabProxy: Proxy & SSH
+  tabModels: Models & CLI
+  tabTools: Tools
+  tabData: Data & Backup
   launchAtLogin: Launch at login
   startup: Startup behavior
   startupWindow: Show window
@@ -570,3 +540,133 @@ updater:
   cannotAutoInstall: This install directory is not writable. Download the update manually below.
   close: Close
   trayCheck: Check for updates…
+
+advanced:
+  proxyPortTitle: Proxy port
+  modelOptionsTitle: Model behavior
+  toolsTitle: Web & image tools
+  callStorageTitle: Call record storage
+  refresh: Refresh
+  save: Save
+  saving: Saving…
+  saved: Settings saved
+  loading: Loading advanced settings…
+  loadFailed: Could not load advanced settings. Try again.
+  saveFailed: Could not save settings. Try again.
+  selectCommand: Select command
+  commandShortcut: "Press %{shortcut} to copy the command"
+  modeUpstream: Upstream
+  modeLocal: Local
+  preferredPort: Preferred proxy port
+  preferredPortHint: Leave blank to reuse the last port, enter 0 for automatic, or specify 1024–65535 (applies on next proxy start).
+  preferredPortPlaceholder: Reuse / 0 auto
+  preferredPortInvalid: Leave blank, enter 0, or enter a port between 1024 and 65535.
+  hideOfficialModels: Hide official models
+  hideOfficialModelsHint: When enabled, Cursor’s model picker shows only your custom models.
+  subagentMode: Subagent execution mode
+  subagentModeHint: Controls how Task subagents run in the local loop.
+  subagentSync: Sync
+  subagentAsync: Async
+  autoReviewModel: Auto-Review classifier model
+  autoReviewModelHint: Select a custom model for local Auto-Review classification, or turn off to forward upstream.
+  commitMessageModel: Commit message model
+  commitMessageModelHint: Select a custom model for local Git commit message generation, or turn off to forward upstream.
+  modelDisabled: Off (forward upstream)
+  integrationsTitle: Agents window & Grok CLI
+  agentsWindow: Agents window (daemon.cjs)
+  agentsWindowHint: Installs a proxy hook into Cursor’s Agents window daemon.
+  agentsWindowEnabled: Enabled
+  agentsWindowDisabled: Disabled
+  agentsWindowOutdated: Update needed
+  agentsWindowNotFound: Not found
+  agentsWindowUnreadable: Unreadable
+  agentsWindowUpdate: Update
+  agentsWindowPendingApply: Direct write requires system permission. Run the staged command below to apply.
+  agentsWindowPendingRestore: Direct restore requires system permission. Run the staged command below to remove.
+  runInTerminal: Run in Terminal
+  openAppManagement: Open App Management
+  actionFailed: Operation failed. Check permissions and try again.
+  grokCli: Grok CLI (grokk)
+  grokCliHint: Installs a managed grokk launcher to route the native grok CLI through the local proxy.
+  grokCliInstalled: Installed
+  grokCliNotInstalled: Not installed
+  grokCliUnsupported: Unsupported on this OS
+  grokCliDirectOverride: Detected a direct base_url override in ~/.grok/config.toml, which may bypass the local proxy.
+  webSearch: Web Search (WebSearch)
+  webSearchHint: Forward web search to Cursor upstream or run it through local search backends.
+  searchProvider: Search backend
+  searchProviderEnabled: Enable backend
+  searchParallel: Parallel search
+  searchMaxResults: Max results
+  searchMaxResultsInvalid: Max results must be a whole number from 1 to 25.
+  searchModel: Model
+  searchFollowSession: Follow session model
+  searchApiKey: API key
+  searchApiKeyKeep: "Saved (%{masked}); leave blank to keep"
+  searchApiKeyPlaceholder: Enter API key
+  searchBaseUrl: Base URL (optional)
+  searchGrokModel: Model name (optional)
+  searchGrokProtocol: Protocol
+  searchGrokXSearch: Enable X search
+  providerByokModel: BYOK model
+  providerDuckduckgo: DuckDuckGo (no key)
+  providerExa: Exa
+  providerTavily: Tavily
+  providerBrave: Brave
+  providerGrok: Grok
+  providerAndi: Andi
+  providerJina: Jina
+  providerFirecrawl: Firecrawl
+  webFetch: Web Fetch (WebFetch)
+  webFetchHint: Forward page fetching upstream or fetch pages locally.
+  fetchProvider: Fetch backend
+  fetchBuiltin: Built-in (no key)
+  imageGen: Image generation (ImageGen)
+  imageGenHint: Forward image generation upstream or use a custom endpoint.
+  imageGenCustom: Custom endpoint
+  imageGenProtocol: Protocol
+  imageGenOpenAi: OpenAI Images
+  imageGenGemini: Gemini
+  imageGenBaseUrl: Base URL
+  imageGenModel: Image model
+  callDetailed: Store request payloads
+  callDetailedHint: Saves request payloads and response chunks for future calls, using more local disk space.
+  callStorageSummary: "Stored %{calls} calls · %{requests} requests · %{chunks} chunks"
+  clearCallDetails: Clear payloads
+  clearAllCalls: Clear all
+  clearDetailsDone: Cleared call request and response payloads
+  clearAllTitle: Clear all call records
+  clearAllConfirm: Clear all stored call summaries, request payloads, and response chunks? This cannot be undone.
+  clearAllDone: Cleared all call records
+  backupTitle: Configuration backup
+  backupHint: Export or import channels, models, web tools, image gen, and proxy settings. Local CA keys and call logs are excluded.
+  backupExport: Export backup…
+  backupImport: Import backup…
+  backupExportTitle: Export configuration backup
+  backupIncludeSecrets: Include API keys
+  backupIncludeSecretsHint: When off, all API keys are omitted so the backup can be shared safely.
+  backupPassword: Encryption password (optional)
+  backupPasswordPlaceholder: Leave blank for unencrypted JSON
+  backupPasswordHint: Setting a password encrypts the backup payload with AES-256-GCM.
+  backupExportAction: Choose file & export
+  backupExportSuccess: "Exported to %{file} (%{providers} channels, %{models} models)"
+  backupExportFailed: Could not export backup. Check the save path and try again.
+  backupImportTitle: Import configuration backup
+  backupImportPassword: Backup password
+  backupImportPasswordPlaceholder: Enter the backup encryption password
+  backupDecrypt: Unlock preview
+  backupWrongPassword: Incorrect password. Try again.
+  backupInspectFailed: Could not read or parse the backup file.
+  backupPreviewSummary: "%{providers} channels · %{models} models · %{keys} keys"
+  backupEncryptedBadge: Encrypted
+  backupSecretsBadge: Includes keys
+  backupNoSecretsBadge: No keys
+  backupScope: Import scope
+  backupScopeAll: All settings
+  backupScopeProvidersOnly: Channels & models only
+  backupMode: Channel merge mode
+  backupModeMerge: Merge (keep existing)
+  backupModeReplace: Replace channels
+  backupImportConfirm: Import backup
+  backupImportSuccess: "Imported %{providers} channels and %{models} models"
+  backupImportFailed: Could not import backup. Existing settings were preserved.

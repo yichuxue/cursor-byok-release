@@ -1,18 +1,41 @@
-import type { ChannelDraft, ChannelRow, DiscoveredModel, Gateway, ModelContextHint } from "cursor-byok/native";
+import type { ChannelDraft, ChannelKeyDraft, ChannelRow, DesktopGateway, DiscoveredKeyGroup, DiscoveredModel, ModelContextHint } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, Image, List, Scroll, signal, Text, token, View, type InputRef } from "nsh";
 import { Button, Checkbox, Dialog, Input, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
+import addIcon from "../../assets/mdi/add.svg";
 import closeIcon from "../../assets/mdi/close.svg";
 import eyeOffIcon from "../../assets/mdi/eye-off.svg";
 import eyeIcon from "../../assets/mdi/eye.svg";
 import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
 import { DEFAULT_TOAST_TIMEOUT, ToastViewport, useToast } from "../ui/Toast";
-import { sameChannelRevision, sameScope } from "./ChannelAccess";
+import { sameChannelRevision } from "./ChannelAccess";
 import { ChannelSpecs, hasSpecs } from "./ChannelSpecs";
 import { protocols, ProtocolSelector } from "./ModelProtocol";
 
 const fieldClass = "h-8 min-w-0 rounded-lg border border-input bg-background px-2.5 text-[13px] text-foreground placeholder:text-muted-foreground focus:border-primary disabled:opacity-50";
 const buttonClass = "h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+
+interface KeyEntry {
+  localId: string;
+  id?: string;
+  label: string;
+  secret: string;
+  loadedSecret: string | null;
+  enabled: boolean;
+  visible: boolean;
+  savedModels: string[] | null;
+}
+
+type CatalogItem =
+  | { kind: "header"; key: string; groupId: string; title: string; count: number; hasError?: boolean; first: boolean }
+  | { kind: "error"; key: string; groupId: string; message: string }
+  | { kind: "empty"; key: string; groupId: string }
+  | { kind: "model"; key: string; model: string; testId: string };
+
+function isExplicitKeyName(label: string): boolean {
+  const trimmed = label.trim();
+  return trimmed.length > 0 && !/^(?:default|key\s+\d+)$/i.test(trimmed);
+}
 
 export type SaveChannel = (
   draft: ChannelDraft,
@@ -23,26 +46,50 @@ export type SaveChannel = (
 
 export function ChannelForm(props: {
   channel?: ChannelRow;
-  loadApiKey: Gateway["channelApiKey"];
-  discover: Gateway["discoverChannel"];
+  loadApiKeys: DesktopGateway["channelApiKeys"];
+  discover: DesktopGateway["discoverChannel"];
   save: SaveChannel;
   close: (saved: boolean) => void;
 }) {
   const channel = props.channel;
+  let nextLocalKeyId = 1;
+  function createKeyEntry(init?: Partial<Omit<KeyEntry, "localId">>): KeyEntry {
+    return {
+      localId: `k-${nextLocalKeyId++}`,
+      id: init?.id,
+      label: init?.label ?? "",
+      secret: init?.secret ?? "",
+      loadedSecret: init?.loadedSecret ?? null,
+      enabled: init?.enabled ?? true,
+      visible: init?.visible ?? false,
+      savedModels: init?.savedModels ?? null,
+    };
+  }
+  const initialKeyEntries = channel?.keys?.length
+    ? channel.keys.map(key => createKeyEntry({
+        id: key.id,
+        label: key.label,
+        enabled: key.enabled,
+        savedModels: key.models ?? null,
+      }))
+    : [createKeyEntry()];
+  const hasAnySavedKeys = !!channel && (channel.hasEnabledGrant || (channel.keys?.length ?? 0) > 0);
+  const legacyReusableLocalId = channel?.hasEnabledGrant && !(channel.keys?.length) ? initialKeyEntries[0]?.localId : undefined;
   const title = () => channel ? t("channels.edit") : t("channels.create");
   const protocol = signal(channel?.protocol ?? protocols[0].value);
   const name = signal(channel?.name ?? "");
   const baseUrl = signal(channel?.baseUrl ?? "");
-  const apiKey = signal("");
-  const loadedKey = signal<string | null>(null);
-  const loadingKey = signal(!!channel?.hasEnabledGrant);
+  const keyEntries = signal<KeyEntry[]>(initialKeyEntries);
+  const loadingKey = signal(hasAnySavedKeys);
+  const credentialsUnavailable = signal(false);
   const keyLoadError = signal<CredentialIssue>();
-  const showKey = signal(false);
   let keyTouched = false;
+  let pendingFocusLocalId: string | undefined;
   const savedModels = channel?.models.map(row => row.model) ?? [];
   const savedSelection = channel?.models.filter(row => row.selected).map(row => row.model) ?? [];
   const selected = signal(savedSelection);
-  const catalog = signal(savedModels);
+  const manualModels = signal<string[]>([]);
+  const discoveredGroups = signal<DiscoveredKeyGroup[] | null>(null);
   const declarations = signal(new Map<string, DiscoveredModel>());
   const inspecting = signal<string>();
   const details = computed(() => {
@@ -63,16 +110,24 @@ export function ChannelForm(props: {
   const attemptTick = signal(0);
   const fetching = () => discovery() === "loading";
   const useFullUrl = () => !!channel?.useFullUrl && baseUrl().trim() === channel.baseUrl && protocol() === channel.protocol;
-  const sameDestination = () => !!channel && !stale() && sameScope(channel, {
-    baseUrl: baseUrl().trim(), protocol: protocol(), useFullUrl: useFullUrl(),
-  });
-  const hasSavedKey = () => sameDestination() && channel!.hasEnabledGrant;
-  const canReuseKey = () => hasSavedKey() && !keyLoadError();
+  const sameHostForKey = () => !!channel && !stale() && sameHost(channel.baseUrl, baseUrl());
+  const isKeyReusable = (entry: KeyEntry) => sameHostForKey() && !credentialsUnavailable() && !keyLoadError() && (
+    !!entry.id || entry.localId === legacyReusableLocalId
+  );
+  const isKeyUsable = (entry: KeyEntry) => entry.secret.trim().length > 0 || isKeyReusable(entry);
+  const usableKeys = computed(() => keyEntries().filter(isKeyUsable));
+  const enabledUsableKeys = computed(() => keyEntries().filter(entry => entry.enabled && isKeyUsable(entry)));
+  const indexedKeys = computed(() => keyEntries().map((entry, index) => ({ entry, index })));
+  const showRowControls = () => keyEntries().length > 1 || keyEntries().some(entry => !entry.enabled);
   const scopeNote = () => {
     if (!channel) return t("models.savedKeyNote");
-    if (!sameDestination()) return apiKey().trim() ? t("models.savedKeyNote") : t("channels.resetKeys");
-    if (channel.hasEnabledGrant && !(loadedKey() !== null && apiKey().trim() === loadedKey()) && !keyLoadError()) {
-      return t("channels.rotateKey");
+    if (!sameHostForKey()) return enabledUsableKeys().length > 0 ? t("models.savedKeyNote") : t("channels.resetKeys");
+    const rows = keyEntries();
+    if (rows.length === 1) {
+      const only = rows[0];
+      if (isKeyReusable(only) && !(only.loadedSecret !== null && only.secret.trim() === only.loadedSecret)) {
+        return t("channels.rotateKey");
+      }
     }
     return t("models.savedKeyNote");
   };
@@ -86,43 +141,214 @@ export function ChannelForm(props: {
     const url = address();
     return !url?.hostname || !["https:", "http:"].includes(url.protocol) || !!url.username || !!url.password || /[?#]/.test(baseUrl()) || (!useFullUrl() && hasEndpointPath());
   };
-  const missingKey = () => !hasSavedKey() && !apiKey().trim();
+  const missingKey = () => enabledUsableKeys().length === 0;
+  const allKeysDisabled = () => missingKey() && usableKeys().length > 0;
   const pendingManual = () => manual() && !!modelId().trim();
   const error = computed(() => {
     if (stale() || !attempted()) return "";
     if (invalidUrl()) return hasEndpointPath() && !useFullUrl() ? t("channels.endpointUrl") : t("channels.invalidUrl");
-    if (missingKey()) return channel && !sameDestination() ? t("channels.newKey") : t("channels.keyRequired");
+    if (missingKey()) {
+      if (allKeysDisabled()) return t("channels.enabledKeyRequired");
+      return channel && !sameHostForKey() ? t("channels.newKey") : t("channels.keyRequired");
+    }
     if (attempted() === "save" && !channel && !selected().length && !pendingManual()) return t("channels.selectOne");
     return "";
   });
   const manualError = () => attempted() === "save" && pendingManual() && !error() && !stale();
-  const matches = computed(() => {
+  function keyDisplayName(entry: KeyEntry, index: number) {
+    return entry.label.trim() || t("channels.keyDefaultName", { index: String(index + 1) });
+  }
+  const hasCatalog = computed(() => {
+    if (savedModels.length > 0 || selected().length > 0 || manualModels().length > 0) return true;
+    return discoveredGroups()?.some(group => group.models.length > 0 || !!group.error) ?? false;
+  });
+  const catalogItems = computed<CatalogItem[]>(() => {
     const query = search().trim().toLowerCase();
-    return query ? catalog().filter(id => id.toLowerCase().includes(query)) : catalog();
+    const entries = keyEntries();
+    const groups = discoveredGroups();
+    const knownModels = [...new Set([...manualModels(), ...savedModels, ...selected()])];
+    const seenTestIds = new Set<string>();
+    const nextTestId = (groupId: string, model: string) => {
+      if (!seenTestIds.has(model)) {
+        seenTestIds.add(model);
+        return `channels-model-${model}`;
+      }
+      return `channels-model-${groupId}-${model}`;
+    };
+
+    interface DisplayGroup {
+      groupId: string;
+      title: string;
+      explicitName: boolean;
+      modelIds: string[];
+      error: string | null;
+    }
+
+    let displayGroups: DisplayGroup[] | null = null;
+    if (groups !== null) {
+      displayGroups = groups.map((group, fallbackIndex) => {
+        const matchIndex = entries.findIndex(entry =>
+          entry.localId === group.slotId || (!!group.keyId && entry.id === group.keyId),
+        );
+        const entry = matchIndex >= 0 ? entries[matchIndex] : undefined;
+        const title = entry ? keyDisplayName(entry, matchIndex) : (group.label.trim() || t("channels.keyDefaultName", { index: String(fallbackIndex + 1) }));
+        const explicitName = entry ? isExplicitKeyName(entry.label) : isExplicitKeyName(group.label);
+        return {
+          groupId: group.slotId,
+          title,
+          explicitName,
+          modelIds: [...new Set(group.models.map(item => item.id))],
+          error: group.error?.trim() || null,
+        };
+      });
+    } else if (knownModels.length > 0 && entries.some(entry => (entry.savedModels?.length ?? 0) > 0)) {
+      const savedSet = new Set(knownModels);
+      const shouldGroupSaved = entries.length > 1 || entries.some(entry => isExplicitKeyName(entry.label));
+      if (shouldGroupSaved) {
+        const grouped: DisplayGroup[] = entries
+          .map((entry, index) => ({
+            groupId: entry.localId,
+            title: keyDisplayName(entry, index),
+            explicitName: isExplicitKeyName(entry.label),
+            modelIds: (entry.savedModels ?? []).filter(id => savedSet.has(id)),
+            error: null,
+          }))
+          .filter(group => group.modelIds.length > 0);
+        if (grouped.length > 0) displayGroups = grouped;
+      }
+    }
+
+    if (!displayGroups) {
+      const filtered = query ? knownModels.filter(id => id.toLowerCase().includes(query)) : knownModels;
+      return filtered.map(id => ({
+        kind: "model",
+        key: `flat:${id}`,
+        model: id,
+        testId: nextTestId("flat", id),
+      }));
+    }
+
+    const showHeaders = displayGroups.length > 1
+      || displayGroups.some(group => group.explicitName || !!group.error);
+
+    if (!showHeaders) {
+      const flatIds = [...new Set([
+        ...manualModels(),
+        ...savedModels,
+        ...selected(),
+        ...displayGroups.flatMap(group => group.modelIds),
+      ])];
+      const filtered = query ? flatIds.filter(id => id.toLowerCase().includes(query)) : flatIds;
+      return filtered.map(id => ({
+        kind: "model",
+        key: `flat:${id}`,
+        model: id,
+        testId: nextTestId("flat", id),
+      }));
+    }
+
+    const items: CatalogItem[] = [];
+    const groupedIds = new Set<string>();
+    let firstHeader = true;
+
+    for (const group of displayGroups) {
+      for (const id of group.modelIds) groupedIds.add(id);
+      const titleMatches = !!query && group.title.toLowerCase().includes(query);
+      const filteredIds = !query || titleMatches
+        ? group.modelIds
+        : group.modelIds.filter(id => id.toLowerCase().includes(query));
+      if (query && filteredIds.length === 0 && !titleMatches) continue;
+
+      items.push({
+        kind: "header",
+        key: `hdr:${group.groupId}`,
+        groupId: group.groupId,
+        title: group.title,
+        count: group.modelIds.length,
+        hasError: !!group.error,
+        first: firstHeader,
+      });
+      firstHeader = false;
+      if (group.error) {
+        items.push({ kind: "error", key: `err:${group.groupId}`, groupId: group.groupId, message: group.error });
+      } else if (filteredIds.length === 0) {
+        items.push({ kind: "empty", key: `emp:${group.groupId}`, groupId: group.groupId });
+      } else {
+        for (const id of filteredIds) {
+          items.push({
+            kind: "model",
+            key: `m:${group.groupId}:${id}`,
+            model: id,
+            testId: nextTestId(group.groupId, id),
+          });
+        }
+      }
+    }
+
+    const unmatched = knownModels.filter(id => !groupedIds.has(id));
+    const filteredOther = query ? unmatched.filter(id => id.toLowerCase().includes(query)) : unmatched;
+    if (filteredOther.length > 0) {
+      items.push({
+        kind: "header",
+        key: "hdr:other",
+        groupId: "other",
+        title: t("channels.otherModels"),
+        count: unmatched.length,
+        first: firstHeader,
+      });
+      for (const id of filteredOther) {
+        items.push({
+          kind: "model",
+          key: `m:other:${id}`,
+          model: id,
+          testId: nextTestId("other", id),
+        });
+      }
+    }
+
+    return items;
   });
   let addressInput: InputRef;
-  let keyInput: InputRef;
+  const keyInputs = new Map<string, InputRef>();
   let manualInput: InputRef;
   let discoverySequence = 0;
   let active = true;
-  if (channel?.hasEnabledGrant) {
-    void props.loadApiKey(channel.id).then(saved => {
-      if (!active || keyTouched || stale() || !saved) return;
-      loadedKey.set(saved);
-      apiKey.set(saved);
-    }, reason => {
+  function focusFirstKeyInput() {
+    const firstId = keyEntries()[0]?.localId;
+    if (firstId) keyInputs.get(firstId)?.focus();
+  }
+  if (hasAnySavedKeys) {
+    void props.loadApiKeys(channel!.id).then(saved => {
       if (!active || keyTouched || stale()) return;
+      if (saved.length > 0) {
+        keyInputs.clear();
+        keyEntries.set(saved.map(key => createKeyEntry({
+          id: key.id,
+          label: key.label,
+          secret: key.secret,
+          loadedSecret: key.secret,
+          enabled: key.enabled,
+          savedModels: key.models ?? null,
+        })));
+      }
+    }, reason => {
+      if (!active || stale()) return;
       const issue = credentialIssue(reason);
-      if (issue) keyLoadError.set(issue);
+      if (issue) {
+        credentialsUnavailable.set(true);
+        if (!keyTouched) {
+          keyEntries.update(previous => previous.map(entry => ({ ...entry, id: undefined })));
+          keyLoadError.set(issue);
+        }
+      }
     }).finally(() => {
       if (active) loadingKey.set(false);
     });
   }
   cleanup(() => {
     active = false;
-    apiKey.set("");
-    loadedKey.set(null);
-    showKey.set(false);
+    keyInputs.clear();
+    keyEntries.set([createKeyEntry()]);
     toast.clear("channels-form");
   });
 
@@ -194,17 +420,34 @@ export function ChannelForm(props: {
     toast.clear("channels-form");
   });
 
-  function setCatalog(models: DiscoveredModel[]) {
+  function setDiscoveryResult(groups: DiscoveredKeyGroup[] | null, preserveSelected = false) {
     inspecting.set(undefined);
-    declarations.set(new Map(models.filter(hasSpecs).map(model => [model.id, model])));
-    catalog.set([...new Set([...savedModels, ...selected(), ...models.map(model => model.id)])]);
+    const specs = new Map<string, DiscoveredModel>();
+    for (const group of groups ?? []) {
+      for (const model of group.models) {
+        if (hasSpecs(model) && !specs.has(model.id)) {
+          specs.set(model.id, model);
+        }
+      }
+    }
+    if (preserveSelected) {
+      const previous = declarations();
+      for (const id of selected()) {
+        if (!specs.has(id)) {
+          const existing = previous.get(id);
+          if (existing) specs.set(id, existing);
+        }
+      }
+    }
+    declarations.set(specs);
+    discoveredGroups.set(groups);
   }
 
-  function invalidate() {
+  function invalidate(preserveSelectedDeclarations = false) {
     discoverySequence++;
     failure.set(undefined);
     discovery.set("idle");
-    setCatalog([]);
+    setDiscoveryResult(null, preserveSelectedDeclarations);
     search.set("");
   }
 
@@ -217,12 +460,63 @@ export function ChannelForm(props: {
   function resetScope() {
     keyTouched = true;
     keyLoadError.set(undefined);
-    apiKey.set("");
-    loadedKey.set(null);
-    showKey.set(false);
+    keyInputs.clear();
+    keyEntries.set([createKeyEntry()]);
     selected.set(savedSelection);
+    manualModels.set([]);
     modelId.set("");
     invalidate();
+  }
+
+  function updateKeyEntry(localId: string, updater: (entry: KeyEntry) => KeyEntry) {
+    keyEntries.update(previous => previous.map(entry => entry.localId === localId ? updater(entry) : entry));
+  }
+
+  function addKeyRow() {
+    if (readOnly() || loadingKey()) return;
+    keyTouched = true;
+    keyLoadError.set(undefined);
+    const added = createKeyEntry();
+    pendingFocusLocalId = added.localId;
+    keyEntries.update(previous => [...previous, added]);
+  }
+
+  function removeKeyRow(localId: string) {
+    if (readOnly() || loadingKey()) return;
+    keyTouched = true;
+    keyLoadError.set(undefined);
+    keyInputs.delete(localId);
+    keyEntries.update(previous => {
+      const remaining = previous.filter(entry => entry.localId !== localId);
+      return remaining.length > 0 ? remaining : [createKeyEntry()];
+    });
+    invalidate(true);
+  }
+
+  function changeKeyLabel(localId: string, value: string) {
+    keyTouched = true;
+    keyLoadError.set(undefined);
+    updateKeyEntry(localId, entry => ({ ...entry, label: value }));
+  }
+
+  function changeKeySecret(localId: string, value: string) {
+    keyTouched = true;
+    keyLoadError.set(undefined);
+    updateKeyEntry(localId, entry => ({ ...entry, secret: value }));
+    invalidate(true);
+  }
+
+  function toggleKeyEnabled(localId: string, enabled: boolean) {
+    if (readOnly() || loadingKey()) return;
+    keyTouched = true;
+    keyLoadError.set(undefined);
+    updateKeyEntry(localId, entry => ({ ...entry, enabled }));
+    invalidate(true);
+  }
+
+  function toggleKeyVisible(localId: string) {
+    if (readOnly() || loadingKey()) return;
+    updateKeyEntry(localId, entry => ({ ...entry, visible: !entry.visible }));
   }
 
   effect(() => {
@@ -238,6 +532,7 @@ export function ChannelForm(props: {
         invalidate();
       } else if (sameHost(previous, value)) {
         selected.set(savedSelection);
+        manualModels.set([]);
         modelId.set("");
         invalidate();
       } else {
@@ -250,6 +545,7 @@ export function ChannelForm(props: {
   function changeProtocol(value: string) {
     if (protocol() === value) return;
     selected.set(savedSelection);
+    manualModels.set([]);
     modelId.set("");
     invalidate();
     protocol.set(value);
@@ -262,22 +558,49 @@ export function ChannelForm(props: {
     attemptTick.update(count => count + 1);
     if (error()) {
       if (invalidUrl()) addressInput.focus();
-      else if (missingKey()) keyInput.focus();
+      else if (missingKey()) focusFirstKeyInput();
       return;
     }
     if (manualError()) {
       manualInput.focus();
       return;
     }
-    const enteredKey = apiKey().trim();
-    const unchangedKey = sameDestination() && loadedKey() !== null && enteredKey === loadedKey();
+    const preserveIds = sameHostForKey() && !credentialsUnavailable();
+    const groupsBySlot = new Map((discoveredGroups() ?? []).map(group => [group.slotId, group]));
+    const apiKeys: ChannelKeyDraft[] = keyEntries()
+      .filter(entry => entry.secret.trim().length > 0 || (preserveIds && !!entry.id))
+      .map((entry, index) => {
+        const trimmed = entry.secret.trim();
+        const unchanged = preserveIds && (
+          (entry.loadedSecret !== null && trimmed === entry.loadedSecret)
+          || (!!entry.id && trimmed === "")
+        );
+        const discovered = groupsBySlot.get(entry.localId);
+        const modelsField = action === "save"
+          ? (discovered && !discovered.error
+              ? { models: discovered.models.length > 0 ? discovered.models.map(item => item.id) : null }
+              : (!unchanged ? { models: null } : {}))
+          : {};
+        return {
+          ...(preserveIds && entry.id ? { id: entry.id } : {}),
+          slotId: entry.localId,
+          label: entry.label.trim() || `Key ${index + 1}`,
+          secret: action === "save"
+            ? (unchanged ? "" : trimmed)
+            : (entry.enabled ? trimmed : ""),
+          enabled: entry.enabled,
+          ...modelsField,
+        };
+      });
+    const primaryEnabledKey = apiKeys.find(key => key.enabled && key.secret.length > 0)?.secret ?? "";
     return {
       id: channel?.id ?? "",
       revision: channel?.revision ?? "",
       name: name().trim() || address()!.host,
       protocol: protocol(),
       baseUrl: baseUrl().trim(),
-      apiKey: unchangedKey ? "" : enteredKey,
+      apiKey: primaryEnabledKey,
+      ...(apiKeys.length > 0 ? { apiKeys } : {}),
       useFullUrl: useFullUrl(),
     };
   }
@@ -287,13 +610,14 @@ export function ChannelForm(props: {
     if (!input) return;
     const request = ++discoverySequence;
     discovery.set("loading");
-    setCatalog([]);
+    setDiscoveryResult(null, true);
     try {
-      const models = await props.discover(input);
+      const groups = await props.discover(input);
       if (!active || request !== discoverySequence || !current()) return;
-      setCatalog(models);
+      setDiscoveryResult(groups, true);
       search.set("");
-      discovery.set(models.length ? "loaded" : "empty");
+      const totalDiscovered = groups.reduce((sum, group) => sum + group.models.length, 0);
+      discovery.set(totalDiscovered > 0 ? "loaded" : "empty");
     } catch (reason) {
       if (!active || request !== discoverySequence || !current()) return;
       discovery.set("idle");
@@ -314,7 +638,7 @@ export function ChannelForm(props: {
   function addManual() {
     const id = modelId().trim();
     if (!id || readOnly()) return;
-    if (!catalog().includes(id)) catalog.update(previous => [id, ...previous]);
+    if (!manualModels().includes(id)) manualModels.update(previous => [id, ...previous]);
     toggle(id, true);
     closeManual();
     search.set("");
@@ -377,34 +701,133 @@ export function ChannelForm(props: {
             <Input testID="models-url" ref={input => { addressInput = input; }} value={baseUrl()} disabled={readOnly()}
               accessibilityLabel={t("models.url")} accessibilityState={{ invalid: !!attempted() && invalidUrl() }}
               autoFocus={!channel} autoComplete="off" autoCorrect={false} autoCapitalize="none" keyboardType="url"
-              placeholder="https://api.example.com" returnKeyType="next" onSubmit={() => keyInput.focus()}
+              placeholder="https://api.example.com" returnKeyType="next" onSubmit={() => focusFirstKeyInput()}
               onChange={({ value }) => changeUrl(value)} class={`${fieldClass} ${!!attempted() && invalidUrl() ? "border-destructive" : ""}`} />
           </View>
-          <View class="gap-1">
-            <Text class="text-xs font-medium text-foreground">{t("models.apiKey")}</Text>
-            <View class={`h-8 flex-row items-center gap-1 rounded-lg border bg-background pl-2.5 pr-1 focus-within:border-primary ${!!attempted() && missingKey() ? "border-destructive" : "border-input"}`}>
-              <Input testID="models-api-key" ref={input => { keyInput = input; }} value={apiKey()} disabled={readOnly()}
-                accessibilityLabel={t("models.apiKey")} accessibilityState={{ invalid: !!attempted() && missingKey() }}
-                masked={!showKey()} autoComplete="off" autoCorrect={false} autoCapitalize="none" placeholder={canReuseKey() ? t("channels.keepKey") : ""}
-                onChange={({ value }) => { keyTouched = true; keyLoadError.set(undefined); apiKey.set(value); invalidate(); }}
-                class="h-7 min-w-0 flex-1 text-[13px] text-foreground placeholder:text-muted-foreground disabled:opacity-50" />
+          <View class="gap-1.5">
+            <View class="flex-row items-center justify-between gap-2">
+              <View class="min-w-0 flex-1 flex-row items-center gap-1.5">
+                <Text class="text-xs font-medium text-foreground">{t("models.apiKey")}</Text>
+                <If when={keyEntries().length > 1}>
+                  <Text testID="channels-keys-summary" class="truncate rounded-full border border-border bg-muted/60 px-1.5 py-0.5 text-[10px] font-medium tabular-nums text-muted-foreground">
+                    {t("channels.keysRoundRobin", {
+                      enabled: String(keyEntries().filter(entry => entry.enabled).length),
+                      total: String(keyEntries().length),
+                    })}
+                  </Text>
+                </If>
+              </View>
               <Button
-                testID="models-api-key-toggle"
+                testID="channels-key-add"
                 style={{ userSelect: "none" }}
                 disabled={readOnly() || loadingKey()}
-                accessibilityLabel={showKey() ? t("channels.hideKey") : t("channels.showKey")}
-                onPress={() => showKey.update(value => !value)}
-                class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                accessibilityLabel={t("channels.addKey")}
+                onPress={addKeyRow}
+                class="h-6 shrink-0 cursor-pointer flex-row items-center gap-0.5 rounded-md px-1.5 transition-colors duration-150 hover:bg-foreground/[0.08] active:bg-foreground/[0.14] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
               >
-                <Image src={showKey() ? eyeOffIcon : eyeIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
+                <Image src={addIcon} class="size-3" style={{ tintColor: token("primary") }} />
+                <Text class="text-xs font-medium text-primary">{t("channels.addKey")}</Text>
               </Button>
+            </View>
+            <View class="gap-1.5">
+              <Each of={indexedKeys()} key={row => row.entry.localId}>
+                {row => {
+                  const entry = () => row().entry;
+                  const index = () => row().index;
+                  const labelId = () => index() === 0 ? "models-api-key-label" : `models-api-key-label-${index()}`;
+                  const inputId = () => index() === 0 ? "models-api-key" : `models-api-key-${index()}`;
+                  const toggleId = () => index() === 0 ? "models-api-key-toggle" : `models-api-key-toggle-${index()}`;
+                  const placeholder = () => isKeyReusable(entry())
+                    ? t("channels.keepKey")
+                    : index() > 0 ? t("channels.keyPlaceholder", { index: String(index() + 1) }) : "";
+                  return (
+                    <View class="flex-row items-center gap-1.5">
+                      <If when={showRowControls()}>
+                        <Checkbox
+                          testID={`models-api-key-enabled-${index()}`}
+                          style={{ userSelect: "none" }}
+                          accessibilityLabel={t("channels.enableKey")}
+                          checked={entry().enabled}
+                          disabled={readOnly() || loadingKey()}
+                          onChange={({ checked }) => toggleKeyEnabled(entry().localId, checked)}
+                          class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.08] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                          indicatorClass="size-3.5 items-center justify-center rounded border border-input checked:border-action checked:bg-action"
+                          indicator={<If when={entry().enabled}><Text class="text-[10px] font-semibold text-primary-foreground">✓</Text></If>}
+                        />
+                      </If>
+                      <Input
+                        testID={labelId()}
+                        value={entry().label}
+                        disabled={readOnly() || loadingKey()}
+                        accessibilityLabel={t("channels.keyName")}
+                        autoComplete="off"
+                        autoCorrect={false}
+                        autoCapitalize="none"
+                        placeholder={t("channels.keyNameHint")}
+                        onChange={({ value }) => changeKeyLabel(entry().localId, value)}
+                        class={`h-8 w-[84px] shrink-0 rounded-lg border border-input bg-background px-2 text-xs text-foreground placeholder:text-muted-foreground focus:border-primary disabled:opacity-50 ${
+                          entry().enabled ? "" : "opacity-60"
+                        }`}
+                      />
+                      <View class={`h-8 min-w-0 flex-1 flex-row items-center gap-1 rounded-lg border bg-background pl-2.5 pr-1 focus-within:border-primary ${
+                        !!attempted() && missingKey() ? "border-destructive" : "border-input"
+                      } ${entry().enabled ? "" : "opacity-60"}`}>
+                        <Input
+                          testID={inputId()}
+                          ref={input => {
+                            const id = entry().localId;
+                            keyInputs.set(id, input);
+                            if (id === pendingFocusLocalId) {
+                              pendingFocusLocalId = undefined;
+                              input.focus();
+                            }
+                          }}
+                          value={entry().secret}
+                          disabled={readOnly() || loadingKey()}
+                          accessibilityLabel={t("models.apiKey")}
+                          accessibilityState={{ invalid: !!attempted() && missingKey() }}
+                          masked={!entry().visible}
+                          autoComplete="off"
+                          autoCorrect={false}
+                          autoCapitalize="none"
+                          placeholder={placeholder()}
+                          onChange={({ value }) => changeKeySecret(entry().localId, value)}
+                          class="h-7 min-w-0 flex-1 text-[13px] text-foreground placeholder:text-muted-foreground disabled:opacity-50"
+                        />
+                        <Button
+                          testID={toggleId()}
+                          style={{ userSelect: "none" }}
+                          disabled={readOnly() || loadingKey()}
+                          accessibilityLabel={entry().visible ? t("channels.hideKey") : t("channels.showKey")}
+                          onPress={() => toggleKeyVisible(entry().localId)}
+                          class="size-6 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                        >
+                          <Image src={entry().visible ? eyeOffIcon : eyeIcon} class="size-4" style={{ tintColor: token("muted-foreground") }} />
+                        </Button>
+                      </View>
+                      <If when={showRowControls()}>
+                        <Button
+                          testID={`models-api-key-remove-${index()}`}
+                          style={{ userSelect: "none" }}
+                          disabled={readOnly() || loadingKey()}
+                          accessibilityLabel={t("channels.removeKey")}
+                          onPress={() => removeKeyRow(entry().localId)}
+                          class="size-7 shrink-0 cursor-pointer items-center justify-center rounded-md transition-colors duration-150 hover:bg-destructive/15 active:bg-destructive/20 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                        >
+                          <Image src={closeIcon} class="size-3.5" style={{ tintColor: token("muted-foreground") }} />
+                        </Button>
+                      </If>
+                    </View>
+                  );
+                }}
+              </Each>
             </View>
           </View>
           <View class="gap-1">
             <Text class="text-xs font-medium text-foreground">{t("channels.name")}</Text>
             <Input testID="channels-name" value={name()} disabled={readOnly()} accessibilityLabel={t("channels.name")}
               placeholder={address()?.host || t("channels.nameHint")} autoCorrect={false} autoCapitalize="none"
-              onChange={({ value }) => { name.set(value); if (fetching()) invalidate(); }} class={fieldClass} />
+              onChange={({ value }) => { name.set(value); if (fetching()) invalidate(true); }} class={fieldClass} />
           </View>
           <View class="flex-row items-center gap-2.5 pt-1">
             <Text class="min-w-0 flex-1 text-xs text-muted-foreground">{t("channels.fetchNote")}</Text>
@@ -424,7 +847,7 @@ export function ChannelForm(props: {
             </Button>
           </View>
           <If when={manual()} else={
-            <If when={catalog().length > 0}>
+            <If when={hasCatalog()}>
               <Input testID="channels-search" value={search()} placeholder={t("channels.search")} accessibilityLabel={t("channels.search")}
                 autoCorrect={false} autoCapitalize="none" onChange={({ value }) => search.set(value)} class={fieldClass} />
             </If>
@@ -442,37 +865,91 @@ export function ChannelForm(props: {
           <If when={discovery() === "empty"}>
             <Text accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">{t("channels.empty")}</Text>
           </If>
-          <If when={matches().length > 0} else={
+          <If when={catalogItems().length > 0} else={
             <View class="min-h-0 flex-1 items-center justify-center px-4">
-              <Text class="text-center text-[13px] text-muted-foreground">{fetching() ? t("channels.loading") : catalog().length ? t("models.noResults") : discovery() === "idle" && !failure() ? t("channels.start") : ""}</Text>
+              <Text class="text-center text-[13px] text-muted-foreground">{fetching() ? t("channels.loading") : hasCatalog() ? t("models.noResults") : discovery() === "idle" && !failure() ? t("channels.start") : ""}</Text>
             </View>
           }>
-            <List each={matches()} keyExtractor={(id: string) => id} estimatedItemSize={32} class="min-h-0 flex-1">
-              {model => {
+            <List each={catalogItems()} keyExtractor={(item: CatalogItem) => item.key} estimatedItemSize={32} class="min-h-0 flex-1">
+              {item => {
+                const currentItem = () => item();
+                const isHeader = () => currentItem().kind === "header";
+                const isError = () => currentItem().kind === "error";
+                const isEmpty = () => currentItem().kind === "empty";
+                const model = () => {
+                  const value = currentItem();
+                  return value.kind === "model" ? value.model : "";
+                };
+                const testId = () => {
+                  const value = currentItem();
+                  return value.kind === "model" ? value.testId : "";
+                };
                 const checked = () => selected().includes(model());
                 const isDefault = () => model() === channel?.defaultModel;
                 return (
-                  <View class="h-8 flex-row items-center gap-1">
-                    <Checkbox testID={`channels-model-${model()}`} style={{ userSelect: "none" }} accessibilityLabel={model()} checked={checked()} disabled={readOnly()}
-                      onChange={({ checked }) => toggle(model(), checked)}
-                      class="h-8 min-w-0 flex-1 cursor-pointer flex-row items-center gap-2 rounded-lg px-2 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
-                      indicatorClass="size-3.5 items-center justify-center rounded border border-input checked:border-action checked:bg-action"
-                      indicator={<If when={checked()}><Text class="text-[10px] font-semibold text-primary-foreground">✓</Text></If>}>
-                      <Text class="min-w-0 flex-1 truncate text-[13px] text-foreground" tooltip={
-                        <Tooltip class="max-w-[380px] rounded-md border border-border bg-card px-2 py-1 shadow-sm">
-                          <Text class="text-xs text-foreground">{model()}</Text>
-                        </Tooltip>
-                      }>{model()}</Text>
-                      <If when={isDefault()}><Text class="text-xs font-semibold text-primary">{t("models.defaultModel")}</Text></If>
-                    </Checkbox>
-                    <If when={declarations().has(model())}>
-                      <Button testID={`channels-specs-${model()}`} style={{ userSelect: "none" }} hasPopup disabled={readOnly()} onPress={() => inspecting.set(model())}
-                        accessibilityLabel={t("channels.specsNote")} accessibilityDescription={model()}
-                        class="h-6 shrink-0 cursor-pointer justify-center rounded-md bg-accent px-2 transition-colors duration-150 hover:opacity-80 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-                        <Text class="text-xs font-medium text-primary">{t("channels.specs")}</Text>
-                      </Button>
+                  <If when={isHeader()} else={
+                    <If when={isError()} else={
+                      <If when={isEmpty()} else={
+                        <View class="h-8 flex-row items-center gap-1">
+                          <Checkbox testID={testId()} style={{ userSelect: "none" }} accessibilityLabel={model()} checked={checked()} disabled={readOnly()}
+                            onChange={({ checked }) => toggle(model(), checked)}
+                            class="h-8 min-w-0 flex-1 cursor-pointer flex-row items-center gap-2 rounded-lg px-2 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+                            indicatorClass="size-3.5 items-center justify-center rounded border border-input checked:border-action checked:bg-action"
+                            indicator={<If when={checked()}><Text class="text-[10px] font-semibold text-primary-foreground">✓</Text></If>}>
+                            <Text class="min-w-0 flex-1 truncate text-[13px] text-foreground" tooltip={
+                              <Tooltip class="max-w-[380px] rounded-md border border-border bg-card px-2 py-1 shadow-sm">
+                                <Text class="text-xs text-foreground">{model()}</Text>
+                              </Tooltip>
+                            }>{model()}</Text>
+                            <If when={isDefault()}><Text class="text-xs font-semibold text-primary">{t("models.defaultModel")}</Text></If>
+                          </Checkbox>
+                          <If when={declarations().has(model())}>
+                            <Button testID={`channels-specs-${model()}`} style={{ userSelect: "none" }} hasPopup disabled={readOnly()} onPress={() => inspecting.set(model())}
+                              accessibilityLabel={t("channels.specsNote")} accessibilityDescription={model()}
+                              class="h-6 shrink-0 cursor-pointer justify-center rounded-md bg-accent px-2 transition-colors duration-150 hover:opacity-80 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+                              <Text class="text-xs font-medium text-primary">{t("channels.specs")}</Text>
+                            </Button>
+                          </If>
+                        </View>
+                      }>
+                        <View class="h-7 justify-center px-2">
+                          <Text class="truncate text-xs text-muted-foreground">{t("channels.groupEmpty")}</Text>
+                        </View>
+                      </If>
+                    }>
+                      <View testID={`channels-group-error-${currentItem().kind === "error" ? (currentItem() as Extract<CatalogItem, { kind: "error" }>).groupId : ""}`} class="px-2 py-1">
+                        <Text class="text-xs text-destructive" tooltip={
+                          <Tooltip class="max-w-[320px] rounded-md border border-border bg-card px-2 py-1 shadow-sm">
+                            <Text class="text-xs text-destructive">{currentItem().kind === "error" ? (currentItem() as Extract<CatalogItem, { kind: "error" }>).message : ""}</Text>
+                          </Tooltip>
+                        }>{currentItem().kind === "error" ? (currentItem() as Extract<CatalogItem, { kind: "error" }>).message : ""}</Text>
+                      </View>
                     </If>
-                  </View>
+                  }>
+                    <View
+                      testID={`channels-group-header-${currentItem().kind === "header" ? (currentItem() as Extract<CatalogItem, { kind: "header" }>).groupId : ""}`}
+                      class={`flex-row items-center gap-2 px-1 ${
+                        currentItem().kind === "header" && (currentItem() as Extract<CatalogItem, { kind: "header" }>).first
+                          ? "pt-0.5 pb-1"
+                          : "mt-1.5 border-t border-border/70 pt-2 pb-1"
+                      }`}
+                    >
+                      <Text class="min-w-0 shrink truncate text-[11px] font-semibold text-foreground/85">
+                        {currentItem().kind === "header" ? (currentItem() as Extract<CatalogItem, { kind: "header" }>).title : ""}
+                      </Text>
+                      <Text class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                        currentItem().kind === "header" && (currentItem() as Extract<CatalogItem, { kind: "header" }>).hasError
+                          ? "border-destructive/30 bg-destructive/10 text-destructive"
+                          : "border-border bg-muted/60 text-muted-foreground"
+                      }`}>
+                        {currentItem().kind === "header"
+                          ? ((currentItem() as Extract<CatalogItem, { kind: "header" }>).hasError
+                              ? t("channels.groupFailed")
+                              : String((currentItem() as Extract<CatalogItem, { kind: "header" }>).count))
+                          : ""}
+                      </Text>
+                    </View>
+                  </If>
                 );
               }}
             </List>

@@ -1,4 +1,0 @@
-{
-  "extends": "../../apps/desktop/.nsh/tsconfig.json",
-  "include": ["*.ts", "*.tsx"]
-}

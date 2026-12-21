@@ -1,16 +1,8 @@
 setup:
   add: 添加第一个模型
-  addHint: 添加服务商渠道，拉取模型列表或手动填写模型 ID。保存时不会发送测试请求。
-  enable: 选择要使用的模型
   enableHint: 编辑已有渠道，勾选模型并保存，再测试模型连接。
-  enableAction: 管理渠道
-  key: 填写渠道 API Key
   keyHint: 请编辑模型所属渠道并填写 API Key，再测试模型。
   choose: 点击模型旁的「测试」或顶栏「批量测试」，即可验证服务商连接。
-  test: 测试模型连接
-  testHint: 前往模型页测试已保存的模型连接，测试结果将直接显示在模型行右侧。
-  testAction: 前往测试
-  scope: 测试仅检查服务商连接，开启 Cursor 接管前请先在系统设置中信任本地根证书。
 usage:
   history: 按状态查看明细
   openStatus: "查看当前范围内的%{status}调用，共 %{count} 条"
@@ -286,15 +278,6 @@ modelTest:
 
 pricing:
   action: 定价
-  global: 全局单价
-  globalEdit: 设置全局单价
-  globalHint: 未单独定价的模型使用全局单价，初始值为内置默认价。「自定义」和「不估价」不受影响。
-  globalScope: 仅影响新调用，不重算历史费用，不发送模型请求。
-  globalMissing: 当前全局单价未知。请补全并保存四项单价。
-  globalLoading: 正在读取全局单价…
-  globalLoadFailed: 无法读取全局单价，请重试。
-  globalSaveFailed: 无法保存全局单价。请检查单价后重试。
-  inherit: 继承全局
   unknown: 不估价
   custom: 自定义
   unit: USD / 百万 Token
@@ -302,9 +285,7 @@ pricing:
   output: 输出
   cacheRead: 缓存读取
   cacheWrite: 缓存写入
-  inheritHint: 未设置全局单价时使用内置默认价。全局单价不可用时不估价。
-  noGlobal: 全局单价不可用，暂不估算此模型的费用。
-  unknownHint: 即使设置了全局单价，也不估算此模型的费用。未估价不代表免费。
+  unknownHint: 不估算此模型的费用。未估价不代表免费。
   customHint: 请填写全部四项单价。免费项填 0，小数点用英文句点。
   scope: 只影响此渠道下该模型的新调用，不改变历史估算，不发送请求。
   invalid: 请输入 0 或正数，例如 0.25。不要使用空格、千位分隔符或指数。
@@ -353,17 +334,32 @@ channels:
   invalidUrl: 请输入 HTTP 或 HTTPS 服务地址，不含账号、密码、查询参数或片段。
   endpointUrl: 请填写服务基础地址，不要填写完整的模型或推理端点。
   keyRequired: 请填写 API Key。
+  enabledKeyRequired: 请至少保留并启用一个 API Key。
+  addKey: 添加 Key
+  removeKey: 移除 API Key
+  enableKey: 启用此 API Key
+  keyName: API Key 名称
+  keyNameHint: 名称
+  keyDefaultName: "Key %{index}"
+  keyPlaceholder: "填写第 %{index} 个 API Key"
+  keysRoundRobin: "已启用 %{enabled}/%{total} · 轮询"
+  keysBadge: "%{count} Keys"
+  keysBadgePartial: "%{enabled}/%{total} Keys"
+  keysBadgeHint: "请求将自动匹配支持该模型的启用 API Key（共 %{enabled} 个启用）并轮询"
   showKey: 显示 API Key
   hideKey: 隐藏 API Key
   keepKey: 留空则保留当前 API Key
-  newKey: 服务地址或协议已更改，请重新填写 API Key。
+  newKey: 服务地址已更改，请重新填写 API Key。
   rotateKey: 留空则保留当前 API Key；填写新值将替换原 API Key。
-  resetKeys: 服务地址或协议已更改，请重新填写 API Key。
+  resetKeys: 服务地址已更改，请重新填写 API Key。
   noKey: 此渠道尚未配置 API Key，请先编辑渠道填写。
   stale: 渠道已变更，请重新打开编辑窗口
   fetch: 获取模型
   loading: 获取中…
-  fetchNote: 将使用密钥向此地址查询模型列表，不发送对话。
+  fetchNote: 将并发使用已启用的密钥查询模型列表，不发送对话。
+  groupFailed: 获取失败
+  groupEmpty: 此 Key 未返回模型
+  otherModels: 已保存 / 手动添加
   specs: 能力声明
   specsNote: 供应商声明，未验证
   specsHint: 仅展示本次获取到的信息，查看不会更改配置。保存渠道时，未单独配置上限的模型会自动带入声明的上下文窗口，不改变输出上限。
@@ -409,39 +405,6 @@ nav:
   error: 操作失败，请检查配置后重试。
   retry: 重试
   quit: 退出
-
-external:
-  title: 外部 API
-  inactive: 已关闭
-  running: 运行中
-  starting: 正在启动…
-  stopping: 正在停止…
-  failed: 启动失败
-  scope: 仅供本机程序访问（127.0.0.1），独立于 Cursor 接管。
-  routes: "模型列表 /models · Chat /chat/completions · Responses /responses · Messages /messages · 鉴权：Authorization: Bearer <密钥>"
-  open: 启动…
-  configure: 设置
-  stop: 停止
-  select: 全选地址
-  shortcut: "按 %{shortcut} 复制地址"
-  startQuestion: 启动本机外部 API？
-  configureQuestion: 设置本机外部 API
-  disclosure: 仅监听 127.0.0.1。任何持有此密钥的本机程序都能调用所有公开模型，可能产生费用。
-  port: 端口（可选）
-  automatic: 自动分配
-  portHint: 留空自动分配，或指定 1024–65535。端口被占用时不会改用其他端口。
-  key: 独立访问密钥
-  keepKey: 留空则保留已保存的密钥
-  keyHint: 请自行生成 32–128 位随机码，仅限 A–Z、a–z、0–9、下划线和连字符。切勿使用供应商密钥。
-  keepKeyHint: 留空继续使用已加密保存的密钥；填写 32–128 位新随机码（A–Z、a–z、0–9、_、-）即可轮换密钥。
-  lifetime: 端口、启用状态与加密密钥均保存在本地数据库中。开启后下次启动应用将自动恢复监听；停止后保留配置以便随时重开。
-  confirmStart: 确认启动
-  confirmConfigure: 保存并启动
-  portUnavailable: 端口不可用，请换一个端口或留空。
-  invalid: 端口或访问密钥无效
-  startFailed: 未能确认启动，请核对状态
-  stopFailed: 未能确认停止，请核对状态
-  expired: 服务状态已变更，请重新核对
 
 cursorProxy:
   title: Cursor 接入
@@ -496,11 +459,18 @@ remoteSsh:
   errorNotInstalled: "无法配置 %{host}：当前系统未找到 ssh 命令。"
   errorAuthFailed: "无法免密登录 %{host}，请先配置 SSH 公钥并完成主机指纹确认。"
   errorEnvRejected: "无法配置 %{host}：远端 sshd 未放行 LC_* 环境变量，请在 /etc/ssh/sshd_config 中开启 AcceptEnv LANG LC_*。"
+  errorUnsupportedOs: "无法配置 %{host}：仅支持远程 Linux 主机。"
   errorTimeout: "连接 %{host} 超时，请检查网络或 SSH 配置。"
   errorFailed: "配置 %{host} 失败，请检查 SSH 连接状态后重试。"
   removeFailed: "移除 %{host} 失败，请检查 ~/.ssh/config 权限后重试。"
 
 settings:
+  tabGroup: 系统设置分类
+  tabGeneral: 常规
+  tabProxy: 代理与远程
+  tabModels: 模型与集成
+  tabTools: 工具
+  tabData: 数据与备份
   launchAtLogin: 登录时启动
   startup: 启动方式
   startupWindow: 显示主窗口
@@ -570,3 +540,133 @@ updater:
   cannotAutoInstall: 当前安装目录不可写，请点击下方按钮手动下载。
   close: 关闭
   trayCheck: 检查更新…
+
+advanced:
+  proxyPortTitle: 代理端口
+  modelOptionsTitle: 模型行为
+  toolsTitle: 联网与生图工具
+  callStorageTitle: 调用记录存储
+  refresh: 刷新
+  save: 保存
+  saving: 保存中…
+  saved: 已保存设置
+  loading: 正在读取高级设置…
+  loadFailed: 无法读取高级设置，请重试。
+  saveFailed: 无法保存设置，请重试。
+  selectCommand: 全选命令
+  commandShortcut: "按 %{shortcut} 复制命令"
+  modeUpstream: 转发官方
+  modeLocal: 本地处理
+  preferredPort: 固定代理端口
+  preferredPortHint: 留空沿用上次端口，填 0 自动分配，或指定 1024–65535（下次启动接管时生效）。
+  preferredPortPlaceholder: 沿用 / 0 自动
+  preferredPortInvalid: 请输入留空、0，或 1024–65535 之间的端口。
+  hideOfficialModels: 不显示官方模型
+  hideOfficialModelsHint: 开启后，Cursor 模型选择器仅列出已启用的自定义模型。
+  subagentMode: 子代理执行模式
+  subagentModeHint: 控制 Task 子代理在本地循环中的执行方式。
+  subagentSync: 同步
+  subagentAsync: 异步
+  autoReviewModel: Auto-Review 分类器模型
+  autoReviewModelHint: 指定本地 Auto-Review 分类使用的模型，关闭则转发官方。
+  commitMessageModel: Commit Message 生成模型
+  commitMessageModelHint: 指定本地 Git 提交信息生成使用的模型，关闭则转发官方。
+  modelDisabled: 关闭（转发官方）
+  integrationsTitle: Agents 窗口与 Grok CLI
+  agentsWindow: Agents 窗口（daemon.cjs）
+  agentsWindowHint: 为 Cursor Agents 窗口独立守护进程注入代理钩子。
+  agentsWindowEnabled: 已启用
+  agentsWindowDisabled: 未启用
+  agentsWindowOutdated: 需更新
+  agentsWindowNotFound: 未检测到
+  agentsWindowUnreadable: 无法读取
+  agentsWindowUpdate: 更新
+  agentsWindowPendingApply: 直接写入受系统权限限制，请运行下方命令完成启用。
+  agentsWindowPendingRestore: 直接还原受系统权限限制，请运行下方命令完成关闭。
+  runInTerminal: 在终端运行
+  openAppManagement: 打开 App Management
+  actionFailed: 操作失败，请检查权限后重试。
+  grokCli: Grok CLI（grokk）
+  grokCliHint: 安装受管理的 grokk 启动器，将原生 grok CLI 接入本机代理。
+  grokCliInstalled: 已安装
+  grokCliNotInstalled: 未安装
+  grokCliUnsupported: 当前系统不支持
+  grokCliDirectOverride: 检测到 ~/.grok/config.toml 中存在直接 base_url 覆盖，可能绕过本机代理。
+  webSearch: 联网搜索（WebSearch）
+  webSearchHint: 选择转发 Cursor 官方搜索或通过本地搜索后端执行。
+  searchProvider: 搜索后端
+  searchProviderEnabled: 启用该后端
+  searchParallel: 并行查询
+  searchMaxResults: 最大结果数
+  searchMaxResultsInvalid: 最大结果数须为 1–25 之间的整数。
+  searchModel: 指定模型
+  searchFollowSession: 跟随当前会话模型
+  searchApiKey: API Key
+  searchApiKeyKeep: "已保存（%{masked}），留空保留"
+  searchApiKeyPlaceholder: 输入 API Key
+  searchBaseUrl: 服务地址（可选）
+  searchGrokModel: 模型名称（可选）
+  searchGrokProtocol: 协议
+  searchGrokXSearch: 启用 X 搜索
+  providerByokModel: BYOK 模型
+  providerDuckduckgo: DuckDuckGo（免密钥）
+  providerExa: Exa
+  providerTavily: Tavily
+  providerBrave: Brave
+  providerGrok: Grok
+  providerAndi: Andi
+  providerJina: Jina
+  providerFirecrawl: Firecrawl
+  webFetch: 网页抓取（WebFetch）
+  webFetchHint: 选择转发官方抓取或由本地抓取后端获取网页内容。
+  fetchProvider: 抓取后端
+  fetchBuiltin: 内置抓取（免密钥）
+  imageGen: 图片生成（ImageGen）
+  imageGenHint: 选择转发官方生图或使用自定义生图接口。
+  imageGenCustom: 自定义接口
+  imageGenProtocol: 生图协议
+  imageGenOpenAi: OpenAI Images
+  imageGenGemini: Gemini
+  imageGenBaseUrl: 接口地址
+  imageGenModel: 生图模型
+  callDetailed: 记录调用详情
+  callDetailedHint: 开启后保存后续调用的请求体与响应分片，占用更多本地空间。
+  callStorageSummary: "已存储 %{calls} 条调用 · %{requests} 份请求体 · %{chunks} 个响应分片"
+  clearCallDetails: 清空详情
+  clearAllCalls: 清空全部
+  clearDetailsDone: 已清空调用请求与响应详情
+  clearAllTitle: 清空全部调用记录
+  clearAllConfirm: 确定清空所有已存储的调用摘要、请求体与响应分片吗？此操作不可撤销。
+  clearAllDone: 已清空全部调用记录
+  backupTitle: 配置备份
+  backupHint: 导出或导入渠道、模型、联网工具、生图与代理设置，不包含本地根证书与调用记录。
+  backupExport: 导出备份…
+  backupImport: 导入备份…
+  backupExportTitle: 导出配置备份
+  backupIncludeSecrets: 包含 API 密钥
+  backupIncludeSecretsHint: 关闭时将脱敏移除所有 API 密钥，适合分享配置。
+  backupPassword: 加密密码（可选）
+  backupPasswordPlaceholder: 留空则明文导出
+  backupPasswordHint: 设置密码后将使用 AES-256-GCM 加密备份内容。
+  backupExportAction: 选择路径并导出
+  backupExportSuccess: "已导出至 %{file}（%{providers} 个渠道，%{models} 个模型）"
+  backupExportFailed: 导出备份失败，请检查保存路径后重试。
+  backupImportTitle: 导入配置备份
+  backupImportPassword: 备份解密密码
+  backupImportPasswordPlaceholder: 输入导出时设置的密码
+  backupDecrypt: 解密预览
+  backupWrongPassword: 密码错误，请重新输入。
+  backupInspectFailed: 无法读取或解析该备份文件。
+  backupPreviewSummary: "%{providers} 个渠道 · %{models} 个模型 · %{keys} 个密钥"
+  backupEncryptedBadge: 已加密
+  backupSecretsBadge: 含密钥
+  backupNoSecretsBadge: 不含密钥
+  backupScope: 导入范围
+  backupScopeAll: 全部配置
+  backupScopeProvidersOnly: 仅渠道与模型
+  backupMode: 渠道处理方式
+  backupModeMerge: 合并（保留本地）
+  backupModeReplace: 替换全部渠道
+  backupImportConfirm: 确认导入
+  backupImportSuccess: "已导入 %{providers} 个渠道与 %{models} 个模型"
+  backupImportFailed: 导入备份失败，本地配置保持不变。

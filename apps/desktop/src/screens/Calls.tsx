@@ -1,4 +1,4 @@
-import type { CallPage, CallQuery, CallRow, CallScope, Gateway, Snapshot } from "cursor-byok/native";
+import type { CallPage, CallQuery, CallRow, CallScope, DesktopGateway, Snapshot } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, Image, List, resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Button, Dialog, Input, Pagination, Select, Tab, Tabs, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -30,7 +30,7 @@ export function createCallView() {
   function select(change: Partial<Options>) {
     options.update(previous => ({ ...previous, page: 1, ...change }));
   }
-  function reset(status: CallStatus = "all", scope: CallScope | null = null, filters: Pick<Options, "source" | "metric" | "searchMode"> & { search?: string } = {}) {
+  function reset(status: CallStatus = "all", scope: CallScope | null = null, filters: Partial<Pick<Options, "source" | "metric" | "searchMode">> & { search?: string } = {}) {
     select({ status, source: filters.source ?? null, metric: filters.metric, searchMode: filters.searchMode, search: filters.search ?? "", scope });
   }
   return { options, select, reset };
@@ -400,7 +400,7 @@ export function CallDetails(props: { call: CallRow }) {
   );
 }
 
-function CallDialog(props: { call: CallRow; queryAttempts: Gateway["callAttempts"]; onSession: (id: string) => void; close: () => void }) {
+function CallDialog(props: { call: CallRow; queryAttempts: DesktopGateway["callAttempts"]; onSession: (id: string) => void; close: () => void }) {
   const tab = signal<typeof detailTabs[number]>("details");
   return (
     <Dialog testID="call-details-dialog" backdropTestID="call-details-backdrop" accessibilityLabel={t("log.details")}
@@ -542,7 +542,7 @@ function CallPager(props: { data: CallPage; size: number; disabled: boolean; sel
   );
 }
 
-export function Calls(props: { snapshot: () => Snapshot; query: Gateway["callPage"]; queryAttempts: Gateway["callAttempts"]; exporting: CallExportState; view: ReturnType<typeof createCallView> }) {
+export function Calls(props: { snapshot: () => Snapshot; query: DesktopGateway["callPage"]; queryAttempts: DesktopGateway["callAttempts"]; exporting: CallExportState; view: ReturnType<typeof createCallView> }) {
   const { options, select, reset } = props.view;
   const request = computed<CallQuery>(() => {
     if (options().searchMode) return { ...options(), routes: [] };

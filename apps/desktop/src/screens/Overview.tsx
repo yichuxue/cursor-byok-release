@@ -1,4 +1,4 @@
-import type { Snapshot, Usage } from "cursor-byok/native";
+import type { Snapshot, Usage } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, Image, resource, Text, token, View } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -8,9 +8,7 @@ import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 import { type CallStatus } from "./Calls";
 import { count, statusLabel } from "./CallFormat";
 import { metricLabel, type MetricKey } from "./CallMetric";
-import { modelSetup } from "./ChannelAccess";
 import { Heatmap, Trend } from "./Charts";
-import type { ModelTesting } from "./Models";
 import { type DatedScope, type RangeFilter, rangeBounds } from "./Range";
 import { compact, estimatedCost, promptUsage, rate, subtotal, totalUsage } from "./UsageFormat";
 
@@ -122,28 +120,6 @@ function CallLinks(props: { usage: Usage; onCalls: (status: CallStatus) => void 
   );
 }
 
-function FirstUse(props: { data: Snapshot; disabled: boolean; start: () => void }) {
-  const setup = computed(() => modelSetup(props.data));
-  const step = () => setup().step;
-  const action = () => {
-    const current = setup();
-    if (current.step === "add") return t("channels.create");
-    if (current.step === "test") return t("setup.testAction");
-    return current.step === "key" && current.channel ? t("channels.edit") : t("setup.enableAction");
-  };
-  return (
-    <View testID="overview-setup" class="min-h-0 flex-1 items-center justify-center gap-3 px-5">
-      <Text role="header" class="text-center text-base font-semibold text-foreground">{t(`setup.${step()}`)}</Text>
-      <Text class="max-w-[520px] text-center text-[13px] text-muted-foreground">{t(`setup.${step()}Hint`)}</Text>
-      <Button testID="overview-setup-action" style={{ userSelect: "none" }} disabled={props.disabled} onPress={props.start}
-        class="h-8 cursor-pointer justify-center rounded-lg bg-action px-3 hover:opacity-90 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-        <Text class="text-[13px] font-semibold text-primary-foreground">{action()}</Text>
-      </Button>
-      <Text class="max-w-[520px] text-center text-xs text-muted-foreground">{t("setup.scope")}</Text>
-    </View>
-  );
-}
-
 function Composition(props: { usage: Usage }) {
   const parts = computed(() => [
     { label: t("usage.uncached"), color: token("chart-input"), value: props.usage.inputTokens, known: props.usage.inputCalls },
@@ -184,8 +160,6 @@ export function Overview(props: {
   query: (startMs: number, endMs: number, modelIds: string[], signal: AbortSignal) => Promise<Usage>;
   onScope: (scope?: DatedScope) => void;
   onCalls: (status: CallStatus, scope: DatedScope, filters: { metric?: MetricKey }) => void;
-  onSetup: () => void;
-  testing: ModelTesting;
 }) {
   let lastRead = props.snapshot();
   const result = resource(() => props.active ? props.range : undefined, async (filter, info) => {
@@ -236,19 +210,11 @@ export function Overview(props: {
             <>
               <View selectable class="min-h-0 flex-1 overflow-hidden rounded-[14px] border border-border bg-card">
                 <Metrics usage={data().usage} onCalls={openCalls} />
-                <If when={props.testing.firstUse()} else={
-                  <>
-                    <CallLinks usage={data().usage} onCalls={openCalls} />
-                    <Trend usage={data().usage} />
-                    <Composition usage={data().usage} />
-                  </>
-                }>
-                  <FirstUse data={props.snapshot()} disabled={props.testing.blocked()} start={props.onSetup} />
-                </If>
+                <CallLinks usage={data().usage} onCalls={openCalls} />
+                <Trend usage={data().usage} />
+                <Composition usage={data().usage} />
               </View>
-              <If when={!props.testing.firstUse()}>
-                <View selectable class="shrink-0"><Heatmap usage={data().usage} /></View>
-              </If>
+              <View selectable class="shrink-0"><Heatmap usage={data().usage} /></View>
             </>
           )}
         </If>

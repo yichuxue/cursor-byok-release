@@ -1,5 +1,4 @@
-import { Gateway } from "cursor-byok/native";
-import { appInfo } from "nsh";
 import { startDesktop } from "./src/shell/Application";
+import { createNativeGateway } from "./src/shell/NativeGateway";
 
-void startDesktop(new Gateway(appInfo()));
+void startDesktop(createNativeGateway());

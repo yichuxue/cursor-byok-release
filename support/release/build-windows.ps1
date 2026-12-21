@@ -13,7 +13,15 @@ if ($Version -notmatch '^\d+\.\d+\.\d+$') {
     throw "desktop version in apps\desktop\nsh.json must be stable SemVer, got '$Version'"
 }
 
-$Icon = Join-Path $Desktop "icons\linux-512x512.png"
+$CargoToml = Get-Content (Join-Path $Desktop "Cargo.toml") -Raw
+if ($CargoToml -notmatch '(?m)^name\s*=\s*"nsh-app-cursor-byok"\s*$') {
+    throw "apps\desktop\Cargo.toml must declare package name nsh-app-cursor-byok"
+}
+if ($CargoToml -notmatch ('(?m)^version\s*=\s*"' + [regex]::Escape($Version) + '"\s*$')) {
+    throw "apps\desktop\Cargo.toml version must match apps\desktop\nsh.json ($Version)"
+}
+
+$Icon = Join-Path $Desktop "assets\icon.png"
 if (-not (Test-Path -LiteralPath $Icon)) { throw "missing application icon: $Icon" }
 
 $OutDir = Join-Path $Root "target\release\bundle\windows"
@@ -22,7 +30,7 @@ New-Item -ItemType Directory -Force -Path $OutDir | Out-Null
 
 Push-Location $Desktop
 try {
-    & nsh package --target windows --icon "icons\linux-512x512.png" --out $OutDir
+    & nsh package --target windows --icon "assets\icon.png" --out $OutDir
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 finally {

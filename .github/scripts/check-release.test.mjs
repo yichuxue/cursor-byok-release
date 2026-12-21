@@ -1,35 +1,26 @@
 import assert from "node:assert/strict";
 import test from "node:test";
-import { checkDesktopIdentity, checkServerAndNativeManifests } from "./desktop-identity.mjs";
+import { checkDesktopCrateManifest, checkDesktopIdentity } from "./desktop-identity.mjs";
 
 const desktop = {
   name: "Cursor BYOK",
   id: "dev.cursorbyok.desktop",
-  version: "2.0.3",
+  version: "3.0.0",
   build: 1,
+  icon: "assets/icon.png",
   singleInstance: true,
-  dependencies: {
-    "cursor-byok-native": { path: "ext/cursor-byok-native" },
-  },
+  rust: ".",
 };
 
-const serverToml = [
+const desktopToml = [
   "[package]",
-  'name = "cursor-server"',
-  'version = "0.1.0"',
-  "",
-  "[lib]",
-  'name = "cursor_server"',
-].join("\n");
-
-const nativeToml = [
-  "[package]",
-  'name = "cursor-byok-native"',
-  'version = "0.1.0"',
+  'name = "nsh-app-cursor-byok"',
+  'version = "3.0.0"',
+  'edition = "2024"',
   "",
   "[dependencies]",
-  'cursor-server = { path = "../../../../server" }',
   'nsh-core = "=0.9.0"',
+  'nsh-base = "=0.9.0"',
 ].join("\n");
 
 test("desktop installation identity and version are read from nsh.json", () => {
@@ -38,7 +29,7 @@ test("desktop installation identity and version are read from nsh.json", () => {
   for (const invalid of [null, undefined, [], "nsh.json"]) {
     assert.throws(() => checkDesktopIdentity(invalid), /nsh\.json/);
   }
-  for (const version of [undefined, null, "", "2.0", "v2.0.3", "2.0.3-rc.1", 203]) {
+  for (const version of [undefined, null, "", "3.0", "v3.0.0", "3.0.0-rc.1", 300]) {
     assert.throws(() => checkDesktopIdentity({ ...desktop, version }), /SemVer/);
   }
 });
@@ -48,8 +39,11 @@ test("neither a mismatch nor a rename can change the installation contract", () 
     assert.throws(() => checkDesktopIdentity({ ...desktop, [field]: replacement }), /nsh\.json/);
     assert.throws(() => checkDesktopIdentity({ ...desktop, [field]: undefined }), /nsh\.json/);
   }
-  for (const dependencies of [undefined, {}, { "cursor-byok-native": { path: "../other" } }]) {
-    assert.throws(() => checkDesktopIdentity({ ...desktop, dependencies }), /cursor-byok-native/);
+  for (const rust of [undefined, "", "ext/cursor-byok-native", "./src"]) {
+    assert.throws(() => checkDesktopIdentity({ ...desktop, rust }), /rust/);
+  }
+  for (const icon of [undefined, "", 123]) {
+    assert.throws(() => checkDesktopIdentity({ ...desktop, icon }), /icon/);
   }
 });
 
@@ -65,10 +59,26 @@ test("NSH must explicitly enable single-instance operation", () => {
   }
 });
 
-test("server library and NSH native extension manifests stay linked and pinned", () => {
-  checkServerAndNativeManifests(serverToml, nativeToml);
-  assert.throws(() => checkServerAndNativeManifests(serverToml.replace('"cursor_server"', '"other"'), nativeToml), /cursor_server/);
-  assert.throws(() => checkServerAndNativeManifests(`${serverToml}\n[package]\nname = "cursor-server"`, nativeToml), /only once/);
-  assert.throws(() => checkServerAndNativeManifests(serverToml, nativeToml.replace("=0.9.0", "0.9.0")), /nsh-core/);
-  assert.throws(() => checkServerAndNativeManifests(serverToml, nativeToml.replace("../../../../server", "../server")), /server/);
+test("desktop crate manifest stays named, version-synced, and pinned to NSH", () => {
+  assert.deepEqual(checkDesktopCrateManifest(desktopToml, "3.0.0"), {
+    version: "3.0.0",
+    nshVersion: "0.9.0",
+  });
+  assert.throws(() => checkDesktopCrateManifest(desktopToml, "3.0.1"), /must match apps\/desktop\/nsh\.json/);
+  assert.throws(
+    () => checkDesktopCrateManifest(desktopToml.replace('"nsh-app-cursor-byok"', '"other"'), "3.0.0"),
+    /nsh-app-cursor-byok/,
+  );
+  assert.throws(
+    () => checkDesktopCrateManifest(`${desktopToml}\n[package]\nname = "nsh-app-cursor-byok"`, "3.0.0"),
+    /only once/,
+  );
+  assert.throws(
+    () => checkDesktopCrateManifest(desktopToml.replace('nsh-core = "=0.9.0"', 'nsh-core = "0.9.0"'), "3.0.0"),
+    /nsh-core/,
+  );
+  assert.throws(
+    () => checkDesktopCrateManifest(desktopToml.replace('nsh-base = "=0.9.0"', 'nsh-base = "=0.8.0"'), "3.0.0"),
+    /nsh-base/,
+  );
 });

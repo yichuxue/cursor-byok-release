@@ -15,7 +15,7 @@ import inventory
 
 COMMIT = "abcdef12" * 5
 HOST = "aarch64-apple-darwin"
-VERSION = "1.2.3"
+VERSION = "3.0.0"
 PREFIX = f"cursor-byok-{VERSION}-"
 LINUX_ARCHIVE = PREFIX + "linux-x86_64.tar.gz"
 
@@ -31,15 +31,18 @@ class EvidenceTests(unittest.TestCase):
         self.commit = COMMIT
         for name in (
             "Cargo.toml", "Cargo.lock", "LICENSE", "THIRD-PARTY-LICENSES.md",
-            f".github/release-notes/{VERSION}.md", "apps/desktop/ext/cursor-byok-native/Cargo.lock",
+            f".github/release-notes/{VERSION}.md",
         ):
             path = self.root / name
             path.parent.mkdir(parents=True, exist_ok=True)
-            path.write_text(f'# fixture {name}\n', encoding="utf-8")
+            path.write_text(f"# fixture {name}\n", encoding="utf-8")
         for package, rel_dir in inventory.WORKSPACE.items():
             manifest = self.root / rel_dir / "Cargo.toml"
             manifest.parent.mkdir(parents=True, exist_ok=True)
-            manifest.write_text(f'[package]\nname = "{package}"\nversion = "0.1.0"\n', encoding="utf-8")
+            manifest.write_text(
+                f'[package]\nname = "{package}"\nversion = "{VERSION}"\n',
+                encoding="utf-8",
+            )
         nsh_manifest = self.root / "apps/desktop/nsh.json"
         nsh_manifest.parent.mkdir(parents=True, exist_ok=True)
         nsh_manifest.write_text(json.dumps({
@@ -47,8 +50,9 @@ class EvidenceTests(unittest.TestCase):
             "id": "dev.cursorbyok.desktop",
             "version": VERSION,
             "build": 1,
+            "icon": "assets/icon.png",
             "singleInstance": True,
-            "dependencies": {"cursor-byok-native": {"path": "ext/cursor-byok-native"}},
+            "rust": ".",
         }) + "\n", encoding="utf-8")
         channel_manifest = self.root / "support/release/channel.json"
         channel_manifest.parent.mkdir(parents=True, exist_ok=True)
@@ -75,10 +79,7 @@ class EvidenceTests(unittest.TestCase):
 
     def cargo_tree(self, root, manifest, package, target):
         self.assertEqual(root / inventory.WORKSPACE[package] / "Cargo.toml", manifest)
-        server_row = f"cursor-server v0.1.0 ({root / 'server'})\t\n"
-        if package == "cursor-byok-native":
-            return f"cursor-byok-native v0.1.0 ({manifest.parent})\t\n" + server_row + "other v1.2.3\tMIT OR Apache-2.0\n"
-        return server_row + "other v1.2.3\tMIT OR Apache-2.0\n"
+        return f"{package} v{VERSION} ({manifest.parent})\t\nother v1.2.3\tMIT OR Apache-2.0\n"
 
     def collect_staged(self, target=evidence.LINUX):
         return evidence.collect(self.root, "desktop", target, staged=True, commit=COMMIT)
@@ -86,38 +87,47 @@ class EvidenceTests(unittest.TestCase):
     def test_workspace_is_reproducible_without_local_paths_or_staged_content(self):
         self.status = "?? /private/unknown\n M example.txt"
         (self.staged / "unexpected").write_bytes(b"not a release")
-        for component in evidence.PACKAGES:
-            report = evidence.collect(self.root, component)
-            self.assertEqual(report["source"], {"commit": COMMIT, "dirty": True})
-            self.assertEqual(report["mode"], "workspace")
-            self.assertEqual(report["target"], HOST)
-            self.assertEqual(report["toolchain"], {"host": HOST, "rustc": "1.99.0", "cargo": "1.99.0"})
-            self.assertEqual(report["app_version"], VERSION)
-            self.assertEqual(report["package_version"], "0.1.0")
-            self.assertEqual(report["artifacts"], [])
-            expected_missing = ["cursor-byok-native", "cursor-server"] if component == "desktop" else ["cursor-server"]
-            self.assertEqual([item["name"] for item in report["missing_license"]], expected_missing)
-            self.assertIsNone(report["missing_license"][0]["license"])
-            lock = "apps/desktop/ext/cursor-byok-native/Cargo.lock" if component == "desktop" else "Cargo.lock"
-            self.assertEqual(report["resolution"]["lock"], lock)
-            inputs = {item["path"]: item for item in report["inputs"]}
-            self.assertEqual([name for name in inputs if name.endswith("Cargo.lock")], [lock])
-            self.assertEqual(inputs[lock]["sha256"], hashlib.sha256((self.root / lock).read_bytes()).hexdigest())
-            self.assertTrue({
-                "apps/desktop/nsh.json", "server/Cargo.toml", "support/release/channel.json",
-                "LICENSE", "THIRD-PARTY-LICENSES.md", f".github/release-notes/{VERSION}.md",
-            } <= inputs.keys())
-            first = self.root / evidence.save(self.root, report)
-            second = self.root / evidence.save(self.root, evidence.collect(self.root, component, HOST))
-            self.assertNotEqual(first, second)
-            self.assertEqual(first.parent, self.root / "target/evidence")
-            self.assertEqual(list(first.iterdir()), [first / "evidence.json"])
-            text = (first / "evidence.json").read_text(encoding="utf-8")
-            self.assertEqual(json.loads(text), report)
-            self.assertEqual(text, (second / "evidence.json").read_text(encoding="utf-8"))
-            self.assertNotIn(str(self.root), text)
-            self.assertNotIn("unknown", text)
-            self.assertNotIn("unexpected", text)
+        report = evidence.collect(self.root, "desktop")
+        self.assertEqual(report["source"], {"commit": COMMIT, "dirty": True})
+        self.assertEqual(report["mode"], "workspace")
+        self.assertEqual(report["target"], HOST)
+        self.assertEqual(report["toolchain"], {"host": HOST, "rustc": "1.99.0", "cargo": "1.99.0"})
+        self.assertEqual(report["app_version"], VERSION)
+        self.assertEqual(report["package"], "nsh-app-cursor-byok")
+        self.assertEqual(report["package_version"], VERSION)
+        self.assertEqual(report["artifacts"], [])
+        self.assertEqual([item["name"] for item in report["missing_license"]], ["nsh-app-cursor-byok"])
+        self.assertIsNone(report["missing_license"][0]["license"])
+        self.assertEqual(report["resolution"]["manifest"], "apps/desktop/Cargo.toml")
+        self.assertEqual(report["resolution"]["lock"], "Cargo.lock")
+        inputs = {item["path"]: item for item in report["inputs"]}
+        self.assertEqual([name for name in inputs if name.endswith("Cargo.lock")], ["Cargo.lock"])
+        self.assertEqual(inputs["Cargo.lock"]["sha256"], hashlib.sha256((self.root / "Cargo.lock").read_bytes()).hexdigest())
+        self.assertTrue({
+            "Cargo.toml", "Cargo.lock", "apps/desktop/Cargo.toml", "apps/desktop/nsh.json",
+            "support/release/channel.json", "LICENSE", "THIRD-PARTY-LICENSES.md",
+            f".github/release-notes/{VERSION}.md",
+        } <= inputs.keys())
+        first = self.root / evidence.save(self.root, report)
+        second = self.root / evidence.save(self.root, evidence.collect(self.root, "desktop", HOST))
+        self.assertNotEqual(first, second)
+        self.assertEqual(first.parent, self.root / "target/evidence")
+        self.assertEqual(list(first.iterdir()), [first / "evidence.json"])
+        text = (first / "evidence.json").read_text(encoding="utf-8")
+        self.assertEqual(json.loads(text), report)
+        self.assertEqual(text, (second / "evidence.json").read_text(encoding="utf-8"))
+        self.assertNotIn(str(self.root), text)
+        self.assertNotIn("unknown", text)
+        self.assertNotIn("unexpected", text)
+
+    def test_mismatched_desktop_crate_version_is_rejected_before_resolving_dependencies(self):
+        (self.root / "apps/desktop/Cargo.toml").write_text(
+            '[package]\nname = "nsh-app-cursor-byok"\nversion = "2.9.9"\n',
+            encoding="utf-8",
+        )
+        with self.assertRaisesRegex(ValueError, "does not match"):
+            evidence.collect(self.root, "desktop")
+        self.tree.assert_not_called()
 
     def test_staged_checksums_are_relative_and_detect_changed_content(self):
         archive = self.staged / LINUX_ARCHIVE
@@ -144,11 +154,8 @@ class EvidenceTests(unittest.TestCase):
                 stage = root / "target/publish" / VERSION
                 stage.mkdir(parents=True)
                 (stage / (PREFIX + archive)).write_bytes(b"package")
-                if target == evidence.WINDOWS:
-                    self.assertEqual(len(evidence.staged_artifacts(root, VERSION, target)), 1)
-                else:
-                    with self.assertRaises(ValueError):
-                        evidence.staged_artifacts(root, VERSION, target)
+                with self.assertRaises(ValueError):
+                    evidence.staged_artifacts(root, VERSION, target)
                 (stage / (PREFIX + installer)).write_bytes(b"installer")
                 files = evidence.staged_artifacts(root, VERSION, target)
                 self.assertEqual([item["path"] for item in files], sorted(path.name for path in stage.iterdir()))
@@ -158,6 +165,7 @@ class EvidenceTests(unittest.TestCase):
 
     def test_invalid_staging_or_unexpected_commit_never_resolves_dependencies(self):
         for component, target, staged, commit in [
+            ("server", HOST, False, None),
             ("server", HOST, True, COMMIT),
             ("desktop", "aarch64-unknown-linux-gnu", True, COMMIT), ("desktop", None, True, COMMIT),
             ("desktop", HOST, True, None), ("desktop", HOST, False, COMMIT),
@@ -171,10 +179,10 @@ class EvidenceTests(unittest.TestCase):
             self.collect_staged()
         self.commit = "not a commit"
         with self.assertRaises(ValueError):
-            evidence.collect(self.root, "server")
+            evidence.collect(self.root, "desktop")
         self.tree.assert_not_called()
 
-    def test_changed_checkout_or_server_package_version_stops_collection(self):
+    def test_changed_checkout_or_desktop_package_version_stops_collection(self):
         def changed(*args):
             self.status = " M changed"
             return self.cargo_tree(*args)
@@ -184,7 +192,9 @@ class EvidenceTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "clean checkout"):
             self.collect_staged()
         self.status = ""
-        self.tree.side_effect = lambda *args: self.cargo_tree(*args).replace("cursor-server v0.1.0", "cursor-server v2.3.4")
+        self.tree.side_effect = lambda *args: self.cargo_tree(*args).replace(
+            f"nsh-app-cursor-byok v{VERSION}", "nsh-app-cursor-byok v2.3.4",
+        )
         with self.assertRaisesRegex(ValueError, "root"):
             self.collect_staged()
 
@@ -197,7 +207,7 @@ class EvidenceTests(unittest.TestCase):
 
         self.tree.side_effect = change_lock
         with self.assertRaisesRegex(ValueError, "changed"):
-            evidence.collect(self.root, "server")
+            evidence.collect(self.root, "desktop")
 
     def test_staging_cannot_change_during_the_last_digest(self):
         archive = self.staged / (PREFIX + "windows-amd64.zip")
@@ -266,7 +276,7 @@ class EvidenceTests(unittest.TestCase):
         stderr = io.StringIO()
         self.tree.side_effect = ValueError("Frozen Cargo dependency inventory unavailable")
         with mock.patch.object(evidence.release, "ROOT", self.root), \
-                mock.patch("sys.argv", ["evidence.py", "server"]), contextlib.redirect_stderr(stderr):
+                mock.patch("sys.argv", ["evidence.py", "desktop"]), contextlib.redirect_stderr(stderr):
             with self.assertRaises(SystemExit) as failed:
                 evidence.main()
         self.assertEqual(failed.exception.code, 2)

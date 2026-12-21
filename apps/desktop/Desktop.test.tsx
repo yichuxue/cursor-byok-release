@@ -47,9 +47,17 @@ test("desktop chrome and the usage charts fit the smallest window", async () => 
   expect(app.storage()["settings.theme"]).toBe("dark");
   expect(app.layout("status-database")).toMatchObject({ hidden: false, clipped: false });
   await app.press("nav-settings");
-  expect(app.layout("label:系统设置滚动条")).toMatchObject({ hidden: false, clipped: false });
+  expect(app.layout("settings-tabs")).toMatchObject({ hidden: false, clipped: false });
+  expect(app.shows("updater-card")).toBe(true);
+  await app.press("settings-tab-proxy");
   expect(app.shows("cursor-proxy-card")).toBe(true);
-  expect(app.shows("external-card")).toBe(true);
+  expect(app.shows("remote-ssh-card")).toBe(true);
+  await app.press("settings-tab-models");
+  expect(app.shows("default-context-panel")).toBe(true);
+  await app.press("settings-tab-tools");
+  expect(app.shows("advanced-tools-storage-card")).toBe(true);
+  await app.press("settings-tab-data");
+  expect(app.shows("advanced-backup-card")).toBe(true);
   await app.press("nav-calls");
   expect(app.layout("text:alpha-1")?.width).toBeGreaterThanOrEqual(100);
 });
@@ -213,6 +221,7 @@ test("a usage failure leaves settings and the request log available", async () =
   await app.press("nav-calls");
   expect(app.texts()).toContain("alpha-1");
   await app.press("nav-settings");
+  await app.press("settings-tab-proxy");
   expect(app.shows("cursor-proxy-card")).toBe(true);
 });
 
@@ -230,6 +239,7 @@ test("Cursor takeover shows pending status until a proxy request arrives and mod
   expect(app.texts()).not.toContain("Agents Window");
   expect(app.storage()["fixture.tests"]).toBeUndefined();
   await app.press("nav-settings");
+  await app.press("settings-tab-proxy");
   expect(app.accessibility("cursor-proxy-url")?.name).toBe("http://127.0.0.1:49152");
   expect(app.accessibility("cursor-settings-applied")?.name).toBe("Cursor settings applied");
   await app.press("nav-models");
@@ -301,10 +311,22 @@ test("stale ready CA state on Cursor toggle refreshes snapshot, opens Settings, 
   expect(app.accessibility("cursor-ca-copy")?.selected).toBe(true);
   expect(app.viewStyle("cursor-ca-copy")?.backgroundColor).toBe("#e6f5efff");
 
-  // Scrolling down on Settings and clicking cursor-toggle again re-reveals the CA card.
-  await app.scroll("settings-scroll", 10_000);
-  expect(app.layout("cursor-proxy-card")?.clipped).toBe(true);
+  // Dismissing the CA alert and switching away and back to Proxy & SSH does not re-pop the toast.
+  await app.press("toast-dismiss-cursor-ca-required");
+  await app.wait(260);
+  expect(app.shows("cursor-ca-required")).toBe(false);
+  await app.press("settings-tab-general");
+  expect(app.shows("cursor-proxy-card")).toBe(false);
+  await app.press("settings-tab-proxy");
+  expect(app.shows("cursor-proxy-card")).toBe(true);
+  expect(app.shows("cursor-ca-required")).toBe(false);
+
+  // Switching to another Settings tab and clicking cursor-toggle again returns to Proxy & SSH, reveals the CA card, and re-shows the alert.
+  await app.press("settings-tab-general");
+  expect(app.shows("cursor-proxy-card")).toBe(false);
   await app.press("cursor-toggle");
+  expect(app.accessibility("settings-tab-proxy")?.checked).toBe("true");
+  expect(app.shows("cursor-ca-required")).toBe(true);
   expect(app.layout("cursor-proxy-card")).toMatchObject({ hidden: false, clipped: false });
 });
 
@@ -1049,6 +1071,7 @@ test("model setup opens above the filtered tables and dismissing discards only t
 test("an empty model list offers setup rather than filter recovery", async () => {
   const app = await desktop({ "fixture.empty": "yes" });
   expect(app.shows("overview-setup")).toBe(false);
+  expect(app.shows("overview-composition")).toBe(true);
   await app.press("overview-add-model");
   expect(app.shows("models-empty")).toBe(true);
   expect(app.shows("models-no-results")).toBe(false);
@@ -1058,10 +1081,14 @@ test("an empty model list offers setup rather than filter recovery", async () =>
   expect(app.storage()["fixture.discoveries"]).toBeUndefined();
 });
 
-test("first use opens channel setup then models page, never sends by itself", async () => {
+test("zero history overview still renders charts while Models allows adding and testing without auto-sending", async () => {
   const app = await desktop({ "fixture.empty": "yes", "fixture.history": "0" });
-  expect(app.texts()).toContain("Add your first model");
-  await app.press("overview-setup-action");
+  expect(app.shows("overview-setup")).toBe(false);
+  expect(app.shows("overview-metrics")).toBe(true);
+  expect(app.shows("overview-composition")).toBe(true);
+  await app.press("overview-add-model");
+  expect(app.accessibility("nav-models")?.selected).toBe(true);
+  await app.press("models-add");
   expect(app.shows("channels-name")).toBe(true);
   expect(app.storage()["fixture.discoveries"]).toBeUndefined();
   await app.type("models-url", "https://example.invalid/v1");
@@ -1070,23 +1097,21 @@ test("first use opens channel setup then models page, never sends by itself", as
   await app.type("channels-manual-id", "first-model");
   await app.press("channels-manual-add");
   await app.press("models-save");
-  await app.press("nav-overview");
-  expect(app.texts()).toContain("Try a model");
-  await app.press("overview-setup-action");
-  expect(app.accessibility("nav-models")?.selected).toBe(true);
   expect(app.shows("models-test-channel-1-first-model")).toBe(true);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
   await app.press("models-test-channel-1-first-model");
   expect(app.accessibility("models-test-status-channel-1-first-model")).toMatchObject({ role: "button", name: "1250ms" });
   expect(app.storage()["fixture.tests"]).toBe(JSON.stringify(["channel-1-first-model"]));
   await app.press("nav-overview");
-  expect(app.shows("overview-setup")).toBe(false);
+  expect(app.shows("overview-composition")).toBe(true);
   expect(app.accessibility("cursor-editor-status")?.name).toBe("Off");
 });
 
-test("first use auto-selects a default and never fabricates a channel for disabled models", async () => {
+test("first use auto-selects a default and keeps channels editable when all models are disabled", async () => {
   const app = await desktop({ "fixture.history": "0", "fixture.noDefault": "yes" });
-  await app.press("overview-setup-action");
+  expect(app.shows("overview-setup")).toBe(false);
+  expect(app.shows("overview-composition")).toBe(true);
+  await app.press("nav-models");
   expect(app.shows("models-default-alpha")).toBe(true);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
   for (const [channel, model] of [["north", "alpha-1"], ["south", "beta-2"]]) {
@@ -1094,9 +1119,6 @@ test("first use auto-selects a default and never fabricates a channel for disabl
     await app.press(`channels-model-${model}`);
     await app.press("models-save");
   }
-  await app.press("nav-overview");
-  expect(app.texts()).toContain("Manage channels");
-  await app.press("overview-setup-action");
   expect(app.shows("channels-edit-north")).toBe(true);
   expect(app.shows("channels-name")).toBe(false);
   expect(app.storage()["fixture.tests"]).toBeUndefined();
@@ -1385,11 +1407,15 @@ test("typing API key before URL on a new channel preserves the API key and key l
   });
   await slowKey.press("nav-models");
   await slowKey.press("channels-edit-south");
+  expect(slowKey.enabled("models-api-key")).toBe(false);
+  expect(slowKey.enabled("models-api-key-label")).toBe(false);
   expect(slowKey.enabled("models-api-key-toggle")).toBe(false);
   expect(slowKey.enabled("channels-fetch")).toBe(false);
   expect(slowKey.enabled("models-save")).toBe(false);
   await slowKey.wait(450);
   expect(slowKey.value("models-api-key")).toBe("fixture-south-key");
+  expect(slowKey.enabled("models-api-key")).toBe(true);
+  expect(slowKey.enabled("models-api-key-label")).toBe(true);
   expect(slowKey.enabled("models-api-key-toggle")).toBe(true);
   expect(slowKey.enabled("channels-fetch")).toBe(true);
   expect(slowKey.enabled("models-save")).toBe(true);
@@ -1401,6 +1427,28 @@ test("typing API key before URL on a new channel preserves the API key and key l
   expect(keyFailed.shows("channels-key-error")).toBe(true);
   expect(keyFailed.accessibility("channels-key-error")?.name).toContain("Credentials unavailable");
   expect(keyFailed.accessibility("channels-key-note")?.name).not.toContain("Leave blank to keep");
+
+  // Clicking Add key, toggling enabled, or typing and clearing clears the load toast
+  // without making the undecrypted saved key reusable.
+  await keyFailed.press("channels-key-add");
+  expect(keyFailed.shows("channels-key-error")).toBe(false);
+  await keyFailed.press("models-api-key-enabled-0");
+  await keyFailed.press("models-api-key-enabled-0");
+  await keyFailed.type("models-api-key", "temp-key");
+  await keyFailed.clear("models-api-key");
+  await keyFailed.press("models-api-key-remove-1");
+  expect(keyFailed.accessibility("channels-key-note")?.name).not.toContain("Leave blank to keep");
+  await keyFailed.press("models-save");
+  expect(keyFailed.shows("models-error")).toBe(true);
+  expect(keyFailed.accessibility("models-error")?.name).toBe("Enter an API key.");
+  expect(keyFailed.storage()["fixture.channelWrites"]).toBeUndefined();
+  await keyFailed.press("channels-fetch");
+  expect(keyFailed.shows("models-error")).toBe(true);
+  expect(keyFailed.storage()["fixture.discoveries"]).toBeUndefined();
+  await keyFailed.type("models-api-key", "sk-replacement");
+  await keyFailed.press("models-save");
+  expect(keyFailed.shows("models-save")).toBe(false);
+  expect(JSON.parse(keyFailed.storage()["fixture.channelWrites"])).toEqual(["south"]);
 });
 
 test("channel forms reject complete model and inference endpoint URLs", async () => {
@@ -1512,4 +1560,174 @@ test("header navigation tabs hover cleanly, keep the selected indicator uncovere
     expect(app.spanStyle("id:nav-overview >> text:数据概览").color).toBe(expected[scheme].muted);
     expect(tabs.map(id => app.layout(id))).toEqual(before);
   }
+});
+
+test("a single channel supports multiple API keys with independent reveal, toggle, removal, and validation", async () => {
+  const app = await desktop();
+  await app.press("nav-models");
+  await app.press("models-add");
+  await app.type("models-url", "https://pool.invalid/v1");
+  await app.type("models-api-key", "sk-pool-key-1");
+  await app.press("channels-key-add");
+  await app.type("models-api-key-1", "sk-pool-key-2");
+  expect(app.shows("channels-keys-summary")).toBe(true);
+  expect(app.accessibility("channels-keys-summary")?.name).toBe("2/2 active · round-robin");
+
+  // Each key row toggles plaintext visibility independently.
+  await app.press("models-api-key-toggle-1");
+  expect(app.accessibility("models-api-key-toggle")?.name).toBe("Show API key");
+  expect(app.accessibility("models-api-key-toggle-1")?.name).toBe("Hide API key");
+
+  await app.press("channels-manual");
+  await app.type("channels-manual-id", "pool-model");
+  await app.press("channels-manual-add");
+  await app.press("models-save");
+
+  // Multi-key badge appears on the saved channel row.
+  expect(app.accessibility("channels-keys-channel-3")?.name).toBe("2 keys");
+
+  // Reopening edit loads both saved keys, allows adding a third, disabling one, and removing one.
+  await app.press("channels-edit-channel-3");
+  expect(app.value("models-api-key")).toBe("sk-pool-key-1");
+  expect(app.value("models-api-key-1")).toBe("sk-pool-key-2");
+  await app.press("channels-key-add");
+  await app.type("models-api-key-2", "sk-pool-key-3");
+  await app.press("models-api-key-enabled-1");
+  expect(app.accessibility("channels-keys-summary")?.name).toBe("2/3 active · round-robin");
+  await app.press("models-save");
+  expect(app.accessibility("channels-keys-channel-3")?.name).toBe("2/3 keys");
+
+  // Disabling every remaining key blocks save with a clear validation message.
+  await app.press("channels-edit-channel-3");
+  expect(app.value("models-api-key-2")).toBe("sk-pool-key-3");
+  await app.press("models-api-key-remove-1");
+  expect(app.value("models-api-key-1")).toBe("sk-pool-key-3");
+  await app.press("models-api-key-enabled-0");
+  await app.press("models-api-key-enabled-1");
+  await app.press("models-save");
+  expect(app.accessibility("models-error")?.name).toBe("Keep at least one enabled API key.");
+
+  // Re-enabling one key succeeds and persists the remaining 2 keys (1 enabled).
+  await app.press("models-api-key-enabled-1");
+  await app.press("models-save");
+  expect(app.accessibility("channels-keys-channel-3")?.name).toBe("1/2 keys");
+});
+
+test("multi-key channel names group discovered models, update headers live, persist scopes, and surface partial key errors", async () => {
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos",
+    width: 820,
+    height: 558,
+    locale: "zh-CN",
+    storage: {
+      "fixture.discoveryByKey": JSON.stringify({
+        "sk-gpt": [{ id: "gpt-6.3-astra" }, { id: "gpt-6.2" }],
+        "sk-grok-bad": { error: "HTTP 503: Service temporarily unavailable" },
+        "sk-claude": [{ id: "claude-opus-5-5" }],
+      }),
+    },
+  });
+  await app.press("nav-models");
+  await app.press("models-add");
+  await app.type("models-url", "https://relay.invalid/v1");
+  await app.type("models-api-key-label", "GPT分组");
+  await app.type("models-api-key", "sk-gpt");
+  await app.press("channels-key-add");
+  await app.type("models-api-key-label-1", "Grok分组");
+  await app.type("models-api-key-1", "sk-grok-bad");
+  await app.press("channels-key-add");
+  await app.type("models-api-key-label-2", "Claude分组");
+  await app.type("models-api-key-2", "sk-claude");
+
+  await app.press("channels-fetch");
+
+  // Every enabled key renders its own named separator header, models, and inline failure.
+  expect(app.shows("channels-group-header-k-1 >> text:GPT分组")).toBe(true);
+  expect(app.shows("channels-group-header-k-2 >> text:Grok分组")).toBe(true);
+  expect(app.shows("channels-group-header-k-3 >> text:Claude分组")).toBe(true);
+  expect(app.shows("channels-group-error-k-2 >> text:HTTP 503: Service temporarily unavailable")).toBe(true);
+  expect(app.shows("channels-model-gpt-6.3-astra")).toBe(true);
+  expect(app.shows("channels-model-claude-opus-5-5")).toBe(true);
+
+  // Renaming a key updates the model separator header live without invalidating fetched models.
+  await app.clear("models-api-key-label");
+  await app.type("models-api-key-label", "OpenAI主力");
+  expect(app.shows("channels-group-header-k-1 >> text:OpenAI主力")).toBe(true);
+  expect(app.shows("channels-model-gpt-6.3-astra")).toBe(true);
+
+  // Selecting models across multiple keys and saving persists labels and per-key model lists.
+  await app.press("channels-model-gpt-6.3-astra");
+  await app.press("channels-model-claude-opus-5-5");
+  await app.press("models-save");
+
+  const savedKeys = JSON.parse(app.storage()["fixture.savedKeys"] ?? "[]") as Array<{
+    label: string;
+    enabled: boolean;
+    models: string[] | null;
+  }>;
+  expect(savedKeys.map(({ label, enabled, models }) => ({ label, enabled, models }))).toEqual([
+    { label: "OpenAI主力", enabled: true, models: ["gpt-6.3-astra", "gpt-6.2"] },
+    { label: "Grok分组", enabled: true, models: null },
+    { label: "Claude分组", enabled: true, models: ["claude-opus-5-5"] },
+  ]);
+
+  // Reopening edit preserves saved key names and groups saved models under their key separators immediately.
+  await app.press("channels-edit-channel-3");
+  expect(app.value("models-api-key-label")).toBe("OpenAI主力");
+  expect(app.value("models-api-key-label-1")).toBe("Grok分组");
+  expect(app.value("models-api-key-label-2")).toBe("Claude分组");
+  expect(app.shows("text:OpenAI主力")).toBe(true);
+  expect(app.shows("text:Claude分组")).toBe(true);
+  expect(app.accessibility("channels-model-gpt-6.3-astra")?.checked).toBe("true");
+  expect(app.accessibility("channels-model-claude-opus-5-5")?.checked).toBe("true");
+});
+
+test("probe failure without callId keeps error detail clickable and displays it in details dialog", async () => {
+  const detail = 'HTTP 404: Model "grok-4.7" is not supported by any configured account in this group';
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos",
+    width: 820,
+    height: 558,
+    locale: "zh-CN",
+    clock: {},
+    storage: { "fixture.probeDetailFailure": detail },
+  });
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
+  expect(app.accessibility("models-test-status-alpha")).toMatchObject({ role: "button", name: "失败" });
+  await app.press("models-test-status-alpha");
+  expect(app.shows("model-test-dialog")).toBe(true);
+  expect(app.shows("model-test-id")).toBe(false);
+  expect(app.shows("model-test-detail")).toBe(true);
+  expect(app.texts()).toContain(detail);
+  await app.press("model-test-close");
+  expect(app.shows("model-test-dialog")).toBe(false);
+});
+
+test("removing the first saved API key row keeps focus and submit working and hides keep-key guidance", async () => {
+  const app = await desktop();
+  await app.press("nav-models");
+  await app.press("channels-edit-south");
+  expect(app.value("models-api-key")).toBe("fixture-south-key");
+
+  // Add a second row, then remove row 0 (the saved key).
+  await app.press("channels-key-add");
+  await app.press("models-api-key-remove-0");
+
+  // Only the unsaved row remains: scope note must not claim a saved key will be kept.
+  expect(app.value("models-api-key")).toBe("");
+  expect(app.accessibility("channels-key-note")?.name).not.toContain("Leave blank to keep");
+
+  // Submitting from the URL input and validating missing key both focus the promoted row 0 cleanly.
+  await app.submit("models-url");
+  await app.press("models-save");
+  expect(app.shows("models-error")).toBe(true);
+  expect(app.accessibility("models-error")?.name).toBe("Enter an API key.");
+  expect(app.storage()["fixture.channelWrites"]).toBeUndefined();
+
+  // Entering a replacement key in the promoted row 0 allows saving.
+  await app.type("models-api-key", "sk-after-row0-remove");
+  await app.press("models-save");
+  expect(app.shows("models-save")).toBe(false);
+  expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south"]);
 });

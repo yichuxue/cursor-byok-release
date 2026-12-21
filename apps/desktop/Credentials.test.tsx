@@ -81,7 +81,7 @@ test("a credential failure after closing the channel editor keeps safe guidance,
 test("model tests explain local credential access via desktop-error and recover on retry", async () => {
   for (const [locale, ...access] of locales) {
     const app = await desktop({ "fixture.history": "0", "fixture.testError": unavailable }, locale);
-    await app.press("overview-setup-action");
+    await app.press("nav-models");
     expect(app.accessibility("nav-models")?.selected).toBe(true);
     expect(app.storage()["fixture.tests"]).toBeUndefined();
     await app.press("models-test-alpha");

@@ -1,4 +1,4 @@
-import type { RemoteSshHost, RemoteSshRemoveResult } from "cursor-byok/native";
+import type { RemoteSshHost, RemoteSshRemoveResult } from "../shell/GatewayTypes";
 import { cleanup, effect, signal, Text, View } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -26,12 +26,15 @@ type RemoteSshFailureKey =
   | "remoteSsh.errorNotInstalled"
   | "remoteSsh.errorAuthFailed"
   | "remoteSsh.errorEnvRejected"
+  | "remoteSsh.errorUnsupportedOs"
   | "remoteSsh.errorTimeout"
   | "remoteSsh.errorFailed"
   | "remoteSsh.removeFailed";
 
 function remoteSshErrorKey(error: unknown, op: "configure" | "remove"): RemoteSshFailureKey {
-  switch (error instanceof Error ? error.message : error) {
+  const message = error instanceof Error ? error.message : typeof error === "string" ? error : "";
+  if (message.startsWith("remote ssh unsupported os")) return "remoteSsh.errorUnsupportedOs";
+  switch (message) {
     case "remote ssh proxy unavailable": return "remoteSsh.errorProxyUnavailable";
     case "remote ssh host not found": return "remoteSsh.errorHostNotFound";
     case "remote ssh not installed": return "remoteSsh.errorNotInstalled";

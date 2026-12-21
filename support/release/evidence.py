@@ -20,8 +20,7 @@ from inventory import WORKSPACE, dependencies
 
 
 PACKAGES = {
-    "desktop": "cursor-byok-native",
-    "server": "cursor-server",
+    "desktop": "nsh-app-cursor-byok",
 }
 MAC_INSTALLERS = {
     "aarch64-apple-darwin": "arm64",
@@ -112,7 +111,7 @@ def staged_artifacts(root: Path, version: str, target: str) -> list[dict]:
         archive = prefix + release.ARTIFACT_SUFFIXES[platform]
         required = {archive}
         if target == WINDOWS:
-            optional.add(prefix + "-windows-x64-setup.exe")
+            required.add(prefix + "-windows-x64-setup.exe")
         else:
             required.add(f"{prefix}-macos-{MAC_INSTALLERS[target]}.dmg")
 
@@ -148,21 +147,21 @@ def collect(
 
     package = PACKAGES[component]
     manifest = f"{WORKSPACE[package]}/Cargo.toml"
-    lock = f"{WORKSPACE[package]}/Cargo.lock" if component == "desktop" else "Cargo.lock"
+    lock = "Cargo.lock"
     desktop_manifest = root / "apps/desktop/nsh.json"
-    server_manifest = root / "server/Cargo.toml"
+    desktop_cargo = root / manifest
     channel_manifest = root / "support/release/channel.json"
-    for required_input in (desktop_manifest, server_manifest, channel_manifest):
+    for required_input in (desktop_manifest, desktop_cargo, channel_manifest):
         plain_file(required_input)
     version = release.app_version(desktop_manifest, channel_manifest)
-    srv_version = release.server_version(server_manifest)
+    crate_version = release.desktop_crate_version(desktop_cargo)
+    if crate_version != version:
+        raise ValueError("Desktop Cargo.toml version does not match apps/desktop/nsh.json")
     filenames = {
-        manifest, lock, "server/Cargo.toml", "apps/desktop/nsh.json",
+        "Cargo.toml", manifest, lock, "apps/desktop/nsh.json",
         "support/release/channel.json", "LICENSE", "THIRD-PARTY-LICENSES.md",
         f".github/release-notes/{version}.md",
     }
-    if component != "desktop":
-        filenames.add("Cargo.toml")
 
     def read_inputs() -> list[dict]:
         return [fingerprint(root, name) for name in sorted(filenames)]
@@ -170,14 +169,13 @@ def collect(
     inputs = read_inputs()
     records = dependencies(root, root / manifest, package, target)
     versions = [item["version"] for item in records if item["name"] == package and item["source"] == "workspace"]
-    server_versions = [item["version"] for item in records if item["name"] == "cursor-server" and item["source"] == "workspace"]
-    if len(versions) != 1 or len(server_versions) != 1 or server_versions[0] != srv_version:
+    if len(versions) != 1 or versions[0] != crate_version or versions[0] != version:
         raise ValueError("Dependency root does not match the selected package")
     artifacts = staged_artifacts(root, version, target) if staged else []
     if (
         inputs != read_inputs()
         or version != release.app_version(desktop_manifest, channel_manifest)
-        or srv_version != release.server_version(server_manifest)
+        or crate_version != release.desktop_crate_version(desktop_cargo)
         or checkout(root, commit) != source
     ):
         raise ValueError("Checkout or release inputs changed while collecting evidence")

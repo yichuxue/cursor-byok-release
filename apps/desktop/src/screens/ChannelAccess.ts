@@ -1,4 +1,4 @@
-import type { ChannelRow, Snapshot } from "cursor-byok/native";
+import type { ChannelRow, Snapshot } from "../shell/GatewayTypes";
 
 type Scope = Pick<ChannelRow, "baseUrl" | "protocol" | "useFullUrl">;
 

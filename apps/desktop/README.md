@@ -1,71 +1,15 @@
-# Cursor BYOK · NSH 桌面端
+# Cursor BYOK desktop app
 
-Cursor BYOK 桌面端基于 NSH 构建，通过进程内原生扩展 `ext/cursor-byok-native` 直接调用 `cursor_server::control::ControlService`，提供 Cursor 本地 HTTPS 代理接管、渠道与模型管理、持久化外部 API、用量概览与调用明细核对。
+An NSH mixed application in the root Cargo workspace: `App.tsx` is the TSX entry, and this directory is the Rust crate (`nsh-app-cursor-byok`, configured via `"rust": "."` in `nsh.json`) behind `cursor-byok/native`. The crate owns the loopback proxy, local CA, `RunInference` local loop, Agents Window `daemon.cjs` hook, Remote-SSH manager, custom providers, encrypted configuration backups, and SQLite call log; the TSX screens mirror and control that state.
 
-## 目录结构
-
-```text
-apps/desktop/
-├── App.tsx                       # 创建应用级原生 Gateway 实例并启动桌面宿主
-├── nsh.json                      # NSH 应用清单、窗口尺寸与能力声明
-├── theme.json                    # 浅色/深色主题设计令牌
-├── locales/                      # 界面多语言目录（zh.yml、en.yml）
-├── src/
-│   ├── shell/
-│   │   ├── Application.tsx       # 显式退出生命周期、系统托盘与主窗口管理
-│   │   ├── Desktop.tsx           # 顶部导航、状态订阅、快照同步与写操作编排
-│   │   ├── StatusBar.tsx         # Cursor 接管开关、代理接入状态、默认模型与主题切换
-│   │   ├── UserGuide.tsx         # 离线三步接入教程弹窗
-│   │   └── Build.ts              # 正式版与开发版独立库识别
-│   ├── screens/
-│   │   ├── Overview.tsx          # Token 消耗、缓存命中率、调用趋势与 365 天热力图
-│   │   ├── Calls.tsx             # 调用明细分页、来源/状态/指标筛选与详情弹窗
-│   │   ├── CallAttempts.tsx      # 单次调用的发送尝试时间线、授权编号与计费明细
-│   │   ├── CallIdentifiers.tsx   # 调用 ID 与会话 ID 选择及会话联查
-│   │   ├── CallExport.tsx        # 脱敏调用元数据 JSON 导出
-│   │   ├── Models.tsx            # 渠道管理、模型启停、默认模型、批量测试、上限与定价
-│   │   ├── ModelSettingsForm.tsx # 统一模型设置弹窗（上限与定价标签页）
-│   │   ├── ModelTest.tsx         # 文本响应、工具调用与图片输入三类连接测试
-│   │   ├── Settings.tsx          # 语言/外观、Cursor 接入证书、外部 API、默认上下文与全局单价
-│   │   ├── ExternalApi.tsx       # 持久化本机外部 API（/byok/v1/*）端口与密钥管理
-│   │   ├── GlobalPricing.tsx     # 全局默认 Token 单价配置
-│   │   └── LaunchAtLogin.tsx     # 系统登录时启动设置
-│   ├── ui/                       # Gateway 错误脱敏映射、长耗时操作状态与滚动条样式
-│   └── fixtures/                 # 无头 UI 测试使用的内存态 Gateway 与系统登录项模拟
-├── ext/cursor-byok-native/       # 独立 Cargo 工作区：进程内 Rust 桥接层
-└── *.test.tsx                    # NSH 无头桌面集成测试用例
+```sh
+nsh run                      # run this machine's desktop window (~/.cursor-byok-dev)
+nsh check                    # cargo check of the crate, then TSX type checking
+nsh test                     # crate tests, then *.test.tsx headless UI tests
+nsh build                    # compile the NSH bundle
+nsh package --target macos   # or windows / linux
 ```
 
-## 主执行路径
+From the repository root, prefer `make dev-desktop` and `make check` so the pinned NSH version and workspace checks run together. See the repository [README](../../README.md) for product usage, [RELEASING.md](../../RELEASING.md) for signed macOS/Windows packaging, and `docs/` for architecture and parity notes.
 
-```text
-用户操作 (NSH TSX)
-  ──▶ DesktopGateway (App.tsx / src/shell/Desktop.tsx)
-        ├── initializeCa() / setCursorEnabled(enabled)
-        │     └── 生成本地 CA 证书 ──▶ 用户在系统信任根证书 ──▶ 启动 127.0.0.1 HTTPS 代理并写入 Cursor 设置
-        ├── configureExternalApi(enabled, port, apiKey)
-        │     └── SQLite 保存端口、自动启动状态与 AES-256-GCM 加密密钥（本地 0600 密钥文件 credential.key） ──▶ 监听 127.0.0.1:<port>/byok/v1/*
-        ├── discoverChannel / saveChannel / testModel
-        │     └── 渠道凭据经 AES-256-GCM 加密后存入本地 SQLite（密钥文件 credential.key，权限 0600） ──▶ 模型目录拉取与受控连接测试
-        └── snapshot() / overview(...) / callPage(...) / callAttempts(...)
-              └── 订阅 onChange 事件驱动刷新，关窗暂停 UI 订阅，仅显式退出时调用 shutdown()
-```
-
-## 核心流程
-
-### 1. Cursor 代理接管与本地根证书
-
-1. 在「Cursor 模型」添加服务商渠道、勾选或手填模型 ID 并保存，按需执行文本、工具调用或图片输入测试。
-2. 在「系统设置 → Cursor 接入」查看本地 CA 证书状态（`missing` / `invalid` / `untrusted` / `ready`）：
-   - 证书缺失或损坏时点击「初始化证书」生成本地根证书；
-   - 证书尚未受系统信任时，使用卡片上的全选按钮复制终端信任命令（应用从不自动写入剪贴板）并在系统中完成信任。
-3. 根证书就绪后，打开底栏「Cursor 接管」开关：
-   - 若证书尚未受信任时尝试打开开关，界面不会启动接管，而是自动跳转到「系统设置 → Cursor 接入」提示先完成证书信任；
-   - 接管开启后，底栏状态按实况显示 `待验证`（代理已就绪，等待首次 Cursor 请求）、`已接入`（已观测并转发请求）或 `需信任证书`（运行期证书状态降级）。
-
-### 2. 持久化外部 API（`/byok/v1/*`）
-
-- 仅监听 `127.0.0.1`，独立于 Cursor 接管运行，暴露 `/models`、`/chat/completions`、`/responses` 和 `/messages`。
-- 端口、启用状态与独立访问密钥（32–128 位 `A–Z`、`a–z`、`0–9`、`_`、`-`）均持久化在本地 SQLite 数据库中，密钥经 AES-256-GCM 加密保存（主密钥位于 `0600` 权限本地密钥文件 `credential.key`）。
-- 已启用时下次启动应用自动恢复监听；若自动启动因端口占用或凭据不可用失败，卡片直接展示脱敏后的本地化错误提示。
-- 点击「设置」可修改端口或轮换密钥（已有保存密钥时留空即可保留原密钥）；点击「停止」关闭监听并停用自动启动，同时保留已保存的端口与密钥以便随时重开。
+`nsh check` regenerates `.nsh/types/cursor-byok/native.d.ts` from `src/lib.rs`; that file is generated and gitignored. NSH's declarations and guides come from the `nsh` CLI (`0.9.0`); `nsh-core` and `nsh-base` in `Cargo.toml` are pinned to that exact version.

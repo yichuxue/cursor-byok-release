@@ -16,6 +16,7 @@ async function openSettings(options: {
     storage,
   });
   await app.press("nav-settings");
+  await app.press("settings-tab-proxy");
   return app;
 }
 

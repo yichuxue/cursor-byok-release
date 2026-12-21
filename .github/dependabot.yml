@@ -14,45 +14,8 @@ updates:
         patterns: ["*"]
         update-types: [minor, patch]
     open-pull-requests-limit: 3
-  - package-ecosystem: npm
-    directory: /apps/docs
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: Asia/Shanghai
-    commit-message:
-      prefix: chore(deps)
-    groups:
-      patches:
-        patterns: ["*"]
-        update-types: [patch]
-    open-pull-requests-limit: 3
   - package-ecosystem: cargo
     directory: /
-    schedule:
-      interval: weekly
-      day: monday
-      time: "09:00"
-      timezone: Asia/Shanghai
-    commit-message:
-      prefix: chore(deps)
-    groups:
-      # Code generation and runtime crates must be reviewed together.
-      protobuf:
-        patterns: ["prost", "prost-*", "protoc-bin-vendored*"]
-      patches:
-        patterns: ["*"]
-        update-types: [patch]
-        exclude-patterns:
-          - prost
-          - "prost-*"
-          - "protoc-bin-vendored*"
-          - "sqlx*"
-          - json5
-    open-pull-requests-limit: 5
-  - package-ecosystem: cargo
-    directory: /apps/desktop/ext/cursor-byok-native
     schedule:
       interval: weekly
       day: monday
@@ -64,8 +27,9 @@ updates:
       # Keep NSH crate pins aligned with the pinned NSH CLI version.
       - dependency-name: "nsh-*"
     groups:
+      # Code generation and runtime crates must be reviewed together.
       protobuf:
-        patterns: ["prost", "prost-*"]
+        patterns: ["prost", "prost-*", "protoc-bin-vendored*"]
       patches:
         patterns: ["*"]
         update-types: [patch]
@@ -73,4 +37,7 @@ updates:
           - "nsh-*"
           - prost
           - "prost-*"
-    open-pull-requests-limit: 3
+          - "protoc-bin-vendored*"
+          - "sqlx*"
+          - json5
+    open-pull-requests-limit: 5

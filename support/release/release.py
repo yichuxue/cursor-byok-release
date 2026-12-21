@@ -1,11 +1,12 @@
 #!/usr/bin/env python3
 """Builds and publishes NSH desktop releases for the OSS update channel.
 
-Desktop identity and version come from apps/desktop/nsh.json, server library metadata
-comes from server/Cargo.toml, and the OSS update channel + updater public key come from
-support/release/channel.json. Credentials come from OSS_ACCESS_KEY_ID and
-OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repository. Publishing needs
-the oss2 package and signatures are created/checked with the cryptography package.
+Desktop identity and version come from apps/desktop/nsh.json, the desktop crate manifest
+lives at apps/desktop/Cargo.toml (name = "nsh-app-cursor-byok"), and the OSS update
+channel + updater public key come from support/release/channel.json. Credentials come from
+OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repository.
+Publishing needs the oss2 package and signatures are created/checked with the cryptography
+package.
 
 Commands: keycheck, keygen, check-published, build-macos, build-windows, plan, publish.
 """
@@ -39,7 +40,8 @@ from urllib.parse import urlsplit
 ROOT = Path(__file__).resolve().parents[2]
 DESKTOP = ROOT / "apps/desktop"
 DESKTOP_MANIFEST = DESKTOP / "nsh.json"
-SERVER_MANIFEST = ROOT / "server/Cargo.toml"
+DESKTOP_CARGO_MANIFEST = DESKTOP / "Cargo.toml"
+DESKTOP_PACKAGE = "nsh-app-cursor-byok"
 CHANNEL_MANIFEST = Path(__file__).resolve().parent / "channel.json"
 RELEASE_NOTES = ROOT / ".github/release-notes"
 STAGE = ROOT / "target/publish"
@@ -107,9 +109,13 @@ def read_json(path: Path):
     return json.loads(path.read_text(encoding="utf-8"))
 
 
-def server_version(manifest_path: Path | None = None) -> str:
-    """Read and validate [package] name = "cursor-server" and version from server/Cargo.toml."""
-    path = manifest_path or SERVER_MANIFEST
+def desktop_crate_version(
+    manifest_path: Path | None = None,
+    expected_version: str | None = None,
+) -> str:
+    """Read and validate [package] name = "nsh-app-cursor-byok" and version from
+    apps/desktop/Cargo.toml, optionally enforcing parity with apps/desktop/nsh.json."""
+    path = manifest_path or DESKTOP_CARGO_MANIFEST
     text = path.read_text(encoding="utf-8")
     section = ""
     pkg_name = None
@@ -127,13 +133,26 @@ def server_version(manifest_path: Path | None = None) -> str:
         key = key.strip()
         val = val.strip()
         if key == "name":
-            pkg_name = json.loads(val)
+            try:
+                pkg_name = json.loads(val)
+            except ValueError as error:
+                raise ReleaseError(f"invalid [package] name in {path}") from error
         elif key == "version":
-            pkg_version = json.loads(val)
-    if pkg_name != "cursor-server":
-        raise ReleaseError(f'expected [package] name = "cursor-server" in {path}, found {pkg_name!r}')
+            try:
+                pkg_version = json.loads(val)
+            except ValueError as error:
+                raise ReleaseError(f"invalid [package] version in {path}") from error
+    if pkg_name != DESKTOP_PACKAGE:
+        raise ReleaseError(
+            f'expected [package] name = "{DESKTOP_PACKAGE}" in {path}, found {pkg_name!r}'
+        )
     if not isinstance(pkg_version, str) or not VERSION_PATTERN.match(pkg_version):
-        raise ReleaseError(f"server version must be stable SemVer in {path}, found {pkg_version!r}")
+        raise ReleaseError(f"desktop crate version must be stable SemVer in {path}, found {pkg_version!r}")
+    if expected_version is not None and pkg_version != expected_version:
+        raise ReleaseError(
+            f"desktop crate version {pkg_version!r} in {path} does not match "
+            f"apps/desktop/nsh.json version {expected_version!r}"
+        )
     return pkg_version
 
 
@@ -468,10 +487,10 @@ def run(
         raise ReleaseError(f"{title.lower()} failed with exit status {error.returncode}")
 
 
-def check_database_upgrades() -> None:
+def check_calls_store() -> None:
     run(
-        "Testing SQLite upgrades",
-        ["cargo", "test", "--locked", "--package", "cursor-server", "--lib", "store::migrations::"],
+        "Testing SQLite call store",
+        ["cargo", "test", "--locked", "-p", DESKTOP_PACKAGE, "--lib", "--", "calls::"],
         exclude_env_prefixes=("TAURI_SIGNING_", "APPLE_", "OSS_", "UPDATER_"),
     )
 
@@ -692,10 +711,10 @@ def build_macos(
     dmg_arch = {"aarch64": "arm64", "x86_64": "x64"}.get(target.partition("-")[0])
     if nsh_arch is None or dmg_arch is None:
         raise ReleaseError(f"unsupported macOS target {target!r}")
-    check_database_upgrades()
-    server_version()
+    check_calls_store()
     meta = read_desktop_metadata()
-    version = app_version()
+    version = meta["version"]
+    desktop_crate_version(expected_version=version)
     product_name = meta.get("product_name", "Cursor BYOK")
 
     with apple_signing() as signing:
@@ -716,7 +735,7 @@ def build_macos(
             f"Packaging NSH desktop app ({target})",
             [
                 "nsh", "package", "--target", "macos", "--arch", nsh_arch,
-                "--icon", "icons/linux-512x512.png", "--out", str(bundle_dir),
+                "--icon", "assets/icon.png", "--out", str(bundle_dir),
             ],
             DESKTOP,
             signing,
@@ -803,17 +822,13 @@ def build_windows_nsis_installer(exe: Path, out_setup: Path, meta: dict) -> None
     uninstall_dirs: set[str] = set()
     current_out: str | None = None
     for rel, src in bundle_entries:
-        if rel in WINDOWS_PAYLOAD[1:]:
-            rel_dest = f"licenses/{rel}"
-        else:
-            rel_dest = rel
-        parent_rel = Path(rel_dest).parent.as_posix()
+        parent_rel = Path(rel).parent.as_posix()
         win_parent = parent_rel.replace("/", "\\")
         target_dir = "$INSTDIR" if parent_rel == "." else f"$INSTDIR\\{win_parent}"
         if target_dir != current_out:
             install_lines.append(f'  SetOutPath "{target_dir}"')
             current_out = target_dir
-        dest_name = Path(rel_dest).name
+        dest_name = Path(rel).name
         install_lines.append(f'  File "/oname={dest_name}" "{src}"')
         uninstall_files.append(f'  Delete "{target_dir}\\{dest_name}"')
         if parent_rel != ".":
@@ -868,7 +883,7 @@ Section "Install"
 {install_block}
 
   WriteRegStr HKCU "${{INSTALL_REG_KEY}}" "" "$INSTDIR"
-  WriteUninstaller "$INSTDIR\\uninstall.exe"
+  WriteUninstaller "$INSTDIR\\unins000.exe"
 
   CreateShortCut "$SMPROGRAMS\\${{PRODUCT_NAME}}.lnk" "$INSTDIR\\${{MAIN_EXE}}" "" "$INSTDIR\\${{MAIN_EXE}}" 0
   CreateShortCut "$DESKTOP\\${{PRODUCT_NAME}}.lnk" "$INSTDIR\\${{MAIN_EXE}}" "" "$INSTDIR\\${{MAIN_EXE}}" 0
@@ -878,7 +893,7 @@ Section "Install"
   WriteRegStr HKCU "${{UNINST_KEY}}" "Publisher" "${{PRODUCT_NAME}}"
   WriteRegStr HKCU "${{UNINST_KEY}}" "DisplayIcon" "$INSTDIR\\${{MAIN_EXE}}"
   WriteRegStr HKCU "${{UNINST_KEY}}" "InstallLocation" "$INSTDIR"
-  WriteRegStr HKCU "${{UNINST_KEY}}" "UninstallString" "$\\"$INSTDIR\\uninstall.exe$\\""
+  WriteRegStr HKCU "${{UNINST_KEY}}" "UninstallString" "$\\"$INSTDIR\\unins000.exe$\\""
   WriteRegDWORD HKCU "${{UNINST_KEY}}" "NoModify" 1
   WriteRegDWORD HKCU "${{UNINST_KEY}}" "NoRepair" 1
 SectionEnd
@@ -888,7 +903,7 @@ Section "Uninstall"
   Delete "$SMPROGRAMS\\${{PRODUCT_NAME}}.lnk"
   Delete "$DESKTOP\\${{PRODUCT_NAME}}.lnk"
 {uninstall_block}
-  Delete "$INSTDIR\\uninstall.exe"
+  Delete "$INSTDIR\\unins000.exe"
   RMDir "$INSTDIR"
   DeleteRegKey HKCU "${{UNINST_KEY}}"
   DeleteRegKey HKCU "${{INSTALL_REG_KEY}}"
@@ -926,17 +941,21 @@ def build_windows(
     exe: Path,
     setup: Path | None = None,
     stage: Path | None = None,
+    *,
+    installer: bool = True,
 ) -> None:
     """Package a Windows NSH bundle into an nsh-updater-compatible zip (with a single
-    top-level folder) and optional NSIS setup.exe installer."""
+    top-level folder) and NSIS setup.exe installer (unless disabled)."""
     stage = stage or STAGE
     for option, path in (("--exe", exe), ("--setup", setup)):
         if path is not None and not path.is_file():
             raise ReleaseError(f"{option}: no such file: {path}")
-    check_database_upgrades()
-    server_version()
+    if not installer and setup is not None:
+        raise ReleaseError("--no-installer cannot be combined with --setup")
+    check_calls_store()
     meta = read_desktop_metadata()
     version = meta["version"]
+    desktop_crate_version(expected_version=version)
     product_name = meta.get("product_name", "Cursor BYOK")
     out = stage / version
     out.mkdir(parents=True, exist_ok=True)
@@ -955,7 +974,7 @@ def build_windows(
     if setup is not None:
         shutil.copyfile(setup, setup_out)
         print(f"staged {setup_out.name}")
-    elif shutil.which("makensis") and (DESKTOP / "icons/icon.ico").is_file():
+    elif installer:
         build_windows_nsis_installer(exe, setup_out, meta)
         print(f"staged {setup_out.name}")
 
@@ -1012,6 +1031,7 @@ def write_manifests(
     stage = stage or STAGE
     meta = read_desktop_metadata()
     version = version or meta["version"]
+    desktop_crate_version(expected_version=version)
     base_url = base_url if base_url is not None else load_channel().base_url
     public_key = public_key or updater_public_key()
     directory = stage / version
@@ -1228,10 +1248,11 @@ def publish(
     key: Path = DEFAULT_KEY,
 ) -> None:
     """Sign latest.json, upload a staged release, and verify public readability."""
-    check_database_upgrades()
+    check_calls_store()
     stage = stage or STAGE
     channel = channel or load_channel()
     version = app_version()
+    desktop_crate_version(expected_version=version)
     pubkey = updater_public_key()
     write_manifests(stage, channel.base_url, pubkey, version, key=key)
     uploads = plan_uploads(stage, version, channel.base_url)
@@ -1333,7 +1354,12 @@ def main(argv=None) -> int:
         "build-windows", help="package a Windows executable and stage it"
     )
     windows.add_argument("--exe", type=Path, required=True, help="cursor-byok-desktop.exe built on Windows")
-    windows.add_argument("--setup", type=Path, help="the NSIS setup.exe built on Windows")
+    windows.add_argument("--setup", type=Path, help="pre-built NSIS setup.exe to stage instead of running makensis")
+    windows.add_argument(
+        "--no-installer",
+        action="store_true",
+        help="skip the NSIS setup.exe installer, which needs makensis",
+    )
 
     plan = commands.add_parser("plan", help="show what publish would upload, without touching OSS")
     plan.add_argument("--dir", type=Path, default=STAGE)
@@ -1363,7 +1389,11 @@ def main(argv=None) -> int:
         elif args.command == "build-macos":
             build_macos(args.target, None if args.no_installer else MACOS_INSTALLER)
         elif args.command == "build-windows":
-            build_windows(args.exe.expanduser(), args.setup and args.setup.expanduser())
+            build_windows(
+                args.exe.expanduser(),
+                args.setup and args.setup.expanduser(),
+                installer=not args.no_installer,
+            )
         elif args.command == "plan":
             channel = load_channel()
             write_manifests(args.dir, channel.base_url, updater_public_key())

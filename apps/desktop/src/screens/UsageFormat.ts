@@ -1,4 +1,4 @@
-import type { Usage, UsageDay } from "cursor-byok/native";
+import type { Usage, UsageDay } from "../shell/GatewayTypes";
 import { t } from "nsh/i18n";
 
 const units = [

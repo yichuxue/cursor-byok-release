@@ -1,0 +1,6 @@
+.nsh/
+# Also a symlink to the shared mbx build cache: `target/` alone misses it.
+target
+.DS_Store
+# prost output published by build.rs into src/protocol/.generated/
+src/protocol/.generated/

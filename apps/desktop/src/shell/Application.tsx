@@ -1,23 +1,16 @@
-import type { Gateway } from "cursor-byok/native";
 import { appInfo, cleanup, effect, mount, platform, signal } from "nsh";
 import { Application, Tray, Window } from "nsh/desktop";
 import { t } from "nsh/i18n";
 import appIcon from "../../icons/32x32.png";
-import trayIcon from "../../icons/tray-macos.png";
+import trayIcon from "../../icons/tray-macos.svg";
 import manifest from "../../nsh.json";
 import { finishPreferenceWrites, restorePreferences } from "../screens/Settings";
 import { isInstalledBuild } from "./Build";
 import { createDesktopState, Desktop } from "./Desktop";
+import type { DesktopGateway } from "./GatewayTypes";
 import type { UpdaterDriver } from "./Updater";
 
-export type DesktopGateway = Pick<Gateway,
-  "start" | "snapshot" | "onChange" | "shutdown" | "initializeCa" | "setCursorEnabled" |
-  "remoteSshHosts" | "configureRemoteSsh" | "removeRemoteSsh" |
-  "configureExternalApi" | "setDefaultContextWindow" |
-  "callPage" | "callAttempts" | "exportCalls" | "cancelExport" | "overview" | "cancelOverview" |
-  "globalPricing" | "setGlobalPricing" |
-  "channelApiKey" | "discoverChannel" | "saveChannel" | "deleteChannel" | "deleteModel" | "modelPricing" | "setModelPricing" |
-  "modelLimits" | "setModelLimits" | "setDefault" | "testModel" | "cancelTest">;
+export type { DesktopGateway } from "./GatewayTypes";
 
 function App(gateway: DesktopGateway, background: boolean, updaterDriver?: UpdaterDriver) {
   const shown = signal(!background);
@@ -96,6 +89,6 @@ export async function startDesktop(gateway: DesktopGateway, updaterDriver?: Upda
   } finally {
     stopReopen();
     stopSecondInstance();
-    stopQuit();
+    if (!quitting) stopQuit();
   }
 }

@@ -1,4 +1,4 @@
-import type { Usage } from "cursor-byok/native";
+import type { Usage } from "../shell/GatewayTypes";
 import { computed, fontScale, locale, signal, Text, token, View } from "nsh";
 import { Area, Cell, Dot, Grid, Plot, PlotAxis } from "nsh/base/plot";
 import { t } from "nsh/i18n";

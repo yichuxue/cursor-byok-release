@@ -2,7 +2,7 @@ import assert from "node:assert/strict";
 
 const requiredName = "Cursor BYOK";
 const requiredId = "dev.cursorbyok.desktop";
-const nativeDependencyPath = "ext/cursor-byok-native";
+const requiredCrateName = "nsh-app-cursor-byok";
 
 export function checkDesktopIdentity(nsh) {
   assert.ok(nsh !== null && typeof nsh === "object" && !Array.isArray(nsh), "apps/desktop/nsh.json must be a JSON object");
@@ -13,8 +13,8 @@ export function checkDesktopIdentity(nsh) {
   assert.ok(Number.isSafeInteger(nsh.build) && nsh.build > 0,
     "apps/desktop/nsh.json build must be a positive safe integer");
   assert.ok(nsh.singleInstance === true, "apps/desktop/nsh.json singleInstance must be true");
-  assert.ok(nsh.dependencies?.["cursor-byok-native"]?.path === nativeDependencyPath,
-    `apps/desktop/nsh.json must declare cursor-byok-native at "${nativeDependencyPath}"`);
+  assert.ok(nsh.rust === ".", 'apps/desktop/nsh.json must declare rust as "."');
+  assert.ok(typeof nsh.icon === "string" && nsh.icon.length > 0, "apps/desktop/nsh.json must declare icon");
 }
 
 function readTomlSection(toml, file, targetSection, allowedKeys) {
@@ -43,28 +43,23 @@ function readTomlSection(toml, file, targetSection, allowedKeys) {
   return fields;
 }
 
-export function checkServerAndNativeManifests(serverToml, nativeToml) {
-  const serverPkg = readTomlSection(serverToml, "server/Cargo.toml", "[package]", ["name", "version"]);
-  assert.equal(serverPkg.get("name"), '"cursor-server"', 'server/Cargo.toml [package] name must be "cursor-server"');
-  assert.match(serverPkg.get("version") ?? "", /^"\d+\.\d+\.\d+"$/, "server/Cargo.toml [package] version must be stable SemVer");
+export function checkDesktopCrateManifest(desktopToml, expectedVersion) {
+  const file = "apps/desktop/Cargo.toml";
+  const pkg = readTomlSection(desktopToml, file, "[package]", ["name", "version"]);
+  assert.equal(pkg.get("name"), `"${requiredCrateName}"`, `${file} [package] name must be "${requiredCrateName}"`);
+  const versionRaw = pkg.get("version") ?? "";
+  assert.match(versionRaw, /^"\d+\.\d+\.\d+"$/, `${file} [package] version must be stable SemVer`);
+  const version = versionRaw.slice(1, -1);
+  if (expectedVersion !== undefined) {
+    assert.equal(version, expectedVersion, `${file} [package] version must match apps/desktop/nsh.json (${expectedVersion})`);
+  }
 
-  const serverLib = readTomlSection(serverToml, "server/Cargo.toml", "[lib]", ["name"]);
-  assert.equal(serverLib.get("name"), '"cursor_server"', 'server/Cargo.toml [lib] name must be "cursor_server"');
+  const deps = readTomlSection(desktopToml, file, "[dependencies]", ["nsh-core", "nsh-base"]);
+  const nshCoreRaw = deps.get("nsh-core") ?? "";
+  const nshCoreMatch = nshCoreRaw.match(/^"=(\d+\.\d+\.\d+)"$/);
+  assert.ok(nshCoreMatch, `${file} must pin nsh-core to an exact version`);
+  const nshVersion = nshCoreMatch[1];
+  assert.equal(deps.get("nsh-base"), `"=${nshVersion}"`, `${file} must pin nsh-base to match nsh-core (${nshVersion})`);
 
-  const nativePkg = readTomlSection(nativeToml, "apps/desktop/ext/cursor-byok-native/Cargo.toml", "[package]", ["name", "version"]);
-  assert.equal(nativePkg.get("name"), '"cursor-byok-native"',
-    'apps/desktop/ext/cursor-byok-native/Cargo.toml [package] name must be "cursor-byok-native"');
-  assert.match(nativePkg.get("version") ?? "", /^"\d+\.\d+\.\d+"$/,
-    "apps/desktop/ext/cursor-byok-native/Cargo.toml [package] version must be stable SemVer");
-
-  const nativeDeps = readTomlSection(
-    nativeToml,
-    "apps/desktop/ext/cursor-byok-native/Cargo.toml",
-    "[dependencies]",
-    ["cursor-server", "nsh-core"],
-  );
-  assert.match(nativeDeps.get("cursor-server") ?? "", /path\s*=\s*"\.\.\/\.\.\/\.\.\/\.\.\/server"/,
-    "apps/desktop/ext/cursor-byok-native/Cargo.toml must depend on ../../../../server");
-  assert.match(nativeDeps.get("nsh-core") ?? "", /^"=\d+\.\d+\.\d+"$/,
-    "apps/desktop/ext/cursor-byok-native/Cargo.toml must pin nsh-core to an exact version");
+  return { version, nshVersion };
 }

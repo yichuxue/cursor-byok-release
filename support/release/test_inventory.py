@@ -15,9 +15,9 @@ class InventoryTests(unittest.TestCase):
         directory = tempfile.TemporaryDirectory(prefix="inventory (fixture) ")
         self.addCleanup(directory.cleanup)
         self.root = Path(directory.name).resolve()
-        self.manifest = self.root / "server/Cargo.toml"
+        self.manifest = self.root / "apps/desktop/Cargo.toml"
         self.target = "aarch64-apple-darwin"
-        self.header = f"cursor-server v0.1.0 ({self.manifest.parent})\t\n"
+        self.header = f"nsh-app-cursor-byok v3.0.0 ({self.manifest.parent})\t\n"
         runner = mock.patch.object(inventory.subprocess, "run")
         self.run_command = runner.start()
         self.addCleanup(runner.stop)
@@ -26,14 +26,14 @@ class InventoryTests(unittest.TestCase):
         self.run_command.return_value = subprocess.CompletedProcess(
             "cargo", 0, stdout=rows.encode("utf-8"),
         )
-        return inventory.dependencies(self.root, self.manifest, "cursor-server", self.target)
+        return inventory.dependencies(self.root, self.manifest, "nsh-app-cursor-byok", self.target)
 
     def test_frozen_default_features_for_one_target_including_build_but_not_dev(self):
         self.collect(self.header)
         self.run_command.assert_called_once_with(
             [
                 "cargo", "tree", "--frozen", "--color", "never", "--manifest-path",
-                str(self.manifest), "--target", self.target, "--package", "cursor-server",
+                str(self.manifest), "--target", self.target, "--package", "nsh-app-cursor-byok",
                 "--prefix", "none", "--edges", "normal,build", "--format", "{p}\t{l}",
             ],
             cwd=self.root, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
@@ -54,7 +54,7 @@ class InventoryTests(unittest.TestCase):
         self.assertEqual(first, self.collect(self.header + "".join(reversed(rows))))
         self.assertEqual(first, [
             dict(name="absent", version="0.2.0", source="crates.io", license=None),
-            dict(name="cursor-server", version="0.1.0", source="workspace", license=None),
+            dict(name="nsh-app-cursor-byok", version="3.0.0", source="workspace", license=None),
             dict(name="serde_derive", version="1.0.0", source="crates.io", license=expression),
             dict(name="versioned", version="1.0.0", source="crates.io",
                  license="Apache-2.0 WITH LLVM-exception"),
@@ -63,22 +63,20 @@ class InventoryTests(unittest.TestCase):
         ])
         self.assertNotIn(str(self.root), json.dumps(first))
 
-    def test_native_extension_and_server_roots_use_exact_project_directories(self):
-        native_path = self.root / "apps/desktop/ext/cursor-byok-native"
-        rows = f"cursor-byok-native v0.1.0 ({native_path})\t\n" + self.header
+    def test_desktop_crate_accepts_both_crate_and_workspace_manifests(self):
         self.run_command.return_value = subprocess.CompletedProcess(
-            "cargo", 0, stdout=rows.encode("utf-8"),
+            "cargo", 0, stdout=self.header.encode("utf-8"),
         )
-        records = inventory.dependencies(
-            self.root, native_path / "Cargo.toml", "cursor-byok-native", self.target,
+        crate_records = inventory.dependencies(
+            self.root, self.manifest, "nsh-app-cursor-byok", self.target,
         )
-        self.assertEqual([record["source"] for record in records], ["workspace", "workspace"])
+        self.assertEqual([record["source"] for record in crate_records], ["workspace"])
 
         self.run_command.return_value = subprocess.CompletedProcess(
             "cargo", 0, stdout=self.header.encode("utf-8"),
         )
         root_records = inventory.dependencies(
-            self.root, self.root / "Cargo.toml", "cursor-server", self.target,
+            self.root, self.root / "Cargo.toml", "nsh-app-cursor-byok", self.target,
         )
         self.assertEqual([record["source"] for record in root_records], ["workspace"])
 
@@ -86,12 +84,12 @@ class InventoryTests(unittest.TestCase):
         for invalid in [
             "private v1.2.3 (https://private.invalid/repository#1234)\tMIT",
             "private v1.2.3 (registry `private`)\tMIT",
-            f"private v1.2.3 ({self.root}/server)\tMIT",
-            f"cursor-server v1.2.3 ({self.root}/private)\tMIT",
-            f"cursor-byok-desktop v2.0.3 ({self.root}/apps/desktop)\t",
-            f"semble-core v0.1.0 ({self.root}/crates/semble-core)\t",
-            f"semble-benchmark v0.1.0 ({self.root}/support/benchmarks/semble)\t",
-            "cursor-byok-native v0.1.0\tMIT",
+            f"private v1.2.3 ({self.root}/apps/desktop)\tMIT",
+            f"nsh-app-cursor-byok v1.2.3 ({self.root}/private)\tMIT",
+            f"cursor-server v0.1.0 ({self.root}/server)\t",
+            f"cursor-byok-native v0.1.0 ({self.root}/apps/desktop/ext/cursor-byok-native)\t",
+            f"cursor-capture v0.1.0 ({self.root}/crates/cursor-capture)\t",
+            "nsh-app-cursor-byok v3.0.0\tMIT",
             "private v1.2.3\thttps://private.invalid/license",
             "private v1.2.3\t/private/path",
             "private v1.2.3\tC:\\private\\license",
@@ -105,20 +103,20 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn(str(self.root), str(error.exception))
 
     def test_empty_or_wrong_tree_rejected(self):
-        for rows in ["", "wrong v0.1.0\tMIT\n", "cursor-server v0.1.0\t"]:
+        for rows in ["", "wrong v0.1.0\tMIT\n", "nsh-app-cursor-byok v3.0.0\t"]:
             with self.assertRaises(ValueError):
                 self.collect(rows)
 
     def test_invalid_invocation_never_starts_cargo(self):
         for manifest, package, target in [
-            (Path("server/Cargo.toml"), "cursor-server", self.target),
-            (self.root / "outside/Cargo.toml", "cursor-server", self.target),
-            (self.root / "Cargo.toml", "cursor-byok-native", self.target),
-            (self.manifest, "cursor-server", "all"),
-            (self.manifest, "cursor-server", "--all-features"),
-            (self.manifest, "cursor-server", "/private/target.json"),
-            (self.manifest, "cursor-byok-desktop", self.target),
-            (self.manifest, "semble-core", self.target),
+            (Path("apps/desktop/Cargo.toml"), "nsh-app-cursor-byok", self.target),
+            (self.root / "outside/Cargo.toml", "nsh-app-cursor-byok", self.target),
+            (self.root / "server/Cargo.toml", "cursor-server", self.target),
+            (self.manifest, "nsh-app-cursor-byok", "all"),
+            (self.manifest, "nsh-app-cursor-byok", "--all-features"),
+            (self.manifest, "nsh-app-cursor-byok", "/private/target.json"),
+            (self.manifest, "cursor-server", self.target),
+            (self.manifest, "cursor-byok-native", self.target),
             (self.manifest, "unknown", self.target),
         ]:
             with self.assertRaises(ValueError):
@@ -137,7 +135,7 @@ class InventoryTests(unittest.TestCase):
             output = io.StringIO()
             with contextlib.redirect_stdout(output), contextlib.redirect_stderr(output):
                 with self.assertRaises(ValueError) as error:
-                    inventory.dependencies(self.root, self.manifest, "cursor-server", self.target)
+                    inventory.dependencies(self.root, self.manifest, "nsh-app-cursor-byok", self.target)
             self.assertEqual(output.getvalue(), "")
             self.assertNotIn(private, str(error.exception))
             self.assertNotIn(str(self.root), str(error.exception))

@@ -12,10 +12,6 @@ logs.zip
 node_modules
 *.tsbuildinfo
 /target/
-/server/target/
-/server/*.db
-/server/*.db-shm
-/server/*.db-wal
 *.db.backups/
 *.db.lock
 .cursor-local-assistant
@@ -31,4 +27,5 @@ proto/extensions-cursor-app/
 /apps/desktop/.impeccable/
 /apps/desktop/**/.nsh/
 /apps/desktop/target/
-/apps/desktop/ext/cursor-byok-native/target/
+protocols/.*.tmp.*
+apps/desktop/src/protocol/.generated/

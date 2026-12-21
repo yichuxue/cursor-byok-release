@@ -4,8 +4,7 @@ from pathlib import Path
 
 
 WORKSPACE = {
-    "cursor-byok-native": "apps/desktop/ext/cursor-byok-native",
-    "cursor-server": "server",
+    "nsh-app-cursor-byok": "apps/desktop",
 }
 PACKAGE = re.compile(
     r"([A-Za-z0-9_-]+) v([0-9]+\.[0-9]+\.[0-9]+(?:-[A-Za-z0-9.-]+)?(?:\+[A-Za-z0-9.-]+)?)"
@@ -39,9 +38,7 @@ def dependencies(root: Path, manifest: Path, package: str, target: str) -> list[
         if not manifest.is_absolute() or package not in WORKSPACE:
             raise ValueError
         manifest = manifest.resolve()
-        allowed = {root / WORKSPACE[package] / "Cargo.toml"}
-        if package != "cursor-byok-native":
-            allowed.add(root / "Cargo.toml")
+        allowed = {root / WORKSPACE[package] / "Cargo.toml", root / "Cargo.toml"}
         if manifest not in allowed or not re.fullmatch(r"[a-z0-9_]+(?:-[a-z0-9_]+)+", target):
             raise ValueError
     except (OSError, RuntimeError, TypeError, ValueError):

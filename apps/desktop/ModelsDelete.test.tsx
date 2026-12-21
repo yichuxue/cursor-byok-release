@@ -54,7 +54,7 @@ test("deleting a channel removes the channel and all its models with confirmatio
   expect(app.texts().join(" ")).toContain("已删除渠道");
 });
 
-test("failed channel deletion shows error toast and keeps channel intact", async () => {
+test("failed channel deletion shows error toast inside the dialog and keeps channel intact", async () => {
   const app = await openModels({
     locale: "en-US",
     storage: { "fixture.deleteChannelError": "channel stale" },
@@ -62,6 +62,9 @@ test("failed channel deletion shows error toast and keeps channel intact", async
 
   await app.press("channels-delete-south");
   await app.press("models-delete-confirm");
+  expect(app.shows("models-delete-dialog")).toBe(true);
+  expect(app.shows("models-delete-dialog >> channel-delete-error")).toBe(true);
+  expect(app.layout("models-delete-dialog >> channel-delete-error")).toMatchObject({ hidden: false, clipped: false });
   expect(app.shows("channels-row-south")).toBe(true);
   expect(app.texts().join(" ")).toContain("Channel changed");
 });

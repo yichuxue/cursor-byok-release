@@ -1,4 +1,4 @@
-import type { ChannelRow, Gateway, ModelRow, ModelTestReceipt } from "cursor-byok/native";
+import type { ChannelRow, DesktopGateway, ModelRow, ModelTestReceipt } from "../shell/GatewayTypes";
 import { cleanup, computed, Image, Scroll, signal, Text, token, View, type InputRef } from "nsh";
 import { Button, Dialog, Input, Table, TableBody, TableCell, TableHead, TableHeader, TableRow, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -15,6 +15,7 @@ import settingsIcon from "../../assets/mdi/settings.svg";
 import rightIcon from "../../assets/mdi/chevron-right.svg";
 import trashIcon from "../../assets/mdi/trash.svg";
 import type { CredentialIssue } from "../ui/GatewayError";
+import { ToastViewport } from "../ui/Toast";
 import { modelSetup } from "./ChannelAccess";
 import { ChannelForm, type SaveChannel } from "./ChannelForm";
 import type { LimitsActions } from "./ModelLimitsForm";
@@ -28,6 +29,7 @@ export type ModelTestOutcome = {
   durationMs?: number;
   receipt?: ModelTestReceipt;
   issue?: CredentialIssue;
+  detail?: string;
 };
 
 export interface ModelTesting {
@@ -236,8 +238,9 @@ function TestBadge(props: { id: string; outcome: ModelTestOutcome; onDetails: (r
   };
   const textTone = () => props.outcome.status === "ok" ? "text-primary"
     : props.outcome.status === "failed" ? "text-destructive" : "text-muted-foreground";
+  const detail = () => props.outcome.detail?.trim() || props.outcome.receipt?.detail?.trim() || undefined;
   const issue = () => props.outcome.status === "failed"
-    ? (props.outcome.issue ? t(props.outcome.issue) : props.outcome.receipt?.detail ?? undefined)
+    ? (props.outcome.issue ? t(props.outcome.issue) : detail())
     : undefined;
   const receipt = () => props.outcome.receipt;
   return (
@@ -325,6 +328,10 @@ function ChannelTable(props: {
               const serviceHost = () => channel() ? host(channel()!) : "—";
               const brand = () => channel()?.protocol === "anthropic" ? claudeIcon
                 : channel() && channel()!.protocol !== "gemini" ? openAiIcon : providerIcon;
+              const multiKeys = () => {
+                const keys = channel()?.keys;
+                return keys && keys.length > 1 ? keys : undefined;
+              };
               return (
                 <TableBody testID={`channels-group-${group().id}`}>
                   <TableRow testID={`channels-row-${group().id}`} class="h-[46px] items-center border-b border-border bg-muted/35 hover:bg-muted/60">
@@ -353,6 +360,36 @@ function ChannelTable(props: {
                       <Text class="shrink-0 rounded-full border border-border bg-background/80 px-1.5 py-0.5 text-[11px] tabular-nums text-muted-foreground">
                         {group().models.length}
                       </Text>
+                      <If when={multiKeys()}>
+                        {keys => {
+                          const total = () => keys().length;
+                          const enabled = () => keys().filter(key => key.enabled).length;
+                          const label = () => enabled() === total()
+                            ? t("channels.keysBadge", { count: String(total()) })
+                            : t("channels.keysBadgePartial", { enabled: String(enabled()), total: String(total()) });
+                          return (
+                            <Text
+                              testID={`channels-keys-${group().id}`}
+                              tooltip={
+                                <Tooltip class="max-w-[260px] rounded-md border border-border bg-card px-2 py-1 shadow-sm">
+                                  <Text class="text-xs text-foreground">
+                                    {enabled() > 0
+                                      ? t("channels.keysBadgeHint", { enabled: String(enabled()) })
+                                      : t("channels.noKey")}
+                                  </Text>
+                                </Tooltip>
+                              }
+                              class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[11px] font-medium tabular-nums ${
+                                enabled() > 0
+                                  ? "border-primary/25 bg-accent text-primary"
+                                  : "border-destructive/30 bg-destructive/10 text-destructive"
+                              }`}
+                            >
+                              {label()}
+                            </Text>
+                          );
+                        }}
+                      </If>
                     </TableCell>
                     <TableCell class={`${cols.host} min-w-0`}>
                       <Text class="truncate font-mono text-xs text-muted-foreground">{serviceHost()}</Text>
@@ -625,6 +662,7 @@ function DeleteConfirmDialog(props: {
           <Text class="text-[13px] font-medium text-white">{action()}</Text>
         </Button>
       </View>
+      <ToastViewport inDialog />
     </Dialog>
   );
 }
@@ -638,8 +676,8 @@ export function Models(props: {
   testing: ModelTesting;
   pricing: PricingActions;
   limits: LimitsActions;
-  channelApiKey: Gateway["channelApiKey"];
-  discoverChannel: Gateway["discoverChannel"];
+  channelApiKeys: DesktopGateway["channelApiKeys"];
+  discoverChannel: DesktopGateway["discoverChannel"];
   saveChannel: SaveChannel;
   deleteChannel: (id: string, revision: string) => Promise<boolean>;
   deleteModel: (id: string, revision?: string) => Promise<boolean>;
@@ -758,7 +796,7 @@ export function Models(props: {
         )}
       </If>
       <If when={editing() !== null}>
-        <ChannelForm channel={activeChannel()} loadApiKey={props.channelApiKey} discover={props.discoverChannel} save={props.saveChannel} close={saved => {
+        <ChannelForm channel={activeChannel()} loadApiKeys={props.channelApiKeys} discover={props.discoverChannel} save={props.saveChannel} close={saved => {
           if (saved) {
             search.set("");
             if (editing()) collapsed.update(previous => {

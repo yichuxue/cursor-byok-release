@@ -346,7 +346,7 @@ test("global default context presets update fallback badges, keep custom limits,
 
   // Exercise all five presets and verify beta updates while alpha keeps its 128K override.
   await app.press("nav-settings");
-  await revealSetting(app, "default-context-panel");
+  await app.press("settings-tab-models");
   expect(app.accessibility("settings-context-200k")?.checked).toBe("true");
   for (const [preset, badge] of [
     ["356k", "356K"],
@@ -357,7 +357,7 @@ test("global default context presets update fallback badges, keep custom limits,
   ] as const) {
     if (app.accessibility("nav-settings")?.selected !== true) {
       await app.press("nav-settings");
-      await revealSetting(app, "default-context-panel");
+      await app.press("settings-tab-models");
     }
     await app.press(`settings-context-${preset}`);
     expect(app.accessibility(`settings-context-${preset}`)?.checked).toBe("true");
@@ -373,7 +373,7 @@ test("global default context presets update fallback badges, keep custom limits,
     storage: { "fixture.defaultContextFailure": "yes" },
   });
   await failed.press("nav-settings");
-  await revealSetting(failed, "default-context-panel");
+  await failed.press("settings-tab-models");
   expect(failed.accessibility("settings-context-200k")?.checked).toBe("true");
   await failed.press("settings-context-1m");
   expect(failed.shows("desktop-error")).toBe(true);
@@ -391,9 +391,10 @@ test("model settings preserves unsaved drafts across tabs and locks pricing when
   await app.type("limits-output", "4096");
   await app.press("model-settings-tab-pricing");
   expect(app.accessibility("model-settings-tab-pricing")?.checked).toBe("true");
-  expect(app.shows("pricing-inherit")).toBe(true);
+  expect(app.shows("pricing-inherit")).toBe(false);
+  expect(app.accessibility("pricing-unknown")?.checked).toBe("true");
   await app.press("pricing-custom");
-  await app.type("pricing-input", ".5");
+  await app.type("pricing-input", "3.5");
   expect(app.value("pricing-input")).toBe("3.5");
   await app.press("model-settings-tab-limits");
   expect(app.accessibility("model-settings-tab-limits")?.checked).toBe("true");
@@ -427,7 +428,7 @@ test("model settings preserves unsaved drafts across tabs and locks pricing when
   await stale.press("model-settings-tab-pricing");
   expect(stale.shows("pricing-stale")).toBe(true);
   expect(stale.enabled("pricing-save")).toBe(false);
-  for (const field of ["input", "output", "cacheRead", "cacheWrite", "inherit", "unknown", "custom"]) {
+  for (const field of ["input", "output", "cacheRead", "cacheWrite", "unknown", "custom"]) {
     expect(stale.enabled(`pricing-${field}`)).toBe(false);
   }
   await stale.press("model-settings-close");
@@ -514,4 +515,17 @@ test("failed batch stop rolls back without skipping queued models, single tests 
   expect(cred.shows("toast-desktop-error")).toBe(false);
   expect(cred.shows("model-test-details-issue")).toBe(true);
   expect(cred.texts().filter(text => text.includes("Credentials unavailable"))).toHaveLength(1);
+});
+
+test("first-use hint stays visible during batch testing so the table does not jump vertically", async () => {
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "zh-CN", clock: {},
+    storage: { "fixture.history": "0", "fixture.slow": "yes" },
+  });
+  await app.press("nav-models");
+  expect(app.shows("setup-choose")).toBe(true);
+  const tableBefore = app.layout("channels-table")!.y;
+  await app.press("models-batch-test");
+  expect(app.shows("setup-choose")).toBe(true);
+  expect(app.layout("channels-table")!.y).toBe(tableBefore);
 });

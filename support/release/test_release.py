@@ -102,8 +102,9 @@ def nsh_manifest_json(version: str = "1.2.3", build: int = 1) -> str:
         "id": "dev.cursorbyok.desktop",
         "version": version,
         "build": build,
+        "icon": "assets/icon.png",
         "singleInstance": True,
-        "dependencies": {"cursor-byok-native": {"path": "ext/cursor-byok-native"}},
+        "rust": ".",
     }, indent=2) + "\n"
 
 
@@ -115,13 +116,15 @@ def channel_json(endpoints: list[str], public_key: str = "configured-key") -> st
     }, indent=2) + "\n"
 
 
-def server_toml(version: str = "0.1.0") -> str:
+def desktop_cargo_toml(version: str = "1.2.3") -> str:
     return (
         "[package]\n"
-        'name = "cursor-server"\n'
-        f"version = {json.dumps(version)}\n\n"
-        "[lib]\n"
-        'name = "cursor_server"\n'
+        'name = "nsh-app-cursor-byok"\n'
+        f"version = {json.dumps(version)}\n"
+        'edition = "2024"\n\n'
+        "[dependencies]\n"
+        'nsh-core = "=0.9.0"\n'
+        'nsh-base = "=0.9.0"\n'
     )
 
 
@@ -225,7 +228,7 @@ class ReleaseTestCase(unittest.TestCase):
         write(self.root / "THIRD-PARTY-LICENSES.md", "MIT License")
         write(self.root / "apps/desktop/icons/icon.icns", "icns")
         self.manifest = write(self.root / "apps/desktop/nsh.json", nsh_manifest_json("1.2.3"))
-        self.server_manifest = write(self.root / "server/Cargo.toml", server_toml("0.1.0"))
+        self.desktop_cargo_manifest = write(self.root / "apps/desktop/Cargo.toml", desktop_cargo_toml("1.2.3"))
         self.channel_manifest = write(
             self.root / "support/release/channel.json",
             channel_json([f"{BASE_URL}/latest.json"], self.public_key),
@@ -239,12 +242,12 @@ class ReleaseTestCase(unittest.TestCase):
             for name, replacement in (
                 ("DESKTOP", self.root / "apps/desktop"),
                 ("DESKTOP_MANIFEST", self.manifest),
-                ("SERVER_MANIFEST", self.server_manifest),
+                ("DESKTOP_CARGO_MANIFEST", self.desktop_cargo_manifest),
                 ("CHANNEL_MANIFEST", self.channel_manifest),
                 ("RELEASE_NOTES", self.root / "notes"),
                 ("ROOT", self.root),
                 ("SIGNING_DIR", self.root / "signing"),
-                ("check_database_upgrades", mock.Mock()),
+                ("check_calls_store", mock.Mock()),
             )
         ]
         for patcher in patchers:
@@ -458,7 +461,7 @@ class BuildMacosTests(ReleaseTestCase):
             self.commands[0][1],
             [
                 "nsh", "package", "--target", "macos", "--arch", "arm64",
-                "--icon", "icons/linux-512x512.png", "--out", str(bundle_out),
+                "--icon", "assets/icon.png", "--out", str(bundle_out),
             ],
         )
         self.assertEqual(self.commands[0][2], self.root / "apps/desktop")
@@ -507,13 +510,19 @@ class BuildMacosTests(ReleaseTestCase):
         release.build_macos(installer=None, stage=self.stage)
         self.assertFalse((self.version_dir / "cursor-byok-1.2.3-macos-arm64.dmg").exists())
 
+    def test_mismatched_desktop_crate_version_blocks_packaging(self):
+        write(self.desktop_cargo_manifest, desktop_cargo_toml("9.9.9"))
+        with self.assertRaisesRegex(release.ReleaseError, "does not match apps/desktop/nsh.json"):
+            release.build_macos(stage=self.stage)
+        self.assertEqual(self.commands, [])
+
     def test_an_intel_target_gets_its_own_platform_and_installer_names(self):
         release.build_macos(target="x86_64-apple-darwin", stage=self.stage)
         bundle_out = self.root / "target/x86_64-apple-darwin/release/bundle/macos"
         self.assertIn(
             [
                 "nsh", "package", "--target", "macos", "--arch", "x86_64",
-                "--icon", "icons/linux-512x512.png", "--out", str(bundle_out),
+                "--icon", "assets/icon.png", "--out", str(bundle_out),
             ],
             [command for _, command, _, _ in self.commands],
         )
@@ -606,6 +615,18 @@ class BuildWindowsTests(ReleaseTestCase):
         self.assertIn('SetOutPath "$INSTDIR\\nsh\\assets"', nsi)
         self.assertIn('File "/oname=bundle.nshc"', nsi)
         self.assertIn('File "/oname=dxcompiler.dll"', nsi)
+        self.assertIn('File "/oname=LICENSE"', nsi)
+        self.assertIn('File "/oname=THIRD-PARTY-LICENSES.md"', nsi)
+        self.assertIn('Delete "$INSTDIR\\LICENSE"', nsi)
+        self.assertIn('Delete "$INSTDIR\\THIRD-PARTY-LICENSES.md"', nsi)
+        self.assertNotIn("licenses", nsi)
+        self.assertIn('WriteUninstaller "$INSTDIR\\unins000.exe"', nsi)
+        self.assertIn(
+            'WriteRegStr HKCU "${UNINST_KEY}" "UninstallString" "$\\"$INSTDIR\\unins000.exe$\\""',
+            nsi,
+        )
+        self.assertIn('Delete "$INSTDIR\\unins000.exe"', nsi)
+        self.assertNotIn("uninstall.exe", nsi)
         self.assertIn('Delete "$INSTDIR\\nsh\\assets\\icon.svg"', nsi)
         self.assertIn('RMDir "$INSTDIR\\nsh\\assets"', nsi)
         self.assertIn('RMDir "$INSTDIR\\nsh"', nsi)
@@ -613,6 +634,48 @@ class BuildWindowsTests(ReleaseTestCase):
             nsi.index('RMDir "$INSTDIR\\nsh\\assets"'),
             nsi.index('RMDir "$INSTDIR\\nsh"'),
         )
+
+    def test_build_windows_requires_makensis_and_icon_by_default(self):
+        with mock.patch.object(release.shutil, "which", return_value=None):
+            with self.assertRaisesRegex(release.ReleaseError, "makensis is not installed"):
+                release.build_windows(self.exe, stage=self.stage)
+
+        with mock.patch.object(release.shutil, "which", return_value="/usr/bin/makensis"):
+            with self.assertRaisesRegex(release.ReleaseError, "missing Windows installer icon"):
+                release.build_windows(self.exe, stage=self.stage)
+
+        write(self.root / "apps/desktop/icons/icon.ico", "ico")
+        setup_out = self.version_dir / "cursor-byok-1.2.3-windows-x64-setup.exe"
+
+        def fake_run(_label, _command):
+            write(setup_out, "nsis-setup")
+
+        with mock.patch.object(release.shutil, "which", return_value="/usr/bin/makensis"), mock.patch.object(
+            release, "run", side_effect=fake_run
+        ):
+            release.build_windows(self.exe, stage=self.stage)
+        self.assertEqual(setup_out.read_text(encoding="utf-8"), "nsis-setup")
+
+    def test_build_windows_no_installer_skips_setup_exe(self):
+        with mock.patch.object(release.shutil, "which", return_value=None):
+            release.build_windows(self.exe, stage=self.stage, installer=False)
+        self.assertTrue((self.version_dir / WINDOWS_ARTIFACT).is_file())
+        self.assertFalse((self.version_dir / "cursor-byok-1.2.3-windows-x64-setup.exe").exists())
+
+        setup = write(self.root / "from-windows/setup.exe", "setup")
+        with self.assertRaisesRegex(release.ReleaseError, "--no-installer cannot be combined with --setup"):
+            release.build_windows(self.exe, setup, stage=self.stage, installer=False)
+
+    def test_cli_build_windows_no_installer_flag(self):
+        with mock.patch.object(release, "STAGE", self.stage), mock.patch.object(
+            release.shutil, "which", return_value=None
+        ):
+            self.assertEqual(
+                release.main(["build-windows", "--exe", str(self.exe), "--no-installer"]),
+                0,
+            )
+        self.assertTrue((self.version_dir / WINDOWS_ARTIFACT).is_file())
+        self.assertFalse((self.version_dir / "cursor-byok-1.2.3-windows-x64-setup.exe").exists())
 
     def test_a_missing_executable_is_reported_before_anything_is_built(self):
         with self.assertRaisesRegex(release.ReleaseError, "--exe: no such file"):
@@ -660,10 +723,12 @@ class ChannelTests(ReleaseTestCase):
                 bucket="cursor-byok", endpoint="https://oss-cn-guangzhou.aliyuncs.com", base_url=BASE_URL
             ),
         )
-        self.assertEqual(release.server_version(self.server_manifest), "0.1.0")
-        bad_server = write(self.root / "bad-server.toml", '[package]\nname = "other"\nversion = "0.1.0"\n')
-        with self.assertRaisesRegex(release.ReleaseError, "cursor-server"):
-            release.server_version(bad_server)
+        self.assertEqual(release.desktop_crate_version(self.desktop_cargo_manifest, "1.2.3"), "1.2.3")
+        bad_crate = write(self.root / "bad-desktop.toml", '[package]\nname = "other"\nversion = "1.2.3"\n')
+        with self.assertRaisesRegex(release.ReleaseError, "nsh-app-cursor-byok"):
+            release.desktop_crate_version(bad_crate)
+        with self.assertRaisesRegex(release.ReleaseError, "does not match apps/desktop/nsh.json"):
+            release.desktop_crate_version(self.desktop_cargo_manifest, "9.9.9")
 
     def test_channel_rejects_plain_http_and_non_oss_hosts(self):
         for endpoint in (
@@ -780,14 +845,14 @@ class PublishTests(ReleaseTestCase):
         self.assertEqual(bucket.bucket_name, self.oss.channel.bucket)
 
 
-class UpgradeGateTests(unittest.TestCase):
+class CallsStoreGateTests(unittest.TestCase):
     @mock.patch.object(release.os, "environ", {
         "PATH": "bin", "TAURI_SIGNING_PRIVATE_KEY": "unused", "APPLE_PASSWORD": "unused",
         "OSS_SESSION_TOKEN": "unused", "UPDATER_KEY": "unused",
     })
     @mock.patch.object(release, "load_channel")
     @mock.patch.object(release, "keycheck")
-    def test_failed_upgrades_block_signing_and_publishing(self, keycheck, load_channel):
+    def test_failed_calls_store_tests_block_signing_and_publishing(self, keycheck, load_channel):
         keycheck.side_effect = AssertionError("signing key accessed before checks passed")
         load_channel.side_effect = AssertionError("publication started before checks passed")
         for args in (["build-macos"], ["build-windows", "--exe", __file__], ["publish", "--force"]):
@@ -796,9 +861,9 @@ class UpgradeGateTests(unittest.TestCase):
                 stderr = io.StringIO()
                 with contextlib.redirect_stdout(io.StringIO()), contextlib.redirect_stderr(stderr):
                     self.assertEqual(release.main(args), 1)
-                self.assertIn("testing sqlite upgrades failed with exit status 101", stderr.getvalue())
+                self.assertIn("testing sqlite call store failed with exit status 101", stderr.getvalue())
                 process.assert_called_once_with(
-                    ["cargo", "test", "--locked", "--package", "cursor-server", "--lib", "store::migrations::"],
+                    ["cargo", "test", "--locked", "-p", "nsh-app-cursor-byok", "--lib", "--", "calls::"],
                     cwd=release.ROOT, env={"PATH": "bin"}, check=True,
                 )
 

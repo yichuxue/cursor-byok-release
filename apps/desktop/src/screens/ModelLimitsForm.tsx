@@ -1,4 +1,4 @@
-import type { Gateway, ModelLimits } from "cursor-byok/native";
+import type { DesktopGateway, ModelLimits } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, resource, type Resource, signal, type Signal, Text, View, type InputRef } from "nsh";
 import { Button, Input } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -11,7 +11,7 @@ export interface LimitsTarget {
 }
 
 export interface LimitsActions {
-  load: Gateway["modelLimits"];
+  load: DesktopGateway["modelLimits"];
   save: (id: string, version: string, value: ModelLimits, dialogOpen: () => boolean) => Promise<boolean>;
 }
 

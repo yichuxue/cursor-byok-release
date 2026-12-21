@@ -1,4 +1,4 @@
-import type { Snapshot } from "cursor-byok/native";
+import type { Snapshot } from "./GatewayTypes";
 import { appInfo, colorScheme, Image, Text, token, View } from "nsh";
 import { Button, Switch, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";

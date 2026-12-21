@@ -1,31 +1,36 @@
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
-import { checkDesktopIdentity, checkServerAndNativeManifests } from "./desktop-identity.mjs";
+import { checkDesktopCrateManifest, checkDesktopIdentity } from "./desktop-identity.mjs";
 
 const root = new URL("../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
+const readBytes = (path) => readFileSync(new URL(path, root));
 
 const nsh = JSON.parse(read("apps/desktop/nsh.json"));
 checkDesktopIdentity(nsh);
 const { version } = nsh;
 
-const serverToml = read("server/Cargo.toml");
-const nativeToml = read("apps/desktop/ext/cursor-byok-native/Cargo.toml");
-checkServerAndNativeManifests(serverToml, nativeToml);
+const desktopToml = read("apps/desktop/Cargo.toml");
+const { nshVersion } = checkDesktopCrateManifest(desktopToml, version);
 
 assert.equal(
-  read(`.github/release-notes/${version}.md`).split(/\r?\n/, 1)[0],
+  read("Cargo.lock").match(/name = "nsh-app-cursor-byok"\r?\nversion = "([^"]+)"/)?.[1],
+  version,
+  `Cargo.lock nsh-app-cursor-byok package version must match ${version}`,
+);
+
+assert.ok(readBytes(`apps/desktop/${nsh.icon}`).length > 0, `apps/desktop/${nsh.icon} must exist and be non-empty`);
+
+const notes = read(`.github/release-notes/${version}.md`);
+assert.equal(
+  notes.split(/\r?\n/, 1)[0],
   `# Cursor BYOK v${version}`,
   "release notes must exist and match the desktop version",
 );
-
-const serverVersion = serverToml.match(/^version\s*=\s*"([^"]+)"/m)?.[1];
-assert.equal(
-  read("Cargo.lock").match(/name = "cursor-server"\r?\nversion = "([^"]+)"/)?.[1],
-  serverVersion,
-  `Cargo.lock cursor-server package version must match ${serverVersion}`,
-);
+for (const marker of ["<!-- lang:zh-CN -->", "<!-- /lang:zh-CN -->", "<!-- lang:en-US -->", "<!-- /lang:en-US -->"]) {
+  assert.ok(notes.includes(marker), `.github/release-notes/${version}.md must include ${marker}`);
+}
 
 const releaseChannel = JSON.parse(read("support/release/channel.json"));
 const endpoints = releaseChannel.updater_endpoints;
@@ -66,6 +71,14 @@ for (const name of ["LICENSE", "THIRD-PARTY-LICENSES.md"]) {
 }
 for (const name of ["agent_v1.proto", "aiserver_v1.proto", "run_inference.proto"]) {
   assert.ok(read(`protocols/cursor/${name}`).length > 0, `${name} is required`);
+}
+for (const workflow of ["ci.yml", "release.yml"]) {
+  const yaml = read(`.github/workflows/${workflow}`);
+  assert.equal(
+    yaml.match(/^  NSH_VERSION: "([^"]+)"/m)?.[1],
+    nshVersion,
+    `.github/workflows/${workflow} must pin NSH_VERSION to ${nshVersion}`,
+  );
 }
 
 const args = process.argv.slice(2);

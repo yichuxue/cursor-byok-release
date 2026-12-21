@@ -1,4 +1,4 @@
-import type { CallRow } from "cursor-byok/native";
+import type { CallRow } from "../shell/GatewayTypes";
 import { locale } from "nsh";
 import { t } from "nsh/i18n";
 

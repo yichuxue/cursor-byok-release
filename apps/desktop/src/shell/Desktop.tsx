@@ -1,4 +1,4 @@
-import type { CallQuery, CallScope, ChannelDraft, ModelPricing, ModelRow, ModelTestReceipt, Snapshot } from "cursor-byok/native";
+import type { CallQuery, CallScope, ChannelDraft, ModelPricing, ModelRow, ModelTestReceipt, Snapshot } from "./GatewayTypes";
 import { cleanup, effect, Image, resource, signal, Text, token, View } from "nsh";
 import { Button, Tab, Tabs, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -6,17 +6,14 @@ import refreshIcon from "../../assets/mdi/refresh.svg";
 import { bindCallExportToast, createCallExport } from "../screens/CallExport";
 import type { MetricKey } from "../screens/CallMetric";
 import { CallFilters, Calls, type CallStatus, createCallView } from "../screens/Calls";
-import { modelSetup } from "../screens/ChannelAccess";
 import type { SaveChannel } from "../screens/ChannelForm";
-import type { ExternalApiActions, ExternalApiChange } from "../screens/ExternalApi";
-import type { GlobalPricingActions } from "../screens/GlobalPricing";
 import type { LimitsActions } from "../screens/ModelLimitsForm";
 import { createModelFilters, createModelView, ModelActions, Models, type ModelTesting, type ModelTestOutcome } from "../screens/Models";
 import { ModelTestDetails } from "../screens/ModelTestDetails";
 import { Overview } from "../screens/Overview";
 import { type DatedScope, type RangeFilter, RangeSelector } from "../screens/Range";
 import type { RemoteSshActions, RemoteSshBusy } from "../screens/RemoteSsh";
-import { Settings } from "../screens/Settings";
+import { Settings, type SettingsTab, theme } from "../screens/Settings";
 import { credentialIssue, type CredentialIssue } from "../ui/GatewayError";
 import { createToastController, DEFAULT_TOAST_TIMEOUT, ToastContext, ToastViewport } from "../ui/Toast";
 import type { DesktopGateway } from "./Application";
@@ -83,6 +80,7 @@ export function createDesktopState(
   const updater = createUpdater(toast, updaterDriver);
   const startup = resource(() => gateway.start());
   const subscribed = signal(false);
+  const refreshTick = signal(0);
   const cursorAppState = signal("unknown");
   const callView = createCallView();
   const modelFilters = createModelFilters();
@@ -129,48 +127,12 @@ export function createDesktopState(
     if (active && subscribed()) dirty.set(true);
   }
 
-  const changingApi = signal<ExternalApiChange>();
-  const externalUnavailable = () => !active || !visible() || !subscribed() || startup.state() !== "ready"
-    || snapshot.state() !== "ready" || !!changingApi();
-  const externalBlocked = () => externalUnavailable() || dirty() || busy();
-  const externalStopBlocked = () => externalUnavailable() || (dirty() && !testRunning()) || writing();
-  async function changeExternalApi(change: ExternalApiChange, blocked: boolean, operation: () => Promise<boolean>) {
-    if (blocked) return false;
-    changingApi.set(change);
-    try {
-      return await operation();
-    } finally {
-      if (active) {
-        if (subscribed() && !writing() && !snapshot.loading()) {
-          dirty.set(false);
-          snapshot.refetch();
-        } else {
-          invalidate();
-        }
-        changingApi.set(undefined);
-      }
-    }
-  }
-  const externalApi: ExternalApiActions = {
-    pending: changingApi,
-    blocked: externalBlocked,
-    stopBlocked: externalStopBlocked,
-    configure: (port, key) => changeExternalApi("starting", externalBlocked(),
-      () => gateway.configureExternalApi(true, port, key).then(() => true)),
-    stop: () => {
-      const current = snapshot()?.externalApi;
-      if (!current || current.stopping || (!current.enabled && !current.running)) return Promise.resolve(false);
-      return changeExternalApi("stopping", externalStopBlocked(),
-        () => gateway.configureExternalApi(false, current.configuredPort, "").then(() => true));
-    },
-  };
+  effect(() => {
+    void gateway.setAppearance?.(theme.current())?.catch(() => {});
+  });
 
   const callAttempts = (id: string) => gateway.callAttempts(id);
   const callPage = (query: CallQuery) => gateway.callPage(query);
-  const globalPricing: GlobalPricingActions = {
-    load: () => gateway.globalPricing(),
-    save: (value, dialogOpen) => run(() => gateway.setGlobalPricing(value), { blocked: blocked(), handlesError: dialogOpen }),
-  };
   const remoteSshBusy = signal<RemoteSshBusy | null>(null);
   async function mutateRemoteSsh<Result>(
     alias: string,
@@ -233,6 +195,7 @@ export function createDesktopState(
   function refresh() {
     if (!active || !visible() || writing() || testRunning() || loading()) return;
     writeError.set(undefined);
+    refreshTick.update(count => count + 1);
     if (startup.state() === "errored") startup.refetch();
     else invalidate();
   }
@@ -262,7 +225,7 @@ export function createDesktopState(
     }
   }
 
-  const channelApiKey = (id: string) => gateway.channelApiKey(id);
+  const channelApiKeys = (id: string) => gateway.channelApiKeys(id);
 
   async function discoverChannel(draft: ChannelDraft) {
     try {
@@ -456,7 +419,7 @@ export function createDesktopState(
 
   function firstUse() {
     const data = snapshot();
-    return !!data && !testRunning() && data.callCount === 0 && data.traceCount === 0;
+    return !!data && data.callCount === 0 && data.traceCount === 0;
   }
 
   function setTestOutcome(id: string, outcome: ModelTestOutcome) {
@@ -543,11 +506,13 @@ export function createDesktopState(
       status = receipt.status === "ok" || receipt.status === "cancelled" ? receipt.status : "failed";
       const issue = credentialIssue(receipt.issue);
       if (status === "failed" && issue) writeError.set(issue);
+      const hasReceipt = !!(receipt.callId.trim() || receipt.detail?.trim() || receipt.issue?.trim());
       setTestOutcome(model.id, {
         status,
         testVersion: model.testVersion,
         durationMs: receipt.metrics?.durationMs,
-        receipt: receipt.callId.trim() ? receipt : undefined,
+        detail: receipt.detail?.trim() || undefined,
+        receipt: hasReceipt ? receipt : undefined,
         issue,
       });
     } catch (error) {
@@ -742,9 +707,9 @@ export function createDesktopState(
 
   return {
     toast, updater, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
-    externalApi, remoteSsh,
+    remoteSsh, advanced: gateway.advanced, invalidate, refreshTick,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKey, discoverChannel, saveChannel, deleteChannel, deleteModel, pricing, limits, globalPricing, initializeCa, caRequired,
+    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, pricing, limits, initializeCa, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
   };
 }
@@ -752,14 +717,15 @@ export function createDesktopState(
 export function Desktop(props: { state: ReturnType<typeof createDesktopState> }) {
   const {
     toast, snapshot, writing, testRunning, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKey, discoverChannel, saveChannel, deleteChannel, deleteModel, setDefault, setDefaultContextWindow,
+    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setDefault, setDefaultContextWindow,
     setCursorEnabled, testing, range, callView, cursorBusy, caRequired, initializeCa,
   } = props.state;
   const page = signal<Page>(pages[0]);
+  const settingsTab = signal<SettingsTab>("general");
   const displayedRange = signal<DatedScope>();
   const modelView = createModelView(props.state.modelFilters);
   function showCalls(status: CallStatus, scope: CallScope, filters?: { source?: string; metric?: MetricKey }) {
-    callView.reset(status, scope, filters);
+    callView.reset(status, scope, filters ?? {});
     page.set(pages[1]);
   }
   const testDetails = signal<ModelTestReceipt>();
@@ -776,7 +742,10 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
     page.set(pages[1]);
   }
   const showModels = () => page.set(pages[2]);
-  const showSettings = () => page.set(pages[3]);
+  const showSettings = (tab?: SettingsTab) => {
+    if (tab) settingsTab.set(tab);
+    page.set(pages[3]);
+  };
   let mounted = true;
   cleanup(() => { mounted = false; });
   function toggleCursor(enabled: boolean) {
@@ -784,24 +753,14 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
     if (!current || current.cursorEnabled === enabled) return;
     if (enabled && current.cursorProxy.caState !== "ready") {
       caRequired.update(count => count + 1);
-      showSettings();
+      showSettings("proxy");
       return;
     }
     void setCursorEnabled(enabled).then(outcome => {
-      if (mounted && outcome === "ca_required") showSettings();
+      if (mounted && outcome === "ca_required") showSettings("proxy");
     });
   }
   const refreshLabel = () => loadFailed() ? t("nav.retry") : t("nav.refresh");
-
-  function startSetup() {
-    const data = snapshot();
-    if (!data || testing.blocked()) return;
-    const setup = modelSetup(data);
-    modelView.reset();
-    if (setup.step === "add") modelView.editing.set("");
-    if (setup.step === "key" && setup.channel) modelView.editing.set(setup.channel.id);
-    showModels();
-  }
 
   return (
     <ToastContext.Provider value={toast}>
@@ -851,13 +810,13 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
                 <View class="min-h-0 flex-1">
                   <If when={page().id === "overview"}>
                     <Overview active={props.state.visible()} snapshot={data} range={range()} query={props.state.overview} onCalls={showCalls}
-                      onScope={displayedRange.set} onSetup={startSetup} testing={testing} />
+                      onScope={displayedRange.set} />
                   </If>
                   <If when={page().id === "models"}>
                     <Models view={modelView} channels={data().channels} models={data().models} defaultContextWindow={data().defaultContextWindow}
                       testing={testing} pricing={props.state.pricing} limits={props.state.limits}
                       onTestDetails={testDetails.set}
-                      channelApiKey={channelApiKey} discoverChannel={discoverChannel} saveChannel={saveChannel}
+                      channelApiKeys={channelApiKeys} discoverChannel={discoverChannel} saveChannel={saveChannel}
                       deleteChannel={deleteChannel} deleteModel={deleteModel} setDefault={setDefault} />
                   </If>
                   <If when={page().id === "calls" && props.state.visible()}>
@@ -867,10 +826,11 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
               )}
             </If>
           }>
-            <Settings snapshot={snapshot} blocked={testing.blocked()} externalApi={props.state.externalApi}
+            <Settings tab={settingsTab()} selectTab={settingsTab.set} snapshot={snapshot} blocked={testing.blocked()}
               remoteSsh={props.state.remoteSsh}
-              globalPricing={props.state.globalPricing} setDefaultContextWindow={setDefaultContextWindow}
-              caRequired={caRequired()} initializeCa={initializeCa} updater={props.state.updater} />
+              setDefaultContextWindow={setDefaultContextWindow}
+              caRequired={caRequired()} onCaAlertShown={() => caRequired.set(0)} initializeCa={initializeCa} updater={props.state.updater}
+              advanced={props.state.advanced} refreshTick={props.state.refreshTick()} onAdvancedMutated={props.state.invalidate} />
           </If>
         </View>
         <StatusBar
@@ -879,7 +839,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
           busy={cursorBusy()}
           setCursorEnabled={toggleCursor}
           onModels={showModels}
-          onSettings={showSettings}
+          onSettings={() => showSettings("proxy")}
           updater={props.state.updater}
         />
         <If when={testDetails()}>

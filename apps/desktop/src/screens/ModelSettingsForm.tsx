@@ -1,4 +1,4 @@
-import type { ModelLimits, ModelPricing } from "cursor-byok/native";
+import type { ModelLimits, ModelPricing } from "../shell/GatewayTypes";
 import { Image, resource, signal, Text, token, View } from "nsh";
 import { Button, Dialog, Radio, RadioGroup, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";

@@ -1,0 +1,497 @@
+//! Parses Cursor model parameters (`reasoning`, `effort`, `reasoning_effort`,
+//! `thinking`, `fast`, `context`) and carries parent→child Task option inheritance.
+
+use std::collections::{HashMap, HashSet};
+
+use parking_lot::Mutex;
+
+use super::project::is_task_tool;
+use crate::{
+    Error, Result,
+    backend::catalog::TokenKey,
+    model::{ModelLatency, ModelSpec, Reasoning, parse_token_count},
+    protocol::proto::inference::v1 as pb,
+};
+
+const MAX_TOOL_IDS: usize = 256;
+const MAX_ID_BYTES: usize = 256;
+const MAX_EFFORT_BYTES: usize = 512;
+
+/// Three-state reasoning option parsed from Cursor `InferenceRequestedModel`
+/// parameters before folding onto [`Reasoning`].
+///
+/// Keeping `Disabled` distinct from `None` (unset / `"default"`) allows a child
+/// Task to explicitly disable thinking (`reasoning=none` or `thinking=false`)
+/// even when its parent run had reasoning enabled, while `"default"` leaves the
+/// option unset so provider defaults or parent inheritance apply cleanly.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum ReasoningOption {
+    Disabled,
+    Adaptive,
+    Effort(String),
+}
+
+impl ReasoningOption {
+    fn inherit_from(&mut self, parent: &Self) {
+        // A bare `thinking=true` toggle (Adaptive) keeps the parent's explicit
+        // effort when the parent was running with a named reasoning effort.
+        if matches!(self, Self::Adaptive)
+            && let Self::Effort(effort) = parent
+        {
+            *self = Self::Effort(effort.clone());
+        }
+    }
+}
+
+/// Optional per-run / per-invocation model parameters inherited across
+/// run handshake → parent Task → child Task → invocation override.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Options {
+    pub(crate) reasoning: Option<ReasoningOption>,
+    pub(crate) fast: Option<bool>,
+    pub(crate) context: Option<u64>,
+}
+
+impl Options {
+    /// Parses one Cursor `InferenceRequestedModel` into 3-state [`Options`].
+    ///
+    /// - `"effort" | "reasoning" | "reasoning_effort"`:
+    ///   - `""` or `"default"` (case-insensitive) is treated as unset (never
+    ///     forwarded as a literal effort string to providers).
+    ///   - `"none"` or `"off"` (case-insensitive) maps to `ReasoningOption::Disabled`.
+    ///   - Any other non-empty value maps to `ReasoningOption::Effort(...)`.
+    /// - `"thinking"`: boolean (`true` -> `Adaptive` unless a named effort is
+    ///   already selected; `false` -> `Disabled`).
+    /// - `"fast"`: boolean (`true` / `false`).
+    /// - `"context"`: validated token count in `1..=i32::MAX`.
+    pub(crate) fn parse(model: &pb::InferenceRequestedModel) -> Result<Self> {
+        let mut options = Self::default();
+        if model.max_mode {
+            options.reasoning = Some(ReasoningOption::Adaptive);
+        }
+        for parameter in &model.parameters {
+            match parameter.id.as_str() {
+                "effort" | "reasoning" | "reasoning_effort" => {
+                    let effort = parameter.value.trim();
+                    if effort.is_empty() || effort.eq_ignore_ascii_case("default") {
+                        continue;
+                    }
+                    if effort.eq_ignore_ascii_case("none") || effort.eq_ignore_ascii_case("off") {
+                        options.reasoning = Some(ReasoningOption::Disabled);
+                    } else {
+                        options.reasoning = Some(ReasoningOption::Effort(effort.to_owned()));
+                    }
+                }
+                "thinking" => {
+                    let enabled = parse_bool_parameter("thinking", &parameter.value)?;
+                    if enabled {
+                        if !matches!(options.reasoning, Some(ReasoningOption::Effort(_))) {
+                            options.reasoning = Some(ReasoningOption::Adaptive);
+                        }
+                    } else {
+                        options.reasoning = Some(ReasoningOption::Disabled);
+                    }
+                }
+                "fast" => {
+                    options.fast = Some(parse_bool_parameter("fast", &parameter.value)?);
+                }
+                "context" => {
+                    options.context = Some(parse_context_tokens(&parameter.value)?);
+                }
+                _ => {}
+            }
+        }
+        Ok(options)
+    }
+
+    /// Overlays explicit child/invocation options on top of inherited defaults.
+    pub(crate) fn overlay(&mut self, explicit: &Self) {
+        if let Some(reasoning) = &explicit.reasoning {
+            let mut selected = reasoning.clone();
+            if let Some(parent) = &self.reasoning {
+                selected.inherit_from(parent);
+            }
+            self.reasoning = Some(selected);
+        }
+        self.fast = explicit.fast.or(self.fast);
+        self.context = explicit.context.or(self.context);
+    }
+
+    /// Applies optional per-invocation `requested_model` overrides, configures
+    /// `model`, and returns the resolved [`Options`] (so nested `Task` tool calls
+    /// can inherit them).
+    pub(crate) fn apply(
+        mut self,
+        requested: Option<&pb::InferenceRequestedModel>,
+        model: &mut ModelSpec,
+    ) -> Result<Self> {
+        if let Some(requested) = requested {
+            self.overlay(&Self::parse(requested)?);
+        }
+        self.configure(model);
+        Ok(self)
+    }
+
+    pub(crate) fn configure(&self, model: &mut ModelSpec) {
+        model.reasoning = match &self.reasoning {
+            None | Some(ReasoningOption::Disabled) => Reasoning::Off,
+            Some(ReasoningOption::Adaptive) => Reasoning::Adaptive,
+            Some(ReasoningOption::Effort(effort)) => Reasoning::Effort(effort.clone()),
+        };
+        model.latency = if self.fast == Some(true) {
+            ModelLatency::Fast
+        } else {
+            ModelLatency::Standard
+        };
+        if let Some(context) = self.context {
+            model.context_window_tokens = Some(context);
+        }
+    }
+
+    fn within_bounds(&self) -> bool {
+        !matches!(
+            &self.reasoning,
+            Some(ReasoningOption::Effort(effort)) if effort.len() > MAX_EFFORT_BYTES
+        )
+    }
+}
+
+fn parse_bool_parameter(name: &str, value: &str) -> Result<bool> {
+    let trimmed = value.trim();
+    if trimmed.eq_ignore_ascii_case("true") {
+        Ok(true)
+    } else if trimmed.eq_ignore_ascii_case("false") {
+        Ok(false)
+    } else {
+        Err(Error::Protocol(format!(
+            "invalid Cursor {name} boolean parameter: {value}"
+        )))
+    }
+}
+
+/// Validates a Cursor context window token count (`1..=i32::MAX`).
+pub(crate) fn parse_context_tokens(value: &str) -> Result<u64> {
+    let max_tokens = u64::try_from(i32::MAX).expect("i32::MAX fits in u64");
+    parse_token_count(value)
+        .filter(|tokens| (1..=max_tokens).contains(tokens))
+        .ok_or_else(|| Error::Protocol(format!("invalid Cursor context token count: {value}")))
+}
+
+#[derive(Debug)]
+enum ToolBinding {
+    Pending,
+    Complete(Options),
+    Unavailable,
+}
+
+/// Records the resolved model [`Options`] of each completed `Task` tool call on
+/// a parent run so the spawned child subagent run can inherit them.
+#[derive(Debug, Default)]
+pub(crate) struct TaskBindings {
+    tools: Mutex<HashMap<String, ToolBinding>>,
+}
+
+impl TaskBindings {
+    pub(crate) fn start(&self, id: &str, name: &str) {
+        if id.len() > MAX_ID_BYTES || id.trim().is_empty() {
+            return;
+        }
+        let mut tools = self.tools.lock();
+        if let Some(previous) = tools.get_mut(id) {
+            *previous = ToolBinding::Unavailable;
+        } else if tools.len() < MAX_TOOL_IDS {
+            let initial = if is_task_tool(name) {
+                ToolBinding::Pending
+            } else {
+                ToolBinding::Unavailable
+            };
+            tools.insert(id.to_owned(), initial);
+        }
+    }
+
+    pub(crate) fn complete(&self, id: &str, options: &Options) {
+        if !options.within_bounds() {
+            return;
+        }
+        let mut tools = self.tools.lock();
+        if let Some(tool @ ToolBinding::Pending) = tools.get_mut(id) {
+            *tool = ToolBinding::Complete(options.clone());
+        }
+    }
+
+    pub(crate) fn get(&self, id: &str) -> Option<Options> {
+        match self.tools.lock().get(id) {
+            Some(ToolBinding::Complete(options)) => Some(options.clone()),
+            _ => None,
+        }
+    }
+}
+
+/// Run-scoped model options and `Task` bindings owned by each local `Run`.
+#[derive(Debug)]
+pub(crate) struct RunOptions {
+    conversation: String,
+    pub(crate) token: Option<TokenKey>,
+    model: String,
+    task: Option<String>,
+    pub(crate) selected: Options,
+    pub(crate) tasks: TaskBindings,
+    overrides: HashMap<String, (String, Options)>,
+}
+
+impl RunOptions {
+    pub(crate) fn new(
+        request: &pb::RunInferenceRunRequest,
+        model: &str,
+        token: Option<TokenKey>,
+    ) -> Result<Self> {
+        use pb::run_inference_subagent_model_override::Selection;
+
+        let mut seen_tasks = HashSet::new();
+        let mut overrides = HashMap::new();
+        for entry in &request.subagent_model_overrides {
+            if entry.subagent_type.trim().is_empty() {
+                return Err(Error::Protocol(
+                    "Cursor Task model override requires a task type".into(),
+                ));
+            }
+            if !seen_tasks.insert(entry.subagent_type.as_str()) {
+                return Err(Error::Protocol(
+                    "duplicate Cursor Task model override".into(),
+                ));
+            }
+            let selected = match &entry.selection {
+                Some(Selection::Model(selected)) if !selected.model_id.trim().is_empty() => {
+                    selected
+                }
+                Some(Selection::Inherit(true) | Selection::Disabled(true)) => continue,
+                _ => {
+                    return Err(Error::Protocol(
+                        "Cursor Task model override has no active selection".into(),
+                    ));
+                }
+            };
+            let target = if selected.model_id == "default" {
+                model.to_owned()
+            } else {
+                selected.model_id.clone()
+            };
+            let value = (target, Options::parse(selected)?);
+            overrides.insert(entry.subagent_type.clone(), value);
+        }
+        Ok(Self {
+            conversation: request.conversation_id.clone(),
+            token,
+            model: model.to_owned(),
+            task: request.subagent_type_name.clone(),
+            selected: request
+                .requested_model
+                .as_ref()
+                .map(Options::parse)
+                .transpose()?
+                .unwrap_or_default(),
+            tasks: TaskBindings::default(),
+            overrides,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn empty(conversation: &str, model: &str) -> Self {
+        Self {
+            conversation: conversation.to_owned(),
+            token: None,
+            model: model.to_owned(),
+            task: None,
+            selected: Options::default(),
+            tasks: TaskBindings::default(),
+            overrides: HashMap::new(),
+        }
+    }
+
+    pub(crate) fn same_conversation(&self, input: &pb::InferenceStreamRequest) -> bool {
+        input
+            .conversation_id
+            .as_ref()
+            .is_none_or(|id| id == &self.conversation)
+    }
+
+    /// Computes effective default [`Options`] for one invocation on this run,
+    /// layering configured model window → parent Task/run options (when scoped
+    /// to the same conversation, token, and model) → parent subagent override →
+    /// this run's handshake selection.
+    pub(crate) fn defaults(
+        &self,
+        input: &pb::InferenceStreamRequest,
+        parent: Option<&Self>,
+        configured_window: Option<u64>,
+    ) -> Options {
+        let mut options = Options {
+            context: configured_window,
+            ..Default::default()
+        };
+        if let Some(parent) = parent.filter(|parent| {
+            self.same_conversation(input)
+                && parent.token == self.token
+                && parent.conversation == self.conversation
+        }) {
+            if parent.model == self.model {
+                let task = input
+                    .parent_agent_tool_call_id
+                    .as_deref()
+                    .and_then(|id| parent.tasks.get(id));
+                options.overlay(task.as_ref().unwrap_or(&parent.selected));
+            }
+            let task = input.subagent_type.as_ref().or(self.task.as_ref());
+            if let Some((target, params)) = task.and_then(|name| parent.overrides.get(name))
+                && target == &self.model
+            {
+                options.overlay(params);
+            }
+        }
+        options.overlay(&self.selected);
+        options
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn selection(values: &[(&str, &str)]) -> pb::InferenceRequestedModel {
+        pb::InferenceRequestedModel {
+            model_id: "custom:p/model".into(),
+            parameters: values
+                .iter()
+                .map(|(id, value)| pb::InferenceModelParameterValue {
+                    id: (*id).into(),
+                    value: (*value).into(),
+                })
+                .collect(),
+            ..Default::default()
+        }
+    }
+
+    fn run(values: &[(&str, &str)]) -> RunOptions {
+        RunOptions::new(
+            &pb::RunInferenceRunRequest {
+                conversation_id: "thread".into(),
+                requested_model: Some(selection(values)),
+                ..Default::default()
+            },
+            "custom:p/model",
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn default_effort_is_unset_and_none_or_off_is_disabled() {
+        for value in ["", "default", "DEFAULT"] {
+            let parsed = Options::parse(&selection(&[("reasoning", value)])).unwrap();
+            assert_eq!(parsed.reasoning, None, "value={value}");
+        }
+        for value in ["none", "NONE", "off", "Off"] {
+            let parsed = Options::parse(&selection(&[("reasoning", value)])).unwrap();
+            assert_eq!(
+                parsed.reasoning,
+                Some(ReasoningOption::Disabled),
+                "value={value}"
+            );
+        }
+        let effort = Options::parse(&selection(&[("reasoning_effort", "xhigh")])).unwrap();
+        assert_eq!(
+            effort.reasoning,
+            Some(ReasoningOption::Effort("xhigh".into()))
+        );
+    }
+
+    #[test]
+    fn malformed_parameters_return_protocol_error() {
+        for bad in [
+            ("context", "bad"),
+            ("context", "0"),
+            ("fast", "maybe"),
+            ("thinking", "yes"),
+        ] {
+            assert!(Options::parse(&selection(&[bad])).is_err(), "pair={bad:?}");
+        }
+    }
+
+    #[test]
+    fn same_model_inherits_missing_options_within_same_scope_only() {
+        let mut parent = run(&[("fast", "true"), ("effort", "high"), ("context", "200k")]);
+        let child = run(&[("fast", "false")]);
+        let input = pb::InferenceStreamRequest::default();
+
+        let inherited = child.defaults(&input, Some(&parent), Some(32_000));
+        assert_eq!(inherited.context, Some(200_000));
+        assert_eq!(inherited.fast, Some(false));
+        assert_eq!(
+            inherited.reasoning,
+            Some(ReasoningOption::Effort("high".into()))
+        );
+
+        let mut model = ModelSpec::new("custom:p/model");
+        let resolved = inherited
+            .apply(Some(&selection(&[("thinking", "false")])), &mut model)
+            .unwrap();
+        assert_eq!(resolved.reasoning, Some(ReasoningOption::Disabled));
+        assert_eq!(model.reasoning, Reasoning::Off);
+        assert_eq!(model.latency, ModelLatency::Standard);
+
+        // Cross-token or cross-conversation parents never leak options.
+        let isolated = child.defaults(&input, None, None);
+        parent.token = Some([1; 32]);
+        assert_eq!(child.defaults(&input, Some(&parent), None), isolated);
+        parent.token = None;
+        parent.conversation = "other".into();
+        assert_eq!(child.defaults(&input, Some(&parent), None), isolated);
+    }
+
+    #[test]
+    fn nested_task_inherits_parent_task_bindings_by_tool_call_id() {
+        let root = run(&[("effort", "high"), ("fast", "true"), ("context", "200k")]);
+        let middle = run(&[("context", "64k")]);
+        let leaf = run(&[]);
+        let mut model = ModelSpec::new("custom:p/model");
+        let middle_resolved = middle
+            .defaults(&pb::InferenceStreamRequest::default(), Some(&root), None)
+            .apply(Some(&selection(&[("fast", "false")])), &mut model)
+            .unwrap();
+        middle.tasks.start("task-call-1", "Task");
+        middle.tasks.complete("task-call-1", &middle_resolved);
+
+        let input = pb::InferenceStreamRequest {
+            parent_agent_tool_call_id: Some("task-call-1".into()),
+            ..Default::default()
+        };
+        let inherited = leaf.defaults(&input, Some(&middle), None);
+        assert_eq!(inherited.context, Some(64_000));
+        assert_eq!(inherited.fast, Some(false));
+        assert_eq!(
+            inherited.reasoning,
+            Some(ReasoningOption::Effort("high".into()))
+        );
+    }
+
+    #[test]
+    fn thinking_toggle_inherits_parent_effort_when_true_and_disables_when_false() {
+        let input = pb::InferenceStreamRequest::default();
+        let parent = run(&[("effort", "medium")]);
+        let child_on = run(&[("thinking", "true")]);
+        let child_off = run(&[("thinking", "false")]);
+
+        assert_eq!(
+            child_on.defaults(&input, Some(&parent), None).reasoning,
+            Some(ReasoningOption::Effort("medium".into()))
+        );
+        assert_eq!(
+            child_off.defaults(&input, Some(&parent), None).reasoning,
+            Some(ReasoningOption::Disabled)
+        );
+        assert_eq!(
+            child_on.defaults(&input, Some(&child_off), None).reasoning,
+            Some(ReasoningOption::Adaptive)
+        );
+    }
+}

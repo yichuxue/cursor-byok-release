@@ -1,4 +1,4 @@
-import type { CallRow } from "cursor-byok/native";
+import type { CallRow } from "../shell/GatewayTypes";
 import { platform, Scroll, signal, Text, View, type Signal, type ViewRef } from "nsh";
 import { Button } from "nsh/base";
 import { t } from "nsh/i18n";

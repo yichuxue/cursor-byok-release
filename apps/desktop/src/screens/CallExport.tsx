@@ -1,4 +1,4 @@
-import type { CallQuery, Gateway } from "cursor-byok/native";
+import type { CallQuery, DesktopGateway } from "../shell/GatewayTypes";
 import { cleanup, effect, Text } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -6,7 +6,7 @@ import { createOperation } from "../ui/Operation";
 import { DEFAULT_TOAST_TIMEOUT, type ToastController } from "../ui/Toast";
 import { count } from "./CallFormat";
 
-export function createCallExport(gateway: Pick<Gateway, "exportCalls" | "cancelExport">) {
+export function createCallExport(gateway: Pick<DesktopGateway, "exportCalls" | "cancelExport">) {
   return createOperation(
     (query: CallQuery) => gateway.exportCalls(query, { title: t("log.exportTitle"), saveLabel: t("log.exportSave") }),
     () => gateway.cancelExport(),

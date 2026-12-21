@@ -1,4 +1,4 @@
-import type { CallScope, Snapshot } from "cursor-byok/native";
+import type { CallScope, Snapshot } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, List, signal, Text, View } from "nsh";
 import { Button, Checkbox, Input, Popover, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";

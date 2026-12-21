@@ -59,21 +59,23 @@ test("the offline guide explains real Cursor proxy integration in both themes an
   }
 });
 
-test("leaving the guide on first use preserves channel setup without writes, sends or extra subscriptions", async () => {
+test("leaving the guide on first use preserves overview charts and model setup without writes, sends or extra subscriptions", async () => {
   for (const locale of ["zh-CN", "en-US"]) {
     const app = await desktop("macos", locale, "light", { "fixture.history": "0", "fixture.empty": "yes" });
     const storage = app.storage();
     expect(storage["fixture.listeners"]).toBe("1");
-    expect(app.enabled("overview-setup-action")).toBe(true);
+    expect(app.shows("overview-setup")).toBe(false);
+    expect(app.shows("overview-composition")).toBe(true);
     await app.press("status-help");
     expect(app.shows("guide-dialog")).toBe(true);
     checkOffline(app, storage);
     await app.keyboard.press("escape");
     expect(app.shows("guide-dialog")).toBe(false);
     expect(app.accessibility("nav-overview")?.selected).toBe(true);
-    expect(app.layout("overview-setup-action")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout("overview-add-model")).toMatchObject({ hidden: false, clipped: false });
     checkOffline(app, storage);
-    await app.press("overview-setup-action");
+    await app.press("overview-add-model");
+    await app.press("models-add");
     expect(app.layout("channels-name")).toMatchObject({ hidden: false, clipped: false });
     expect(app.storage()["fixture.channelWrites"]).toBeUndefined();
     expect(app.storage()["fixture.discoveries"]).toBeUndefined();

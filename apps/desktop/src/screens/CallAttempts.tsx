@@ -1,4 +1,4 @@
-import type { CallAttempt, CallRow, Gateway } from "cursor-byok/native";
+import type { CallAttempt, CallRow, DesktopGateway } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, Image, type JSX, resource, type Resource, Scroll, signal, Text, token, View, type ViewRef } from "nsh";
 import { Button, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -198,7 +198,7 @@ function Attempt(props: { attempt: CallAttempt }) {
   );
 }
 
-type CallAttemptsProps = { call: CallRow; query: Gateway["callAttempts"] };
+type CallAttemptsProps = { call: CallRow; query: DesktopGateway["callAttempts"] };
 
 export function CallAttempts(props: CallAttemptsProps) {
   return (
@@ -221,7 +221,7 @@ function AttemptHistory(props: CallAttemptsProps) {
   );
 }
 
-export function RequestAttempts(props: { callId: string; query: Gateway["callAttempts"]; idTestID: string; onHistory: (id: string) => void }) {
+export function RequestAttempts(props: { callId: string; query: DesktopGateway["callAttempts"]; idTestID: string; onHistory: (id: string) => void }) {
   const result = resource(() => props.callId, id => trimCallSearch(id) ? props.query(id) : []);
   return (
     <View class="min-h-0 flex-1 gap-2 px-[18px] py-3">

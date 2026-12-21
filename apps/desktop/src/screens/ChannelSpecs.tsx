@@ -1,4 +1,4 @@
-import type { DiscoveredModel } from "cursor-byok/native";
+import type { DiscoveredModel } from "../shell/GatewayTypes";
 import { Scroll, Text, View } from "nsh";
 import { Button, Dialog } from "nsh/base";
 import { t } from "nsh/i18n";

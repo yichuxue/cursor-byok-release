@@ -1,7 +1,54 @@
-import type { CallAttempt, CallExportDialog, CallExportResult, CallPage, CallQuery, CallRow, CallScope, ChannelDraft, ChannelRow, CursorProxyState, ExternalApiState, ModelContextHint, ModelLimits, ModelPricing, ModelPricingSnapshot, ModelTestMetrics, RemoteSshHost, RemoteSshRemoveResult, Snapshot, Usage } from "cursor-byok/native";
+import type {
+  AskQuestionSettings,
+  BackupExportRequest,
+  BackupExportResult,
+  BackupImportRequest,
+  BackupImportResult,
+  BackupInspectResult,
+  CallStorageInfo,
+  CaState,
+  ContextPreset,
+  GrokCliSettings,
+  HarnessState,
+  ImageGenPatch,
+  ImageGenState,
+  ModelsState,
+  SearchProviderView,
+  SubagentMode,
+  WebToolsPatch,
+  WebToolsState,
+} from "cursor-byok/native";
 import { fontScale, host, OffscreenCanvas, Storage } from "nsh";
 import { trimCallSearch } from "../screens/CallFormat";
 import { startDesktop } from "../shell/Application";
+import type {
+  AdvancedGateway,
+  AdvancedSnapshot,
+  CallAttempt,
+  CallExportDialog,
+  CallExportResult,
+  CallPage,
+  CallQuery,
+  CallRow,
+  CallScope,
+  ChannelDraft,
+  ChannelKeyDraft,
+  ChannelKeySummary,
+  ChannelRow,
+  CursorProxyState,
+  DesktopGateway,
+  DiscoveredKeyGroup,
+  DiscoveredModel,
+  ModelContextHint,
+  ModelLimits,
+  ModelPricing,
+  ModelPricingSnapshot,
+  ModelTestMetrics,
+  RemoteSshHost,
+  RemoteSshRemoveResult,
+  Snapshot,
+  Usage,
+} from "../shell/GatewayTypes";
 import type { UpdaterDriver } from "../shell/Updater";
 
 if (host.params.trackIntervals) {
@@ -45,17 +92,47 @@ let testChange = "";
 const tests: string[] = [];
 const channelWrites: string[] = [];
 const channelRevisions = new Map<string, number>();
-const channelKeys = new Map<string, string>([["north", "fixture-north-key"], ["south", "fixture-south-key"]]);
+let nextFixtureKeyId = 1;
+interface FixtureKeyRecord {
+  id: string;
+  label: string;
+  secret: string;
+  enabled: boolean;
+  models?: string[] | null;
+}
+function maskFixtureSecret(secret: string): string {
+  return secret.length <= 8 ? "••••" : `${secret.slice(0, 4)}••••${secret.slice(-4)}`;
+}
+const channelKeys = new Map<string, FixtureKeyRecord[]>([
+  ["north", [{ id: "key-north-1", label: "Key 1", secret: "fixture-north-key", enabled: true, models: null }]],
+  ["south", [{ id: "key-south-1", label: "Key 1", secret: "fixture-south-key", enabled: true, models: null }]],
+]);
+function hasEnabledFixtureKey(channelId: string): boolean {
+  return (channelKeys.get(channelId) ?? []).some(key => key.enabled && key.secret.trim().length > 0);
+}
+function fixtureKeySummaries(channelId: string): ChannelKeySummary[] {
+  return (channelKeys.get(channelId) ?? []).map(key => ({
+    id: key.id,
+    label: key.label,
+    maskedSecret: maskFixtureSecret(key.secret),
+    enabled: key.enabled,
+    models: key.models ?? null,
+  }));
+}
 const modelPrices = new Map<string, ModelPricing>();
 const priceReads: string[] = [];
 const priceWrites: string[] = [];
+const unknownPricing: ModelPricing = {
+  mode: "unknown",
+  inputPerMillion: "",
+  outputPerMillion: "",
+  cacheReadPerMillion: "",
+  cacheWritePerMillion: "",
+};
 const savedLimits = new Map<string, ModelLimits>();
 const declaredLimits = new Map<string, string>();
 const limitsReads: { id: string; version: string }[] = [];
 const limitsWrites: { id: string; version: string }[] = [];
-let globalPrices: ModelPricing | undefined;
-let globalPriceReads = 0;
-let globalPriceWrites = 0;
 const attemptReads: string[] = [];
 let attemptsFailed = false;
 let testInProgress = false;
@@ -104,19 +181,7 @@ let nextRemoteSshListError: string | null = null;
 const remoteSshOps: string[] = [];
 const cursorWrites: boolean[] = [];
 let cursorAppState = "unknown";
-const defaultExternalApi: ExternalApiState = {
-  enabled: false,
-  running: false,
-  stopping: false,
-  configuredPort: 0,
-  listeningPort: null,
-  hasApiKey: false,
-  error: null,
-};
-let externalApi: ExternalApiState = { ...defaultExternalApi };
-let externalGeneration = 0;
-const externalConfigs: { enabled: boolean; port: number; hasKey: boolean }[] = [];
-const listeners = new Set<{ listener: () => void; cursorState: (state: string) => void }>();
+const listeners = new Set<{ listener: () => void; cursorState?: (state: string) => void }>();
 let live = false;
 let unknownUsage = false;
 let pricing = "";
@@ -130,14 +195,6 @@ const overviewCancels: string[] = [];
 const pendingOverview = new Map<string, () => void>();
 let callReads = 0;
 const notify = () => listeners.forEach(subscription => subscription.listener());
-
-async function currentGlobalPrices(): Promise<ModelPricing> {
-  if (globalPrices) return globalPrices;
-  if (await Storage.getItem("fixture.noGlobalPrices") || await Storage.getItem("fixture.globalPriceMissing")) {
-    return { mode: "unknown", inputPerMillion: "", outputPerMillion: "", cacheReadPerMillion: "", cacheWritePerMillion: "" };
-  }
-  return { mode: "custom", inputPerMillion: "3", outputPerMillion: "15", cacheReadPerMillion: "0.3", cacheWritePerMillion: "3.75" };
-}
 
 const pendingFailOnce = new Set<string>();
 
@@ -315,7 +372,7 @@ function applySelection(ids: string[], enabled: boolean) {
 function reconcileDefault() {
   const enabled = enabledModels();
   if (!enabled.some(row => row.isDefault)) {
-    const nextDefault = enabled.find(row => !row.channelId || channelKeys.has(row.channelId)) ?? enabled[0];
+    const nextDefault = enabled.find(row => !row.channelId || hasEnabledFixtureKey(row.channelId)) ?? enabled[0];
     models = models.map(row => ({ ...row, isDefault: !!nextDefault && row.id === nextDefault.id }));
   }
 }
@@ -335,7 +392,7 @@ host.on("notifyChange", notify);
 
 host.on("cursorAppChanged", (state: string) => {
   cursorAppState = state;
-  listeners.forEach(subscription => subscription.cursorState(state));
+  listeners.forEach(subscription => subscription.cursorState?.(state));
 });
 
 host.on("setCaState", ({ state, command, silent }: { state: string; command?: string | null; silent?: boolean }) => {
@@ -347,25 +404,6 @@ host.on("setCaState", ({ state, command, silent }: { state: string; command?: st
 host.on("setRemoteSshHosts", ({ hosts, listError }: { hosts?: RemoteSshHost[]; listError?: string | null }) => {
   if (hosts) remoteSshHostsList = hosts.map(item => ({ ...item }));
   if (listError !== undefined) nextRemoteSshListError = listError;
-});
-
-host.on("replaceExternalApi", ({ silent, ...update }: Partial<ExternalApiState> & { port?: number; silent?: boolean }) => {
-  externalGeneration++;
-  const port = update.port;
-  if (port !== undefined) {
-    externalApi = {
-      enabled: true,
-      running: true,
-      stopping: false,
-      configuredPort: port,
-      listeningPort: port,
-      hasApiKey: true,
-      error: null,
-    };
-  } else {
-    externalApi = { ...externalApi, ...update };
-  }
-  if (!silent) notify();
 });
 
 host.on("testInProgress", (busy: boolean) => { testInProgress = busy; });
@@ -382,8 +420,17 @@ function validateDraft(draft: ChannelDraft, action: "discovery" | "save") {
     throw new Error(`channel ${action} failed`);
   }
   const sameScope = !!current && current.baseUrl === draft.baseUrl && current.protocol === draft.protocol && current.useFullUrl === draft.useFullUrl;
-  if (!sameScope && !draft.apiKey.trim()) throw new Error("credentials unavailable");
-  return sameScope && channelKeys.has(current.id);
+  const sameHost = !!current && (() => {
+    const left = URL.parse(current.baseUrl);
+    const right = URL.parse(draft.baseUrl);
+    return !!left?.host && !!right?.host && left.protocol === right.protocol && left.host === right.host;
+  })();
+  const savedKeys = current ? (channelKeys.get(current.id) ?? []) : [];
+  const hasUsableDraftKey = !!draft.apiKey.trim() || !!draft.apiKeys?.some(key => key.enabled && (
+    key.secret.trim().length > 0 || (sameHost && !!key.id && savedKeys.some(saved => saved.id === key.id))
+  ));
+  if (!sameScope && !hasUsableDraftKey) throw new Error("credentials unavailable");
+  return sameHost && hasEnabledFixtureKey(current.id);
 }
 
 function testTarget(row: FixtureModel) {
@@ -418,7 +465,393 @@ function currentCursorProxy(): CursorProxyState {
   };
 }
 
-const gateway = {
+interface AdvancedFixtureConfig {
+  preferredProxyPort?: number | null;
+  agentsWindow?: Partial<HarnessState["agentsWindow"]>;
+  grokCli?: Partial<HarnessState["grokCli"]>;
+  models?: Partial<ModelsState>;
+  webTools?: Partial<WebToolsState>;
+  imageGen?: Partial<ImageGenState>;
+  callDetailed?: boolean;
+  callStorage?: Partial<CallStorageInfo>;
+  backupExportPath?: string | null;
+  backupImportPath?: string | null;
+}
+
+function applySecretPatch(
+  current: { has: boolean; masked: string },
+  patch: string | null | undefined,
+): { has: boolean; masked: string } {
+  if (patch === undefined || patch === null) return current;
+  if (patch === "") return { has: false, masked: "" };
+  return { has: true, masked: `${patch.slice(0, 4)}…` };
+}
+
+function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): AdvancedGateway {
+  const advancedOps: string[] = [];
+  const recordOp = async (entry: string) => {
+    advancedOps.push(entry);
+    await Storage.setItem("fixture.advancedOps", JSON.stringify(advancedOps));
+  };
+
+  let preferredProxyPort: number | null = config.preferredProxyPort ?? null;
+  let agentsWindowState: HarnessState["agentsWindow"] = {
+    state: "disabled",
+    targetPaths: ["/Applications/Cursor.app/Contents/Resources/app/out/daemon.cjs"],
+    pendingAction: null,
+    manualCommand: null,
+    canRunInTerminal: true,
+    canOpenAppManagement: true,
+    ...config.agentsWindow,
+  };
+  let grokCliState: HarnessState["grokCli"] = {
+    supported: true,
+    installed: false,
+    rcPath: "/Users/fixture/.zshrc",
+    command: "source ~/.zshrc",
+    directOverride: false,
+    ...config.grokCli,
+    settings: {
+      promptSuggestions: true,
+      promptSuggestionsModel: null,
+      promptSuggestionsReasoningEffort: null,
+      turnSummary: true,
+      titleRefresh: true,
+      sessionRecap: true,
+      sessionSummaryModel: null,
+      sessionSummaryReasoningEffort: null,
+      ...config.grokCli?.settings,
+    },
+  };
+  let advancedModels: Omit<ModelsState, "defaultContext" | "defaultModel"> = {
+    autoReviewModel: config.models?.autoReviewModel ?? null,
+    autoReviewReasoningEffort: config.models?.autoReviewReasoningEffort ?? null,
+    commitMessageModel: config.models?.commitMessageModel ?? null,
+    commitMessageReasoningEffort: config.models?.commitMessageReasoningEffort ?? null,
+    askQuestion: {
+      enabledModes: ["agent", "plan"],
+      antiToolDescription: false,
+      guidance: "decisions",
+      antiUserRule: false,
+      antiSystemReminder: false,
+      autoRejectFirst: false,
+      ...config.models?.askQuestion,
+    },
+    subagentMode: config.models?.subagentMode ?? "async",
+    hideOfficialModels: config.models?.hideOfficialModels ?? false,
+  };
+  let webToolsState: WebToolsState = {
+    searchMode: "upstream",
+    searchProviders: [],
+    searchParallel: false,
+    searchMaxResults: 5,
+    fetchMode: "upstream",
+    fetchProvider: "builtin",
+    fetchAndiHasKey: false,
+    fetchAndiMaskedKey: "",
+    fetchAndiBaseUrl: null,
+    fetchJinaHasKey: false,
+    fetchJinaMaskedKey: "",
+    fetchFirecrawlHasKey: false,
+    fetchFirecrawlMaskedKey: "",
+    fetchFirecrawlBaseUrl: null,
+    ...config.webTools,
+  };
+  let imageGenState: ImageGenState = {
+    mode: "upstream",
+    protocol: "openai-images",
+    credentialSource: "provider",
+    providerId: null,
+    model: null,
+    baseUrl: null,
+    hasApiKey: false,
+    maskedApiKey: "",
+    ...config.imageGen,
+  };
+  let callDetailed = config.callDetailed ?? false;
+  let callStorage: CallStorageInfo = {
+    callCount: config.callStorage?.callCount ?? history.length,
+    requestCount: config.callStorage?.requestCount ?? 0,
+    chunkCount: config.callStorage?.chunkCount ?? 0,
+  };
+
+  function currentHarness(): HarnessState {
+    const active = cursor.cursorEnabled && caState === "ready";
+    return {
+      platform: "macos",
+      ca: caState as CaState,
+      integration: cursor.cursorEnabled ? (caState === "ready" ? "enabled" : "degraded") : "disabled",
+      settingsApplied: active,
+      proxyUrl: active ? proxyUrl : null,
+      proxyPort: active ? 49152 : null,
+      preferredProxyPort,
+      dataDir: "/Users/fixture/.cursor-byok",
+      caInstallCommand: caState === "ready" ? null : caInstallCommand,
+      agentsWindow: { ...agentsWindowState, targetPaths: [...agentsWindowState.targetPaths] },
+      grokCli: { ...grokCliState, settings: { ...grokCliState.settings } },
+    };
+  }
+
+  function currentModelsState(): ModelsState {
+    return {
+      ...advancedModels,
+      askQuestion: { ...advancedModels.askQuestion, enabledModes: [...advancedModels.askQuestion.enabledModes] },
+      defaultContext: defaultContextWindow as ContextPreset,
+      defaultModel: models.find(row => row.isDefault)?.id ?? null,
+    };
+  }
+
+  function currentSnapshot(): AdvancedSnapshot {
+    return {
+      harness: currentHarness(),
+      models: currentModelsState(),
+      webTools: { ...webToolsState, searchProviders: webToolsState.searchProviders.map(item => ({ ...item })) },
+      imageGen: { ...imageGenState },
+      callDetailed,
+      callStorage: { ...callStorage },
+    };
+  }
+
+  return {
+    async snapshot(): Promise<AdvancedSnapshot> {
+      await failOnce("advancedSnapshot");
+      return currentSnapshot();
+    },
+    async setPreferredPort(port: number | null): Promise<HarnessState> {
+      await recordOp(`setPreferredPort:${port ?? "null"}`);
+      await failOnce("advancedPreferredPort");
+      preferredProxyPort = port;
+      return currentHarness();
+    },
+    async setAgentsWindowEnabled(enabled: boolean): Promise<HarnessState> {
+      await recordOp(`setAgentsWindowEnabled:${enabled}`);
+      await failOnce("advancedAgentsWindow");
+      agentsWindowState = {
+        ...agentsWindowState,
+        state: enabled ? "enabled" : "disabled",
+        pendingAction: null,
+        manualCommand: null,
+      };
+      return currentHarness();
+    },
+    async runAgentsWindowCommand(): Promise<HarnessState> {
+      await recordOp("runAgentsWindowCommand");
+      await failOnce("advancedAgentsWindowRun");
+      agentsWindowState = {
+        ...agentsWindowState,
+        state: agentsWindowState.pendingAction === "restore" ? "disabled" : "enabled",
+        pendingAction: null,
+        manualCommand: null,
+      };
+      return currentHarness();
+    },
+    async openAppManagementSettings(): Promise<void> {
+      await recordOp("openAppManagementSettings");
+    },
+    async setGrokCliEnabled(enabled: boolean): Promise<HarnessState> {
+      await recordOp(`setGrokCliEnabled:${enabled}`);
+      await failOnce("advancedGrokCli");
+      grokCliState = { ...grokCliState, installed: enabled };
+      return currentHarness();
+    },
+    async setGrokCliSettings(settings: GrokCliSettings): Promise<HarnessState> {
+      await recordOp("setGrokCliSettings");
+      await failOnce("advancedGrokCliSettings");
+      grokCliState = { ...grokCliState, settings: { ...settings } };
+      return currentHarness();
+    },
+    async setHideOfficialModels(hide: boolean): Promise<ModelsState> {
+      await recordOp(`setHideOfficialModels:${hide}`);
+      await failOnce("advancedHideOfficial");
+      advancedModels = { ...advancedModels, hideOfficialModels: hide };
+      return currentModelsState();
+    },
+    async setAutoReviewModel(modelId: string | null): Promise<ModelsState> {
+      await recordOp(`setAutoReviewModel:${modelId ?? "null"}`);
+      await failOnce("advancedAutoReview");
+      advancedModels = { ...advancedModels, autoReviewModel: modelId };
+      return currentModelsState();
+    },
+    async setCommitMessageModel(modelId: string | null): Promise<ModelsState> {
+      await recordOp(`setCommitMessageModel:${modelId ?? "null"}`);
+      await failOnce("advancedCommitMessage");
+      advancedModels = { ...advancedModels, commitMessageModel: modelId };
+      return currentModelsState();
+    },
+    async setAskQuestion(settings: AskQuestionSettings): Promise<ModelsState> {
+      await recordOp("setAskQuestion");
+      await failOnce("advancedAskQuestion");
+      advancedModels = { ...advancedModels, askQuestion: { ...settings, enabledModes: [...settings.enabledModes] } };
+      return currentModelsState();
+    },
+    async setSubagentMode(mode: SubagentMode): Promise<ModelsState> {
+      await recordOp(`setSubagentMode:${mode}`);
+      await failOnce("advancedSubagentMode");
+      advancedModels = { ...advancedModels, subagentMode: mode };
+      return currentModelsState();
+    },
+    async updateWebTools(patch: WebToolsPatch): Promise<WebToolsState> {
+      await recordOp("updateWebTools");
+      await failOnce("advancedWebTools");
+      const existingByKind = new Map(webToolsState.searchProviders.map(item => [item.kind, item]));
+      const searchProviders: SearchProviderView[] = patch.searchProviders.map(item => {
+        const prev = existingByKind.get(item.kind);
+        const secret = applySecretPatch(
+          { has: prev?.hasApiKey ?? false, masked: prev?.maskedApiKey ?? "" },
+          item.apiKey,
+        );
+        return {
+          kind: item.kind,
+          enabled: item.enabled,
+          hasApiKey: secret.has,
+          maskedApiKey: secret.masked,
+          baseUrl: item.baseUrl ?? null,
+          modelId: item.modelId ?? null,
+          reasoningEffort: item.reasoningEffort ?? null,
+          grokProtocol: item.grokProtocol ?? null,
+          grokXSearch: item.grokXSearch ?? false,
+        };
+      });
+      const andi = applySecretPatch(
+        { has: webToolsState.fetchAndiHasKey, masked: webToolsState.fetchAndiMaskedKey },
+        patch.fetchAndiApiKey,
+      );
+      const jina = applySecretPatch(
+        { has: webToolsState.fetchJinaHasKey, masked: webToolsState.fetchJinaMaskedKey },
+        patch.fetchJinaApiKey,
+      );
+      const firecrawl = applySecretPatch(
+        { has: webToolsState.fetchFirecrawlHasKey, masked: webToolsState.fetchFirecrawlMaskedKey },
+        patch.fetchFirecrawlApiKey,
+      );
+      webToolsState = {
+        searchMode: patch.searchMode,
+        searchProviders,
+        searchParallel: patch.searchParallel,
+        searchMaxResults: patch.searchMaxResults,
+        fetchMode: patch.fetchMode,
+        fetchProvider: patch.fetchProvider,
+        fetchAndiHasKey: andi.has,
+        fetchAndiMaskedKey: andi.masked,
+        fetchAndiBaseUrl: patch.fetchAndiBaseUrl ?? null,
+        fetchJinaHasKey: jina.has,
+        fetchJinaMaskedKey: jina.masked,
+        fetchFirecrawlHasKey: firecrawl.has,
+        fetchFirecrawlMaskedKey: firecrawl.masked,
+        fetchFirecrawlBaseUrl: patch.fetchFirecrawlBaseUrl ?? null,
+      };
+      return { ...webToolsState, searchProviders: webToolsState.searchProviders.map(item => ({ ...item })) };
+    },
+    async updateImageGen(patch: ImageGenPatch): Promise<ImageGenState> {
+      await recordOp("updateImageGen");
+      await failOnce("advancedImageGen");
+      const secret = applySecretPatch(
+        { has: imageGenState.hasApiKey, masked: imageGenState.maskedApiKey },
+        patch.apiKey,
+      );
+      imageGenState = {
+        mode: patch.mode,
+        protocol: patch.protocol,
+        credentialSource: patch.credentialSource,
+        providerId: patch.providerId ?? null,
+        model: patch.model ?? null,
+        baseUrl: patch.baseUrl ?? null,
+        hasApiKey: secret.has,
+        maskedApiKey: secret.masked,
+      };
+      return { ...imageGenState };
+    },
+    async setCallDetailed(detailed: boolean): Promise<{ detailed: boolean; storage: CallStorageInfo }> {
+      await recordOp(`setCallDetailed:${detailed}`);
+      await failOnce("advancedCallDetailed");
+      callDetailed = detailed;
+      return { detailed: callDetailed, storage: { ...callStorage } };
+    },
+    async clearCallDetails(): Promise<{ detailed: boolean; storage: CallStorageInfo }> {
+      await recordOp("clearCallDetails");
+      await failOnce("advancedClearCallDetails");
+      callStorage = { ...callStorage, requestCount: 0, chunkCount: 0 };
+      return { detailed: callDetailed, storage: { ...callStorage } };
+    },
+    async clearAllCalls(): Promise<{ detailed: boolean; storage: CallStorageInfo }> {
+      await recordOp("clearAllCalls");
+      await failOnce("advancedClearAllCalls");
+      history.splice(0, history.length);
+      windowCalls.splice(0, windowCalls.length);
+      testCalls.splice(0, testCalls.length);
+      callStorage = { callCount: 0, requestCount: 0, chunkCount: 0 };
+      notify();
+      return { detailed: callDetailed, storage: { ...callStorage } };
+    },
+    async pickBackupExportPath(suggestedName: string): Promise<string | null> {
+      await recordOp(`pickBackupExportPath:${suggestedName}`);
+      return config.backupExportPath !== undefined ? config.backupExportPath : `/tmp/${suggestedName}`;
+    },
+    async pickBackupImportPath(): Promise<string | null> {
+      await recordOp("pickBackupImportPath");
+      return config.backupImportPath !== undefined ? config.backupImportPath : "/tmp/cursor-byok-backup.json";
+    },
+    async exportBackup(request: BackupExportRequest): Promise<BackupExportResult> {
+      await recordOp(`exportBackup:${request.path}`);
+      await failOnce("advancedExportBackup");
+      return {
+        path: request.path,
+        fileName: request.path.split("/").pop() ?? "cursor-byok-backup.json",
+        encrypted: !!request.password,
+        includesSecrets: request.includeSecrets,
+        customProviderCount: channels.length,
+        modelCount: enabledModels().length,
+        keyCount: request.includeSecrets ? channelKeys.size : 0,
+      };
+    },
+    async inspectBackup(path: string, password?: string | null): Promise<BackupInspectResult> {
+      await recordOp(`inspectBackup:${path}`);
+      await failOnce("advancedInspectBackup");
+      return {
+        status: "ready",
+        fileName: path.split("/").pop() ?? "cursor-byok-backup.json",
+        contentDigest: "fixture-digest",
+        formatVersion: 1,
+        exportedAt: "2026-12-21T00:00:00Z",
+        appVersion: "3.0.0",
+        encrypted: !!password,
+        includesSecrets: true,
+        preview: {
+          customProviderCount: channels.length,
+          modelCount: enabledModels().length,
+          keyCount: channelKeys.size,
+          sections: ["providers", "catalog", "web-tools", "image-gen", "grok-cli", "preferred-port", "ui"],
+        },
+      };
+    },
+    async importBackup(request: BackupImportRequest): Promise<BackupImportResult> {
+      await recordOp(`importBackup:${request.path}`);
+      await failOnce("advancedImportBackup");
+      notify();
+      return {
+        scope: request.scope,
+        mode: request.mode,
+        includesSecrets: true,
+        providersIncluded: true,
+        customProviderCount: channels.length,
+        addedProviders: 0,
+        updatedProviders: channels.length,
+        preservedProviders: 0,
+        modelCount: enabledModels().length,
+        importedClientState: {},
+      };
+    },
+    async setDefaultContext(preset: ContextPreset): Promise<ModelsState> {
+      await recordOp(`setDefaultContext:${preset}`);
+      defaultContextWindow = preset;
+      await Storage.setItem("fixture.defaultContextWindow", preset);
+      notify();
+      return currentModelsState();
+    },
+  };
+}
+
+const gateway: DesktopGateway = {
   async start() {
     await Storage.setItem("fixture.starts", String(++starts));
     if (await Storage.getItem("fixture.slowStart")) await new Promise<void>(resolve => setTimeout(resolve, 750));
@@ -430,10 +863,10 @@ const gateway = {
     started = true;
     reconcileDefault();
   },
-  onChange(listener: () => void, cursorState: (state: string) => void) {
+  onChange(listener: () => void, cursorState?: (state: string) => void) {
     const subscription = { listener, cursorState };
     listeners.add(subscription);
-    cursorState(cursorAppState);
+    cursorState?.(cursorAppState);
     void Storage.setItem("fixture.listeners", String(listeners.size));
     return () => {
       listeners.delete(subscription);
@@ -448,11 +881,11 @@ const gateway = {
       ...cursor,
       defaultContextWindow,
       cursorProxy: currentCursorProxy(),
-      externalApi: { ...externalApi },
       channels: channels.map(channel => ({
         ...channel,
         revision: channelRevision(channel.id),
-        hasEnabledGrant: channelKeys.has(channel.id),
+        hasEnabledGrant: hasEnabledFixtureKey(channel.id),
+        keys: fixtureKeySummaries(channel.id),
         defaultModel: models.find(row => row.channelId === channel.id && row.isDefault)?.model ?? "",
       })),
       models: enabledModels().map(testTarget),
@@ -615,25 +1048,79 @@ const gateway = {
     if (await Storage.getItem("fixture.overviewCancelFailure")) throw new Error("fixture overview cancellation failed");
     pendingOverview.get(requestId)?.();
   },
-  async channelApiKey(id: string): Promise<string | null> {
+  async channelApiKeys(id: string): Promise<ChannelKeyDraft[]> {
     if (await Storage.getItem("fixture.slowKeyRead")) await new Promise<void>(resolve => setTimeout(resolve, 400));
     if (await Storage.getItem("fixture.keyError") === "credentials unavailable") throw new Error("credentials unavailable");
-    return channelKeys.get(id) ?? null;
+    return (channelKeys.get(id) ?? []).map(key => ({
+      id: key.id,
+      label: key.label,
+      secret: key.secret,
+      enabled: key.enabled,
+      models: key.models ?? null,
+    }));
   },
-  async discoverChannel(draft: ChannelDraft) {
+  async discoverChannel(draft: ChannelDraft): Promise<DiscoveredKeyGroup[]> {
     const { id, revision, baseUrl, useFullUrl, protocol } = draft;
     const index = discoveries.push(id) - 1;
     await Storage.setItem("fixture.discoveries", JSON.stringify(discoveries));
     await Storage.setItem("fixture.discoveryDraft", JSON.stringify({ id, revision, baseUrl, useFullUrl, protocol }));
     const hasSavedKey = validateDraft(draft, "discovery");
-    if (!draft.apiKey.trim() && !hasSavedKey) throw new Error("channel discovery failed");
+    const enteredSecret = draft.apiKey.trim() || draft.apiKeys?.find(key => key.enabled && key.secret.trim())?.secret.trim() || "";
+    if (!enteredSecret && !hasSavedKey) throw new Error("channel discovery failed");
     await failOnce("discover");
     if (await Storage.getItem("fixture.discoveryFailure")) throw new Error("fixture discovery failure");
     const known = channels.find(channel => channel.id === id)?.models.map(item => item.model) ?? [];
     if (await Storage.getItem("fixture.slowDiscovery")) await new Promise<void>(resolve => setTimeout(resolve, 750));
+    const savedById = new Map((id ? channelKeys.get(id) ?? [] : []).map(key => [key.id, key]));
+    const enabledKeys = (draft.apiKeys ?? []).filter(
+      key => key.enabled && (key.secret.trim().length > 0 || (!!key.id && savedById.has(key.id))),
+    );
+    const byKeyRaw = await Storage.getItem("fixture.discoveryByKey");
+    if (byKeyRaw) {
+      const byKey = JSON.parse(byKeyRaw) as Record<string, DiscoveredModel[] | { error: string } | "error">;
+      const targets = enabledKeys.length > 0
+        ? enabledKeys
+        : [{ slotId: "k-1", label: "Key 1", secret: enteredSecret, enabled: true }];
+      const groups: DiscoveredKeyGroup[] = [];
+      let anyOk = false;
+      for (const [idx, key] of targets.entries()) {
+        const resolvedSecret = key.secret.trim() || (key.id ? savedById.get(key.id)?.secret ?? "" : "");
+        const spec = byKey[resolvedSecret] ?? byKey[key.label.trim()];
+        if (spec === "error" || (spec && !Array.isArray(spec) && "error" in spec)) {
+          groups.push({
+            slotId: key.slotId || key.id || `k-${idx + 1}`,
+            ...(key.id ? { keyId: key.id } : {}),
+            label: key.label.trim() || `Key ${idx + 1}`,
+            models: [],
+            error: spec === "error" ? "fixture key discovery failure" : spec.error,
+          });
+        } else {
+          anyOk = true;
+          groups.push({
+            slotId: key.slotId || key.id || `k-${idx + 1}`,
+            ...(key.id ? { keyId: key.id } : {}),
+            label: key.label.trim() || `Key ${idx + 1}`,
+            models: Array.isArray(spec) ? spec : [],
+            error: null,
+          });
+        }
+      }
+      if (!anyOk) throw new Error("fixture discovery failure");
+      return groups;
+    }
     const response = JSON.parse(await Storage.getItem("fixture.discoveryResponses") ?? "[]")[index];
     if (response === "error") throw new Error("fixture discovery failure");
-    return response ?? Array.from(new Set([...known, "gamma-3", "delta-4"]), id => ({ id }));
+    const modelsList: DiscoveredModel[] = response ?? Array.from(new Set([...known, "gamma-3", "delta-4"]), modelId => ({ id: modelId }));
+    if (enabledKeys.length > 0) {
+      return enabledKeys.map((key, idx) => ({
+        slotId: key.slotId || key.id || `k-${idx + 1}`,
+        ...(key.id ? { keyId: key.id } : {}),
+        label: key.label.trim() || `Key ${idx + 1}`,
+        models: modelsList,
+        error: null,
+      }));
+    }
+    return [{ slotId: "k-1", label: "Key 1", models: modelsList, error: null }];
   },
   async saveChannel(draft: ChannelDraft, selected: string[], declaredContexts: ModelContextHint[] = []) {
     const { id, name, baseUrl, protocol, useFullUrl } = draft;
@@ -645,7 +1132,44 @@ const gateway = {
     const current = channels.find(channel => channel.id === id);
     const channelId = id || `channel-${channels.length + 1}`;
     validateDraft(draft, "save");
-    if (draft.apiKey.trim()) channelKeys.set(channelId, draft.apiKey.trim());
+    if (draft.apiKeys && draft.apiKeys.length > 0) {
+      const existingById = new Map((channelKeys.get(channelId) ?? []).map(key => [key.id, key]));
+      const nextKeys: FixtureKeyRecord[] = [];
+      for (const [index, key] of draft.apiKeys.entries()) {
+        const existing = key.id ? existingById.get(key.id) : undefined;
+        const secretRotated = key.secret.trim().length > 0 && key.secret.trim() !== existing?.secret;
+        const secret = key.secret.trim() || existing?.secret || "";
+        if (!secret) continue;
+        const nextModels = key.models !== undefined
+          ? (key.models && key.models.length > 0 ? [...new Set(key.models)] : null)
+          : (secretRotated ? null : (existing?.models ?? null));
+        nextKeys.push({
+          id: existing?.id ?? `key-${channelId}-${nextFixtureKeyId++}`,
+          label: key.label.trim() || `Key ${index + 1}`,
+          secret,
+          enabled: key.enabled,
+          models: nextModels,
+        });
+      }
+      if (nextKeys.length > 0) {
+        channelKeys.set(channelId, nextKeys);
+        await Storage.setItem("fixture.savedKeys", JSON.stringify(nextKeys.map(({ id: keyId, label, enabled, models: keyModels }) => ({
+          id: keyId,
+          label,
+          enabled,
+          models: keyModels ?? null,
+        }))));
+      }
+    } else if (draft.apiKey.trim()) {
+      const existing = channelKeys.get(channelId)?.[0];
+      channelKeys.set(channelId, [{
+        id: existing?.id ?? `key-${channelId}-${nextFixtureKeyId++}`,
+        label: existing?.label || "Key 1",
+        secret: draft.apiKey.trim(),
+        enabled: true,
+        models: null,
+      }]);
+    }
     const known = new Map(current?.models.map(item => [item.model, item.id]));
     const next = {
       id: channelId, name: name || new URL(baseUrl).host, baseUrl, protocol, useFullUrl, defaultModel: "",
@@ -725,36 +1249,20 @@ const gateway = {
     if (await Storage.getItem("fixture.modelWriteFailure")) throw new Error("fixture default failure");
     models = models.map(model => ({ ...model, isDefault: model.id === id }));
   },
-  async globalPricing() {
-    const first = ++globalPriceReads === 1;
-    await Storage.setItem("fixture.globalPriceReads", String(globalPriceReads));
-    if (first && await Storage.getItem("fixture.slowGlobalPriceRead")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    if (first && await Storage.getItem("fixture.globalPriceReadFailure")) throw new Error("PRIVATE_PRICE_ERROR");
-    return currentGlobalPrices();
-  },
-  async setGlobalPricing(value: ModelPricing) {
-    const first = ++globalPriceWrites === 1;
-    await Storage.setItem("fixture.globalPriceWrites", String(globalPriceWrites));
-    if (first && await Storage.getItem("fixture.slowGlobalPriceWrite")) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    if (first && await Storage.getItem("fixture.globalPriceWriteFailure")) throw new Error("PRIVATE_PRICE_ERROR");
-    globalPrices = { ...value };
-    await Storage.setItem("fixture.globalPriceSaved", JSON.stringify(value));
-  },
   async modelPricing(id: string): Promise<ModelPricingSnapshot> {
     priceReads.push(id);
     await Storage.setItem("fixture.priceReads", JSON.stringify(priceReads));
     if (priceReads.length === 1 && await Storage.getItem("fixture.priceReadFailure")) throw new Error("PRIVATE_PRICE_ERROR");
     if (await Storage.getItem("fixture.slowPriceRead") === id) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    const inherited = { ...await currentGlobalPrices(), mode: "inherit" };
-    return { modelOverride: modelPrices.get(id), inherited };
+    return { modelOverride: modelPrices.get(id) ?? null, inherited: { ...unknownPricing } };
   },
   async setModelPricing(id: string, value: ModelPricing) {
     priceWrites.push(id);
     await Storage.setItem("fixture.priceWrites", JSON.stringify(priceWrites));
     if (await Storage.getItem("fixture.slowPriceWrite")) await new Promise<void>(resolve => setTimeout(resolve, 750));
     if (priceWrites.length === 1 && await Storage.getItem("fixture.priceWriteFailure")) throw new Error("PRIVATE_PRICE_ERROR");
-    if (value.mode === "inherit") modelPrices.delete(id);
-    else modelPrices.set(id, value);
+    if (value.mode === "custom") modelPrices.set(id, { ...value });
+    else modelPrices.delete(id);
     await Storage.setItem("fixture.priceSaved", JSON.stringify({ id, ...value }));
   },
   async modelLimits(id: string, version: string): Promise<ModelLimits> {
@@ -781,54 +1289,6 @@ const gateway = {
       notify();
     }
     await Storage.setItem("fixture.limitsSaved", JSON.stringify({ id, contextWindowTokens, maxOutputTokens }));
-  },
-  async configureExternalApi(enabled: boolean, port: number, apiKey: string) {
-    externalConfigs.push({ enabled, port, hasKey: apiKey.length > 0 });
-    await Storage.setItem("fixture.externalConfigs", JSON.stringify(externalConfigs));
-    if (enabled) {
-      if (host.params.slowExternalStart) await new Promise<void>(resolve => setTimeout(resolve, 750));
-      if (await Storage.getItem("fixture.externalStopOnFail") && (externalApi.enabled || externalApi.running)) {
-        externalApi = { ...externalApi, running: false, stopping: false, listeningPort: null };
-        notify();
-      }
-      await failOnce("externalStart");
-      const validPort = Number.isInteger(port) && (port === 0 || (port >= 1024 && port <= 65535));
-      const validKey = apiKey === "" ? externalApi.hasApiKey : /^[A-Za-z0-9_-]{32,128}$/.test(apiKey);
-      if (!validPort || !validKey) throw new Error("invalid external settings");
-      externalGeneration++;
-      externalApi = {
-        enabled: true,
-        running: true,
-        stopping: false,
-        configuredPort: port,
-        listeningPort: port || 49221,
-        hasApiKey: true,
-        error: null,
-      };
-      notify();
-      return;
-    }
-    await failOnce("externalStop");
-    const generation = externalGeneration;
-    if (externalApi.running || externalApi.enabled) {
-      externalApi = { ...externalApi, stopping: true };
-      notify();
-    }
-    if (host.params.holdExternalStop) await new Promise<void>(resolve => {
-      const release = host.on("releaseExternalStop", () => { release(); resolve(); });
-    });
-    else if (host.params.slowExternalStop) await new Promise<void>(resolve => setTimeout(resolve, 750));
-    if (externalGeneration !== generation) return;
-    externalApi = {
-      ...externalApi,
-      enabled: false,
-      running: false,
-      stopping: false,
-      configuredPort: port,
-      listeningPort: null,
-      error: null,
-    };
-    notify();
   },
   async setCursorEnabled(enabled: boolean) {
     cursorWrites.push(enabled);
@@ -903,7 +1363,7 @@ const gateway = {
     if (!selected?.origin || selected.testVersion !== testVersion) {
       throw new Error("model test target changed");
     }
-    if (selected.channelId && !channelKeys.has(selected.channelId)) throw new Error("model test failed");
+    if (selected.channelId && !hasEnabledFixtureKey(selected.channelId)) throw new Error("model test failed");
     let cancelled = false;
     activeTests.set(id, () => { cancelled = true; });
     try {
@@ -923,6 +1383,22 @@ const gateway = {
         return { callId: current.id, status: "failed", issue: error instanceof Error ? error.message : "model test failed" };
       }
       notify();
+      const probeFailure = await Storage.getItem("fixture.probeDetailFailure");
+      if (probeFailure) {
+        return {
+          callId: "",
+          status: "failed",
+          issue: null,
+          detail: probeFailure,
+          metrics: {
+            durationMs: 240,
+            firstValidResponseMs: null,
+            outputTokens: "0",
+            tokensEstimated: false,
+            tokensPerSecond: null,
+          },
+        };
+      }
       if (await Storage.getItem("fixture.failed")) {
         Object.assign(current, { status: "error", sendState: "response_received", httpStatus: 503 });
         notify();
@@ -962,8 +1438,8 @@ const gateway = {
     }
     for (const stop of [...activeTests.values()]) stop();
   },
+  async setAppearance() {},
   async shutdown() {
-    externalApi = { ...externalApi, running: false, stopping: false, listeningPort: null };
     if (await Storage.getItem("fixture.slowShutdown")) await new Promise<void>(resolve => setTimeout(resolve, 1000));
     await Storage.setItem("fixture.shutdown", "done");
   },
@@ -980,15 +1456,14 @@ void Promise.all([
   Storage.getItem("fixture.missingKey"), Storage.getItem("fixture.alphaHistory"), Storage.getItem("fixture.metricSamples"),
   Storage.getItem("fixture.metricPartial"), Storage.getItem("fixture.calls"),
   Storage.getItem("fixture.caState"),
-  Storage.getItem("fixture.externalApi"),
   Storage.getItem("fixture.remoteSshHosts"),
   Storage.getItem("fixture.updater"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialExternal, initialRemoteSshHosts, initialUpdater]) => {
+  Storage.getItem("fixture.advanced"),
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialRemoteSshHosts, initialUpdater, initialAdvanced]) => {
   if (initialCaState) {
     caState = initialCaState;
     caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
   }
-  if (initialExternal) externalApi = { ...defaultExternalApi, ...JSON.parse(initialExternal) };
   if (initialRemoteSshHosts) remoteSshHostsList = JSON.parse(initialRemoteSshHosts);
   if (metricSamples === "yes" || metricPartial === "yes") prepareMetricSamples(metricPartial === "yes");
   if (calls) {
@@ -1088,7 +1563,9 @@ void Promise.all([
         channels[0] = { ...channels[0], protocol: "openai-responses" };
         models[0] = { ...models[0], protocol: channels[0].protocol };
       }
-      if (["origin", "protocol"].includes(change)) channelKeys.set("north", "fixture-north-key");
+      if (["origin", "protocol"].includes(change)) {
+        channelKeys.set("north", [{ id: "key-north-1", label: "Key 1", secret: "fixture-north-key", enabled: true }]);
+      }
       if (["origin", "protocol", "version"].includes(change)) advanceRevision("north");
       if (change === "removed") applySelection(["alpha"], false);
       if (!missed) notify();
@@ -1103,6 +1580,13 @@ void Promise.all([
       editorInferenceObserved: observed === "editor",
       editorUnsupportedMode: unsupported === "editor",
     };
+  }
+  if (host.params.advanced !== false) {
+    const paramConfig = typeof host.params.advanced === "object" && host.params.advanced !== null
+      ? host.params.advanced as AdvancedFixtureConfig
+      : {};
+    const storageConfig = initialAdvanced ? JSON.parse(initialAdvanced) as AdvancedFixtureConfig : {};
+    gateway.advanced = createMockAdvancedGateway({ ...paramConfig, ...storageConfig });
   }
   let updaterDriver: UpdaterDriver | undefined;
   if (initialUpdater) {

@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       tag:
-        description: Existing unpublished release tag to build (e.g. v2.0.4)
+        description: Existing unpublished release tag to build (e.g. v3.0.0)
         required: true
         type: string
       force_publish:
@@ -22,6 +22,9 @@ permissions:
 concurrency:
   group: desktop-release
   cancel-in-progress: false
+
+env:
+  NSH_VERSION: "0.9.0"
 
 jobs:
   prepare:
@@ -153,8 +156,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: "apps/desktop/ext/cursor-byok-native -> target"
-          prefix-key: release-registry-v2
+          workspaces: ". -> target"
+          prefix-key: release-registry-v3
           cache-targets: "false"
           cache-bin: "false"
 
@@ -165,7 +168,6 @@ jobs:
       - name: Install pinned NSH CLI
         working-directory: ${{ runner.temp }}
         env:
-          NSH_VERSION: 0.9.0
           NSH_SHA256: eed54ce5bdcafee33fcc99d63203b5bfcae478cb805c72df35c8b65aa27a9913
         run: |
           curl --fail --silent --show-error --location --retry 3 \
@@ -174,7 +176,7 @@ jobs:
           tar -xzf nsh.tar.gz
           echo "$RUNNER_TEMP/nsh/bin" >> "$GITHUB_PATH"
 
-      - name: Check source and prepare locked NSH native dependency graph
+      - name: Check source and prepare locked desktop dependency graph
         shell: bash
         env:
           TARGET: ${{ matrix.target }}
@@ -187,8 +189,8 @@ jobs:
           test ! -L target
           test ! -L target/publish
           test ! -e target/publish
-          cargo tree --locked --manifest-path apps/desktop/ext/cursor-byok-native/Cargo.toml \
-            --package cursor-byok-native --target "$TARGET" --edges normal,build --prefix none >/dev/null
+          cargo tree --locked --manifest-path apps/desktop/Cargo.toml \
+            --package nsh-app-cursor-byok --target "$TARGET" --edges normal,build --prefix none >/dev/null
 
       - name: Stage macOS NSH app & DMG
         shell: bash
@@ -277,8 +279,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
         with:
-          workspaces: "apps/desktop/ext/cursor-byok-native -> target"
-          prefix-key: release-registry-v2
+          workspaces: ". -> target"
+          prefix-key: release-registry-v3
           cache-targets: "false"
           cache-bin: "false"
 
@@ -289,7 +291,6 @@ jobs:
       - name: Install pinned NSH CLI
         shell: pwsh
         env:
-          NSH_VERSION: 0.9.0
           NSH_SHA256: 2fded0e8d9634a81e4d9cabba297a7e1a17786664f318eb19851c873e856a8c4
         run: |
           $ErrorActionPreference = "Stop"
@@ -308,7 +309,7 @@ jobs:
           }
           Add-Content -Path $env:GITHUB_PATH -Value $binDir
 
-      - name: Check source and prepare locked NSH native dependency graph
+      - name: Check source and prepare locked desktop dependency graph
         shell: pwsh
         env:
           EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
@@ -319,8 +320,8 @@ jobs:
           $changes = (git status --porcelain --untracked-files=normal --ignore-submodules=none)
           if ($changes) { throw "checkout is not clean" }
           if (Test-Path -LiteralPath "target\publish") { throw "target\publish already exists" }
-          cargo tree --locked --manifest-path apps/desktop/ext/cursor-byok-native/Cargo.toml `
-            --package cursor-byok-native --target x86_64-pc-windows-msvc --edges normal,build --prefix none | Out-Null
+          cargo tree --locked --manifest-path apps/desktop/Cargo.toml `
+            --package nsh-app-cursor-byok --target x86_64-pc-windows-msvc --edges normal,build --prefix none | Out-Null
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
       - name: Ensure NSIS (makensis) is available
@@ -389,6 +390,12 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           ref: ${{ needs.prepare.outputs.commit }}
+
+      - name: Install Linux build dependencies
+        run: |
+          set -euo pipefail
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends build-essential cmake
 
       - uses: dtolnay/rust-toolchain@b725eda525362e7cf34af9a7243cac1e3f01a7ec # stable
 

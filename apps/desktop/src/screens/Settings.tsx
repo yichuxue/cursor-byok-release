@@ -1,12 +1,11 @@
-import type { Snapshot } from "cursor-byok/native";
+import type { AdvancedGateway, Snapshot } from "../shell/GatewayTypes";
 import { cleanup, effect, platform, Scroll, setColorScheme, signal, Storage, Text, View, type ViewRef } from "nsh";
 import { Button, Radio, RadioGroup } from "nsh/base";
 import { setLocale, t } from "nsh/i18n";
 import { scrollbar } from "../ui/Scrollbar";
 import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 import { type UpdaterController, UpdaterSettingsCard } from "../shell/Updater";
-import { ExternalApi, type ExternalApiActions } from "./ExternalApi";
-import { GlobalPricing, type GlobalPricingActions } from "./GlobalPricing";
+import { AdvancedSettings } from "./AdvancedSettings";
 import { LaunchAtLogin } from "./LaunchAtLogin";
 import { preference } from "./Preferences";
 import { RemoteSsh, type RemoteSshActions } from "./RemoteSsh";
@@ -34,9 +33,9 @@ const contextPresets = [
   { value: "1m", label: "1M" },
 ] as const;
 
-const language = preference("language", languages, value => setLocale(value === "system" ? null : value), Storage);
+export const language = preference("language", languages, value => setLocale(value === "system" ? null : value), Storage);
 export const theme = preference("theme", themes, setColorScheme, Storage);
-const startup = preference("startup", startupChoices, undefined, Storage);
+export const startup = preference("startup", startupChoices, undefined, Storage);
 const preferences = [language, theme, startup];
 
 export async function restorePreferences() {
@@ -174,6 +173,7 @@ function CursorIntegration(props: {
   caRequired: number;
   blocked: boolean;
   initializeCa: () => void;
+  onCaAlertShown?: () => void;
 }) {
   const toast = useToast();
   let card: ViewRef | undefined;
@@ -182,7 +182,11 @@ function CursorIntegration(props: {
   const installCommand = () => caState() !== "ready" && props.data.cursorProxy.caInstallCommand
     ? props.data.cursorProxy.caInstallCommand : undefined;
   effect(() => {
-    if (props.caRequired > 0 && caState() !== "ready") {
+    if (caState() === "ready") {
+      toast.clear("cursor-ca-required");
+      return;
+    }
+    if (props.caRequired > 0) {
       card?.reveal({ vertical: "nearest", animated: false });
       toast.show({
         id: "cursor-ca-required",
@@ -191,8 +195,7 @@ function CursorIntegration(props: {
         message: () => t("cursorProxy.requireTrust"),
         timeout: DEFAULT_TOAST_TIMEOUT,
       });
-    } else {
-      toast.clear("cursor-ca-required");
+      props.onCaAlertShown?.();
     }
   });
   cleanup(() => toast.clear("cursor-ca-required"));
@@ -286,58 +289,170 @@ function DefaultContext(props: {
   );
 }
 
-export function Settings(props: {
-  snapshot: () => Snapshot | undefined;
-  blocked: boolean;
-  externalApi: ExternalApiActions;
-  remoteSsh: RemoteSshActions;
-  globalPricing: GlobalPricingActions;
-  setDefaultContextWindow: (preset: string) => void;
-  caRequired: number;
-  initializeCa: () => void;
-  updater: UpdaterController;
+const settingsTabs = [
+  { id: "general", label: () => t("settings.tabGeneral") },
+  { id: "proxy", label: () => t("settings.tabProxy") },
+  { id: "models", label: () => t("settings.tabModels") },
+  { id: "tools", label: () => t("settings.tabTools") },
+  { id: "data", label: () => t("settings.tabData") },
+] as const;
+
+export type SettingsTab = (typeof settingsTabs)[number]["id"];
+
+function SettingsSidebar(props: {
+  current: SettingsTab;
+  select: (tab: SettingsTab) => void;
 }) {
   return (
-    <Scroll testID="settings-scroll" scrollbar={scrollbar(t("nav.settings"))} class="-mr-3 min-h-0 flex-1" contentClass="gap-4 pb-4 pr-3">
-      <View selectable class="rounded-[14px] border border-border bg-card">
-        <PreferenceRow title={t("settings.language")} preference={language} />
-        <View class="h-px bg-border" />
-        <PreferenceRow title={t("settings.theme")} preference={theme} />
-        <View class="h-px bg-border" />
-        <PreferenceRow title={t("settings.startup")} preference={startup} />
-        <Text testID="settings-startup-hint" role="text" class="px-[18px] pb-3.5 text-xs text-muted-foreground">
-          {t("settings.startupHint")}
-        </Text>
-      </View>
-      <LaunchAtLogin />
-      <UpdaterSettingsCard updater={props.updater} />
-      <If when={props.snapshot()}>
-        {data => (
-          <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
-            initializeCa={props.initializeCa} />
-        )}
-      </If>
-      <If when={props.snapshot()}>
-        {data => (
-          <RemoteSsh
-            proxyUrl={data().cursorProxy.proxyUrl}
-            caState={data().cursorProxy.caState}
-            blocked={props.blocked}
-            actions={props.remoteSsh}
-          />
-        )}
-      </If>
-      <If when={props.snapshot()}>
-        {data => <ExternalApi current={data().externalApi} actions={props.externalApi} />}
-      </If>
-      <If when={props.snapshot()}>
-        {data => (
-          <DefaultContext value={data().defaultContextWindow} blocked={props.blocked} select={props.setDefaultContextWindow} />
-        )}
-      </If>
-      <If when={props.snapshot()}>
-        <GlobalPricing actions={props.globalPricing} blocked={props.blocked} />
-      </If>
-    </Scroll>
+    <View class="w-[152px] shrink-0 self-start rounded-[14px] border border-border bg-card p-1.5">
+      <RadioGroup
+        testID="settings-tabs"
+        axis="vertical"
+        accessibilityLabel={t("settings.tabGroup")}
+        style={{ userSelect: "none" }}
+        class="gap-1"
+      >
+        <Each of={settingsTabs}>
+          {item => {
+            const active = () => props.current === item().id;
+            return (
+              <Radio
+                testID={`settings-tab-${item().id}`}
+                checked={active()}
+                accessibilityLabel={item().label()}
+                onChange={({ checked }) => { if (checked) props.select(item().id); }}
+                class={`group h-9 flex-row items-center gap-2 rounded-[9px] border px-2.5 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary ${
+                  active()
+                    ? "cursor-default border-foreground/[0.12] bg-selected shadow-sm"
+                    : "cursor-pointer border-transparent bg-transparent hover:bg-foreground/[0.06] active:bg-foreground/[0.10]"
+                }`}
+              >
+                <View class={`h-3.5 w-[3px] shrink-0 rounded-full transition-colors duration-150 ${active() ? "bg-primary" : "bg-transparent"}`} />
+                <Text class={`min-w-0 flex-1 truncate text-[13px] font-medium transition-colors duration-150 ${
+                  active() ? "text-foreground" : "text-muted-foreground group-hover:text-foreground"
+                }`}>
+                  {item().label()}
+                </Text>
+              </Radio>
+            );
+          }}
+        </Each>
+      </RadioGroup>
+    </View>
+  );
+}
+
+export function Settings(props: {
+  tab: SettingsTab;
+  selectTab: (tab: SettingsTab) => void;
+  snapshot: () => Snapshot | undefined;
+  blocked: boolean;
+  remoteSsh: RemoteSshActions;
+  setDefaultContextWindow: (preset: string) => void;
+  caRequired: number;
+  onCaAlertShown?: () => void;
+  initializeCa: () => void;
+  updater: UpdaterController;
+  advanced?: AdvancedGateway;
+  refreshTick?: number;
+  onAdvancedMutated?: () => void;
+}) {
+  return (
+    <View class="min-h-0 flex-1 flex-row gap-4">
+      <SettingsSidebar current={props.tab} select={props.selectTab} />
+      <Scroll testID="settings-scroll" scrollbar={scrollbar(t("nav.settings"))} class="-mr-3 min-h-0 flex-1" contentClass="gap-4 pb-4 pr-3">
+        <If when={props.tab === "general"}>
+          <View selectable class="rounded-[14px] border border-border bg-card">
+            <PreferenceRow title={t("settings.language")} preference={language} />
+            <View class="h-px bg-border" />
+            <PreferenceRow title={t("settings.theme")} preference={theme} />
+            <View class="h-px bg-border" />
+            <PreferenceRow title={t("settings.startup")} preference={startup} />
+            <Text testID="settings-startup-hint" role="text" class="px-[18px] pb-3.5 text-xs text-muted-foreground">
+              {t("settings.startupHint")}
+            </Text>
+          </View>
+          <LaunchAtLogin />
+          <UpdaterSettingsCard updater={props.updater} />
+        </If>
+        <If when={props.tab === "proxy"}>
+          <If when={props.snapshot()}>
+            {data => (
+              <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
+                initializeCa={props.initializeCa} onCaAlertShown={props.onCaAlertShown} />
+            )}
+          </If>
+          <If when={props.advanced}>
+            {advanced => (
+              <AdvancedSettings
+                advanced={advanced()}
+                models={props.snapshot()?.models ?? []}
+                blocked={props.blocked}
+                section="proxy"
+                refreshTick={props.refreshTick}
+                onMutated={props.onAdvancedMutated}
+              />
+            )}
+          </If>
+          <If when={props.snapshot()}>
+            {data => (
+              <RemoteSsh
+                proxyUrl={data().cursorProxy.proxyUrl}
+                caState={data().cursorProxy.caState}
+                blocked={props.blocked}
+                actions={props.remoteSsh}
+              />
+            )}
+          </If>
+        </If>
+        <If when={props.tab === "models"}>
+          <If when={props.snapshot()}>
+            {data => (
+              <DefaultContext value={data().defaultContextWindow} blocked={props.blocked} select={props.setDefaultContextWindow} />
+            )}
+          </If>
+          <If when={props.advanced}>
+            {advanced => (
+              <AdvancedSettings
+                advanced={advanced()}
+                models={props.snapshot()?.models ?? []}
+                blocked={props.blocked}
+                section="models"
+                refreshTick={props.refreshTick}
+                onMutated={props.onAdvancedMutated}
+              />
+            )}
+          </If>
+        </If>
+        <If when={props.tab === "tools"}>
+          <If when={props.advanced}>
+            {advanced => (
+              <AdvancedSettings
+                advanced={advanced()}
+                models={props.snapshot()?.models ?? []}
+                blocked={props.blocked}
+                section="tools"
+                refreshTick={props.refreshTick}
+                onMutated={props.onAdvancedMutated}
+              />
+            )}
+          </If>
+        </If>
+        <If when={props.tab === "data"}>
+          <If when={props.advanced}>
+            {advanced => (
+              <AdvancedSettings
+                advanced={advanced()}
+                models={props.snapshot()?.models ?? []}
+                blocked={props.blocked}
+                section="data"
+                refreshTick={props.refreshTick}
+                onMutated={props.onAdvancedMutated}
+              />
+            )}
+          </If>
+        </If>
+      </Scroll>
+    </View>
   );
 }

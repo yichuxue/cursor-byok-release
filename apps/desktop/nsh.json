@@ -1,27 +1,26 @@
 {
   "name": "Cursor BYOK",
   "id": "dev.cursorbyok.desktop",
-  "version": "2.0.5",
+  "version": "3.0.0",
   "build": 1,
+  "updater": {
+    "url": "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json",
+    "publicKey": "kP1nW73s6c/ls/HHgGyKvKZriCAkjeb6gAWjRbm4Uus="
+  },
+  "icon": "assets/icon.png",
   "singleInstance": true,
   "window": {
     "title": "Cursor BYOK",
     "defaultSize": { "width": 960, "height": 640 },
     "minSize": { "width": 820, "height": 558 }
   },
-  "dependencies": {
-    "cursor-byok-native": { "path": "ext/cursor-byok-native" }
-  },
+  "rust": ".",
+  "locales": ["zh-CN", "en-US"],
   "capabilities": {
     "application": true,
-    "openUrl": { "schemes": ["https"] },
     "statusBar": true,
+    "openUrl": { "schemes": ["https"] },
     "windows": { "kinds": ["normal"], "levels": ["normal"], "max": 1 }
   },
-  "updater": {
-    "url": "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/latest.json",
-    "publicKey": "kP1nW73s6c/ls/HHgGyKvKZriCAkjeb6gAWjRbm4Uus="
-  },
-  "theme": "theme.json",
-  "locales": ["zh-CN", "en-US"]
+  "theme": "theme.json"
 }
