@@ -44,7 +44,7 @@ test("model limits fit the minimum window in every language and exclude unassign
     for (const selector of ["model-settings-title", "model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
     }
-    for (const field of ["context", "output", "hint", "scope", "cancel", "save"]) {
+    for (const field of ["display-name", "display-name-hint", "context", "output", "default-context", "default-effort", "hint", "scope", "cancel", "save"]) {
       expect(app.layout(`limits-${field}`)).toMatchObject({ hidden: false, clipped: false });
     }
     expect(app.texts().join(" ")).not.toContain("%{");
@@ -170,7 +170,7 @@ test("a cancelled load cannot overwrite a different draft and pending saves bloc
   await app.wait(800);
   expect(draft(app)).toEqual(["", "256"]);
   await app.press("limits-save");
-  for (const field of ["context", "output", "cancel", "save"]) expect(app.enabled(`limits-${field}`)).toBe(false);
+  for (const field of ["context", "output", "default-context", "default-effort", "cancel", "save"]) expect(app.enabled(`limits-${field}`)).toBe(false);
   for (const control of ["model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
     expect(app.enabled(control)).toBe(false);
   }
@@ -239,4 +239,93 @@ test("model version changes preserve the limits draft and prevent writes even af
     expect(reads[0].version).not.toBe(reads[1].version);
     localOnly(app);
   }
+});
+
+test("model display name alias updates the visible label without changing model identity", async () => {
+  const app = await models();
+  await app.press("models-settings-alpha");
+  expect(app.layout("limits-display-name")).toMatchObject({ hidden: false, clipped: false });
+  expect(app.value("limits-display-name")).toBe("");
+  await app.paste("limits-display-name", { text: "  My\nCustom\tAlpha  " });
+  await app.press("limits-save");
+  expect(app.shows("limits-save")).toBe(false);
+  expect(app.shows("models-row-alpha")).toBe(true);
+  expect(app.shows("models-row-alpha >> text:My Custom Alpha")).toBe(true);
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    displayName: "My Custom Alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+  });
+
+  await app.press("models-settings-alpha");
+  expect(app.value("limits-display-name")).toBe("My Custom Alpha");
+  await app.clear("limits-display-name");
+  await app.press("limits-save");
+  expect(app.shows("models-row-alpha")).toBe(true);
+  expect(app.shows("models-row-alpha >> text:alpha-1")).toBe(true);
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+  });
+  localOnly(app);
+});
+
+test("model default context and effort presets round trip, support custom windows, and flag fallbacks", async () => {
+  const app = await models();
+  await app.press("models-settings-alpha");
+  expect(app.shows("limits-default-context >> text:Follow global setting")).toBe(true);
+  expect(app.shows("limits-default-effort >> text:Model default")).toBe(true);
+
+  await app.press("limits-default-context");
+  await app.press("500K");
+  await app.press("limits-default-effort");
+  await app.press("High");
+  await app.press("limits-save");
+  expect(app.shows("limits-save")).toBe(false);
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+    defaultContext: "500k",
+    defaultEffort: "high",
+  });
+
+  // Lowering the context window below the saved 500K preset surfaces the fallback indicator,
+  // and offers the custom window as a selectable context preset.
+  await app.press("models-settings-alpha");
+  expect(app.shows("limits-default-context >> text:500K")).toBe(true);
+  expect(app.shows("limits-default-effort >> text:High")).toBe(true);
+  await app.type("limits-context", "128000");
+  expect(app.shows("limits-default-context >> text:500K (fallback)")).toBe(true);
+
+  await app.press("limits-default-context");
+  await app.press("128K (Custom)");
+  await app.press("limits-default-effort");
+  await app.press("Off");
+  await app.press("limits-save");
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "128000",
+    maxOutputTokens: "",
+    defaultContext: "128000",
+    defaultEffort: "none",
+  });
+
+  // Resetting back to Follow global setting and Model default clears both presets.
+  await app.press("models-settings-alpha");
+  expect(app.shows("limits-default-context >> text:128K (Custom)")).toBe(true);
+  expect(app.shows("limits-default-effort >> text:Off")).toBe(true);
+  await app.press("limits-default-context");
+  await app.press("Follow global setting");
+  await app.press("limits-default-effort");
+  await app.press("Model default");
+  await app.press("limits-save");
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "128000",
+    maxOutputTokens: "",
+  });
+  localOnly(app);
 });

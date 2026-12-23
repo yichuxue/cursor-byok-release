@@ -208,6 +208,8 @@ fn update(model_id: &str) -> ModelUpdate {
         context_window: None,
         price: None,
         efforts: None,
+        default_context: None,
+        default_effort: None,
         fast: true,
         call_id_policy: CallIdPolicy::default(),
         system_prompt: None,
@@ -895,4 +897,80 @@ fn preserves_key_models_on_rename_and_clears_on_secret_or_scope_change() {
         )
         .unwrap();
     assert_eq!(reopened.reveal_keys(&id).unwrap()[0].models, None);
+}
+
+#[test]
+fn persists_normalizes_and_clears_model_default_presets_across_reload_and_backup() {
+    let (dir, store) = temp_store();
+    let (id, _) = store
+        .create_provider(
+            "presets",
+            "https://presets.example/v1",
+            ProtocolKind::Anthropic,
+            Some("main"),
+            Some("sk-presets-key"),
+        )
+        .unwrap();
+    store
+        .add_models(
+            &id,
+            vec![AddModelInput {
+                id: "claude-opus".into(),
+                display_name: "Claude Opus".into(),
+                context_window: Some(500_000),
+                default_context: Some(" 500K ".into()),
+                default_effort: Some(" HIGH ".into()),
+                ..AddModelInput::default()
+            }],
+        )
+        .unwrap();
+
+    let reopened = Store::open(dir.path().join("providers.json")).unwrap();
+    let model = &reopened.snapshot().providers[0].models[0];
+    assert_eq!(model.default_context.as_deref(), Some("500k"));
+    assert_eq!(model.default_effort.as_deref(), Some("high"));
+    let catalog = reopened.configured_models();
+    assert_eq!(catalog[0].default_context.as_deref(), Some("500k"));
+    assert_eq!(catalog[0].default_effort.as_deref(), Some("high"));
+
+    // Export and import round-trip preserves both presets.
+    let exported = reopened.export_records(SecretPolicy::Include);
+    let dst_dir = tempfile::tempdir().unwrap();
+    let dst = Store::open(dst_dir.path().join("providers.json")).unwrap();
+    dst.import_records(
+        &exported,
+        ProviderImportMode::Replace,
+        SecretPolicy::Include,
+    )
+    .unwrap();
+    let imported = &dst.snapshot().providers[0].models[0];
+    assert_eq!(imported.default_context.as_deref(), Some("500k"));
+    assert_eq!(imported.default_effort.as_deref(), Some("high"));
+
+    // Custom numeric context and "off" -> "none" normalize cleanly.
+    let mut patch = update("claude-opus");
+    patch.context_window = Some(128_000);
+    patch.default_context = Some("128k".into());
+    patch.default_effort = Some("Off".into());
+    reopened.update_models(&id, vec![patch]).unwrap();
+    let updated = &reopened.snapshot().providers[0].models[0];
+    assert_eq!(updated.default_context.as_deref(), Some("128000"));
+    assert_eq!(updated.default_effort.as_deref(), Some("none"));
+
+    // Blank context and "default" effort clear both presets back to None.
+    let mut clear = update("claude-opus");
+    clear.default_context = Some("   ".into());
+    clear.default_effort = Some("Default".into());
+    reopened.update_models(&id, vec![clear]).unwrap();
+    let cleared = &reopened.snapshot().providers[0].models[0];
+    assert_eq!(cleared.default_context, None);
+    assert_eq!(cleared.default_effort, None);
+
+    // Invalid context or effort values are rejected without mutating saved data.
+    let mut bad_context = update("claude-opus");
+    bad_context.default_context = Some("gigantic".into());
+    assert!(reopened.update_models(&id, vec![bad_context]).is_err());
+    let mut bad_effort = update("claude-opus");
+    bad_effort.default_effort = Some("ultra".into());
+    assert!(reopened.update_models(&id, vec![bad_effort]).is_err());
 }

@@ -380,6 +380,8 @@ pub struct ProviderModelSnapshot {
     pub context_window: Option<u64>,
     pub price: Option<ModelPrice>,
     pub efforts: Option<Vec<String>>,
+    pub default_context: Option<String>,
+    pub default_effort: Option<String>,
     pub fast: bool,
     pub call_id_policy: CallIdPolicy,
     pub system_prompt: Option<String>,
@@ -428,6 +430,10 @@ pub struct AddModelInput {
     pub price: Option<ModelPrice>,
     #[serde(default)]
     pub efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_context: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
     #[serde(default = "default_true")]
     pub fast: bool,
     #[serde(default)]
@@ -449,6 +455,8 @@ impl Default for AddModelInput {
             context_window: None,
             price: None,
             efforts: None,
+            default_context: None,
+            default_effort: None,
             fast: true,
             call_id_policy: CallIdPolicy::default(),
             system_prompt: None,
@@ -477,6 +485,10 @@ pub struct ModelUpdate {
     pub price: Option<ModelPrice>,
     #[serde(default)]
     pub efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_context: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
     #[serde(default = "default_true")]
     pub fast: bool,
     #[serde(default)]
@@ -509,6 +521,10 @@ pub(super) struct AddModelDraft {
     pub price: Option<ModelPrice>,
     #[serde(default)]
     pub efforts: Option<Vec<String>>,
+    #[serde(default)]
+    pub default_context: Option<String>,
+    #[serde(default)]
+    pub default_effort: Option<String>,
     #[serde(default = "default_true")]
     pub fast: bool,
     #[serde(default)]
@@ -532,6 +548,8 @@ impl From<AddModelInput> for AddModelDraft {
             context_window: item.context_window,
             price: item.price,
             efforts: item.efforts,
+            default_context: item.default_context,
+            default_effort: item.default_effort,
             fast: item.fast,
             call_id_policy: item.call_id_policy,
             system_prompt: item.system_prompt,

@@ -135,6 +135,9 @@ const unknownPricing: ModelPricing = {
   cacheWritePerMillion: "",
 };
 const savedLimits = new Map<string, ModelLimits>();
+const savedDisplayNames = new Map<string, string>();
+const savedDefaultContexts = new Map<string, string>();
+const savedDefaultEfforts = new Map<string, string>();
 const declaredLimits = new Map<string, string>();
 const limitsReads: { id: string; version: string }[] = [];
 const limitsWrites: { id: string; version: string }[] = [];
@@ -356,11 +359,13 @@ function backgroundCall() {
 
 function allModels(): FixtureModel[] {
   return models.map(row => {
-    if (!row.channelId) return { ...row, enabled: row.enabled !== false };
+    const customName = savedDisplayNames.get(row.id);
+    const name = customName || row.name;
+    if (!row.channelId) return { ...row, name, enabled: row.enabled !== false };
     const channel = channels.find(item => item.id === row.channelId);
     const entry = channel?.models.find(item => item.id === row.id);
     const enabled = entry ? entry.selected : row.enabled !== false;
-    return { ...row, enabled };
+    return { ...row, name, enabled };
   });
 }
 
@@ -414,9 +419,12 @@ function effectiveDefaultId(candidateModels = allModels()): string {
 }
 
 function effectiveLimits(id: string): ModelLimits {
+  const displayName = savedDisplayNames.get(id) ?? "";
+  const defaultContext = savedDefaultContexts.get(id) ?? "";
+  const defaultEffort = savedDefaultEfforts.get(id) ?? "";
   const manual = savedLimits.get(id);
-  if (manual) return manual;
-  return { contextWindowTokens: declaredLimits.get(id) ?? "", maxOutputTokens: "" };
+  if (manual) return { ...manual, displayName, defaultContext, defaultEffort };
+  return { displayName, contextWindowTokens: declaredLimits.get(id) ?? "", maxOutputTokens: "", defaultContext, defaultEffort };
 }
 
 host.on("changeChannel", ({ id, silent }: { id: string; silent?: boolean }) => {
@@ -1428,12 +1436,46 @@ const gateway: DesktopGateway = {
     if (contextWindowTokens && Number(maxOutputTokens) > Number(contextWindowTokens)) throw new Error("model limits conflict");
     const row = limitsTarget(id, version);
     const previous = effectiveLimits(id);
+    const previousDisplayName = previous.displayName ?? "";
+    const trimmedDisplayName = limits.displayName !== undefined
+      ? limits.displayName.replace(/\s+/g, " ").trim()
+      : undefined;
+    const nextDisplayName = trimmedDisplayName === undefined
+      ? previousDisplayName
+      : (trimmedDisplayName === row.model ? "" : trimmedDisplayName);
+    const previousDefaultContext = previous.defaultContext ?? "";
+    const nextDefaultContext = limits.defaultContext !== undefined
+      ? limits.defaultContext.trim().toLowerCase()
+      : previousDefaultContext;
+    const previousDefaultEffort = previous.defaultEffort ?? "";
+    const nextDefaultEffort = limits.defaultEffort !== undefined
+      ? limits.defaultEffort.trim().toLowerCase()
+      : previousDefaultEffort;
     savedLimits.set(id, { contextWindowTokens, maxOutputTokens });
-    if (previous.contextWindowTokens !== contextWindowTokens || previous.maxOutputTokens !== maxOutputTokens) {
+    if (nextDisplayName) savedDisplayNames.set(id, nextDisplayName);
+    else savedDisplayNames.delete(id);
+    if (nextDefaultContext) savedDefaultContexts.set(id, nextDefaultContext);
+    else savedDefaultContexts.delete(id);
+    if (nextDefaultEffort) savedDefaultEfforts.set(id, nextDefaultEffort);
+    else savedDefaultEfforts.delete(id);
+    if (
+      previousDisplayName !== nextDisplayName
+      || previous.contextWindowTokens !== contextWindowTokens
+      || previous.maxOutputTokens !== maxOutputTokens
+      || previousDefaultContext !== nextDefaultContext
+      || previousDefaultEffort !== nextDefaultEffort
+    ) {
       advanceRevision(row.channelId);
       notify();
     }
-    await Storage.setItem("fixture.limitsSaved", JSON.stringify({ id, contextWindowTokens, maxOutputTokens }));
+    await Storage.setItem("fixture.limitsSaved", JSON.stringify({
+      id,
+      ...(nextDisplayName ? { displayName: nextDisplayName } : {}),
+      contextWindowTokens,
+      maxOutputTokens,
+      ...(nextDefaultContext ? { defaultContext: nextDefaultContext } : {}),
+      ...(nextDefaultEffort ? { defaultEffort: nextDefaultEffort } : {}),
+    }));
   },
   async setCursorEnabled(enabled: boolean) {
     cursorWrites.push(enabled);

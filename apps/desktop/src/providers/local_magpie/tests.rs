@@ -482,6 +482,8 @@ async fn enforces_read_only_guards_on_local_magpie() {
                     context_window: None,
                     price: None,
                     efforts: None,
+                    default_context: None,
+                    default_effort: None,
                     fast: false,
                     call_id_policy: CallIdPolicy::default(),
                     system_prompt: None,
@@ -809,6 +811,8 @@ fn merge_state_decision_models_upgrades_duplicate_deciders_without_leaking_chat(
         context_window: None,
         price: None,
         efforts: None,
+        default_context: None,
+        default_effort: None,
         fast: false,
         call_id_policy: CallIdPolicy::default(),
         system_prompt: None,
@@ -1010,28 +1014,30 @@ async fn syncs_magpie_image_models_from_gateway_and_falls_back_to_state() {
     let _ = server_task.await;
 }
 
+fn assert_local_magpie_overlay(snap: &crate::providers::ProvidersSnapshotData, op: &str) {
+    let local = snap
+        .providers
+        .iter()
+        .find(|p| p.kind == crate::providers::ProviderKind::LocalMagpie)
+        .unwrap_or_else(|| panic!("{op}: LocalMagpie missing from snapshot"));
+    assert!(
+        local.local_magpie.is_some(),
+        "{op}: LocalMagpie status overlay missing"
+    );
+    assert_eq!(
+        local.models.len(),
+        1,
+        "{op}: LocalMagpie live models missing"
+    );
+    assert_eq!(local.models[0].id, "tokensmith/claude-opus-5-5");
+}
+
 #[tokio::test]
 async fn custom_provider_writes_preserve_local_magpie_live_overlay() {
     use crate::providers::{AddModelInput, CallIdPolicy, ModelUpdate, Toggle};
 
     let (_dir, store, _local_pid) = setup_temp_local_magpie_store(None).await;
-    let assert_overlay = |snap: &crate::providers::ProvidersSnapshotData, op: &str| {
-        let local = snap
-            .providers
-            .iter()
-            .find(|p| p.kind == crate::providers::ProviderKind::LocalMagpie)
-            .unwrap_or_else(|| panic!("{op}: LocalMagpie missing from snapshot"));
-        assert!(
-            local.local_magpie.is_some(),
-            "{op}: LocalMagpie status overlay missing"
-        );
-        assert_eq!(
-            local.models.len(),
-            1,
-            "{op}: LocalMagpie live models missing"
-        );
-        assert_eq!(local.models[0].id, "tokensmith/claude-opus-5-5");
-    };
+    let assert_overlay = assert_local_magpie_overlay;
 
     let (custom_id, snap) = store
         .create_provider(
@@ -1102,6 +1108,8 @@ async fn custom_provider_writes_preserve_local_magpie_live_overlay() {
                 context_window: None,
                 price: None,
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: true,
                 call_id_policy: CallIdPolicy::default(),
                 system_prompt: None,

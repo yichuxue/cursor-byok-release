@@ -317,6 +317,8 @@ mod tests {
             images: false,
             context_window: None,
             efforts: None,
+            default_context: None,
+            default_effort: None,
             fast: false,
         }
     }

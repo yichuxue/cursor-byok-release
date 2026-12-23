@@ -164,6 +164,8 @@ function providerRevision(provider: CustomProviderView): string {
       model.enabled,
       model.contextWindow ?? null,
       model.maxOutputTokens ?? null,
+      model.defaultContext ?? null,
+      model.defaultEffort ?? null,
       model.price ?? null,
     ]),
   }));
@@ -182,6 +184,8 @@ function providerTestVersion(provider: CustomProviderView): string {
       model.protocol ?? null,
       model.contextWindow ?? null,
       model.maxOutputTokens ?? null,
+      model.defaultContext ?? null,
+      model.defaultEffort ?? null,
       model.price ?? null,
     ]),
   }));
@@ -528,20 +532,25 @@ function parsePriceNumber(raw: string): number {
 function buildModelUpdatePayload(
   model: ProviderModelView,
   overrides: Partial<{
+    displayName: string;
     contextWindow: number | null;
     maxOutputTokens: number | null;
+    defaultContext: string | null;
+    defaultEffort: string | null;
     price: ModelPriceView | null;
   }>,
 ) {
   return {
     id: model.id,
-    displayName: model.displayName,
+    displayName: overrides.displayName !== undefined ? overrides.displayName : model.displayName,
     protocol: model.protocol ?? null,
     images: model.images,
     maxOutputTokens: overrides.maxOutputTokens !== undefined ? overrides.maxOutputTokens : (model.maxOutputTokens ?? null),
     contextWindow: overrides.contextWindow !== undefined ? overrides.contextWindow : (model.contextWindow ?? null),
     price: overrides.price !== undefined ? overrides.price : (model.price ?? null),
     efforts: model.efforts ?? null,
+    defaultContext: overrides.defaultContext !== undefined ? overrides.defaultContext : (model.defaultContext ?? null),
+    defaultEffort: overrides.defaultEffort !== undefined ? overrides.defaultEffort : (model.defaultEffort ?? null),
     fast: model.fast,
     callIdPolicy: model.callIdPolicy,
     systemPrompt: model.systemPrompt ?? null,
@@ -1365,9 +1374,14 @@ export function createNativeGateway(): DesktopGateway {
       if (!provider || !model || (version && providerTestVersion(provider) !== version)) {
         throw new Error("model limits changed");
       }
+      const trimmedDisplayName = model.displayName.trim();
       return {
+        displayName: trimmedDisplayName && trimmedDisplayName !== model.id ? trimmedDisplayName : "",
         contextWindowTokens: model.contextWindow != null && model.contextWindow > 0 ? String(model.contextWindow) : "",
         maxOutputTokens: model.maxOutputTokens != null && model.maxOutputTokens > 0 ? String(model.maxOutputTokens) : "",
+        defaultContext: model.defaultContext ?? "",
+        defaultEffort: model.defaultEffort ?? "",
+        supportedEfforts: model.efforts ?? null,
       };
     },
 
@@ -1382,7 +1396,29 @@ export function createNativeGateway(): DesktopGateway {
       }
       const contextWindow = parseOptionalPositiveInt(value.contextWindowTokens);
       const maxOutputTokens = parseOptionalPositiveInt(value.maxOutputTokens);
-      const update = buildModelUpdatePayload(model, { contextWindow, maxOutputTokens });
+      let displayNameOverride: string | undefined;
+      if (value.displayName !== undefined) {
+        const currentAlias = model.displayName.replace(/\s+/g, " ").trim();
+        const normalizedCurrent = currentAlias === model.id ? "" : currentAlias;
+        const nextAlias = value.displayName.replace(/\s+/g, " ").trim();
+        const normalizedNext = nextAlias === model.id ? "" : nextAlias;
+        if (normalizedNext !== normalizedCurrent) {
+          displayNameOverride = normalizedNext;
+        }
+      }
+      const defaultContext = value.defaultContext !== undefined
+        ? (value.defaultContext.trim() || null)
+        : undefined;
+      const defaultEffort = value.defaultEffort !== undefined
+        ? (value.defaultEffort.trim() || null)
+        : undefined;
+      const update = buildModelUpdatePayload(model, {
+        ...(displayNameOverride !== undefined ? { displayName: displayNameOverride } : {}),
+        contextWindow,
+        maxOutputTokens,
+        ...(defaultContext !== undefined ? { defaultContext } : {}),
+        ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+      });
       await providers.updateModels(providerId, JSON.stringify([update]));
       notifyChange();
     },

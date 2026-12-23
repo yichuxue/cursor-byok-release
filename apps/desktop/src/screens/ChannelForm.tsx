@@ -3,6 +3,8 @@ import { cleanup, computed, effect, Image, List, Scroll, signal, Text, token, Vi
 import { Button, Checkbox, Dialog, Input, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
 import addIcon from "../../assets/mdi/add.svg";
+import chevronDownIcon from "../../assets/mdi/chevron-down.svg";
+import chevronRightIcon from "../../assets/mdi/chevron-right.svg";
 import closeIcon from "../../assets/mdi/close.svg";
 import eyeOffIcon from "../../assets/mdi/eye-off.svg";
 import eyeIcon from "../../assets/mdi/eye.svg";
@@ -27,10 +29,32 @@ interface KeyEntry {
 }
 
 type CatalogItem =
-  | { kind: "header"; key: string; groupId: string; title: string; count: number; hasError?: boolean; first: boolean }
+  | {
+      kind: "header";
+      key: string;
+      groupId: string;
+      title: string;
+      count: number;
+      selectedCount: number;
+      collapsed: boolean;
+      collapsible: boolean;
+      hasError?: boolean;
+      first: boolean;
+    }
   | { kind: "error"; key: string; groupId: string; message: string }
   | { kind: "empty"; key: string; groupId: string }
   | { kind: "model"; key: string; model: string; testId: string };
+
+function pinSelectedFirst(ids: string[], pinned: Set<string>): string[] {
+  if (pinned.size === 0) return ids;
+  const front: string[] = [];
+  const rest: string[] = [];
+  for (const id of ids) {
+    if (pinned.has(id)) front.push(id);
+    else rest.push(id);
+  }
+  return front.length > 0 ? [...front, ...rest] : ids;
+}
 
 function isExplicitKeyName(label: string): boolean {
   const trimmed = label.trim();
@@ -88,6 +112,10 @@ export function ChannelForm(props: {
   const savedModels = channel?.models.map(row => row.model) ?? [];
   const savedSelection = channel?.models.filter(row => row.selected).map(row => row.model) ?? [];
   const selected = signal(savedSelection);
+  const pinnedOrder = signal<Set<string>>(new Set(savedSelection));
+  const selectedOnly = signal(false);
+  const selectedFilterSnapshot = signal<Set<string>>(new Set());
+  const collapsedGroups = signal<Set<string>>(new Set());
   const manualModels = signal<string[]>([]);
   const discoveredGroups = signal<DiscoveredKeyGroup[] | null>(null);
   const declarations = signal(new Map<string, DiscoveredModel>());
@@ -166,7 +194,15 @@ export function ChannelForm(props: {
     const query = search().trim().toLowerCase();
     const entries = keyEntries();
     const groups = discoveredGroups();
-    const knownModels = [...new Set([...manualModels(), ...savedModels, ...selected()])];
+    const currentSelected = selected();
+    const selectedSet = new Set(currentSelected);
+    const onlySelected = selectedOnly();
+    const filterSnapshot = selectedFilterSnapshot();
+    const pinned = pinnedOrder();
+    const collapsed = collapsedGroups();
+    const canCollapse = !query && !onlySelected;
+    const matchesSelected = (id: string) => !onlySelected || selectedSet.has(id) || filterSnapshot.has(id);
+    const knownModels = [...new Set([...manualModels(), ...savedModels, ...currentSelected])];
     const seenTestIds = new Set<string>();
     const nextTestId = (groupId: string, model: string) => {
       if (!seenTestIds.has(model)) {
@@ -219,7 +255,8 @@ export function ChannelForm(props: {
     }
 
     if (!displayGroups) {
-      const filtered = query ? knownModels.filter(id => id.toLowerCase().includes(query)) : knownModels;
+      const ordered = pinSelectedFirst(knownModels, pinned);
+      const filtered = ordered.filter(id => matchesSelected(id) && (!query || id.toLowerCase().includes(query)));
       return filtered.map(id => ({
         kind: "model",
         key: `flat:${id}`,
@@ -232,13 +269,13 @@ export function ChannelForm(props: {
       || displayGroups.some(group => group.explicitName || !!group.error);
 
     if (!showHeaders) {
-      const flatIds = [...new Set([
+      const flatIds = pinSelectedFirst([...new Set([
         ...manualModels(),
         ...savedModels,
-        ...selected(),
+        ...currentSelected,
         ...displayGroups.flatMap(group => group.modelIds),
-      ])];
-      const filtered = query ? flatIds.filter(id => id.toLowerCase().includes(query)) : flatIds;
+      ])], pinned);
+      const filtered = flatIds.filter(id => matchesSelected(id) && (!query || id.toLowerCase().includes(query)));
       return filtered.map(id => ({
         kind: "model",
         key: `flat:${id}`,
@@ -253,22 +290,34 @@ export function ChannelForm(props: {
 
     for (const group of displayGroups) {
       for (const id of group.modelIds) groupedIds.add(id);
+      const orderedIds = pinSelectedFirst(group.modelIds, pinned);
+      let selectedCount = 0;
+      for (const id of orderedIds) {
+        if (selectedSet.has(id)) selectedCount++;
+      }
+      const scopedIds = orderedIds.filter(matchesSelected);
       const titleMatches = !!query && group.title.toLowerCase().includes(query);
       const filteredIds = !query || titleMatches
-        ? group.modelIds
-        : group.modelIds.filter(id => id.toLowerCase().includes(query));
+        ? scopedIds
+        : scopedIds.filter(id => id.toLowerCase().includes(query));
+      if (onlySelected && filteredIds.length === 0) continue;
       if (query && filteredIds.length === 0 && !titleMatches) continue;
 
+      const isCollapsed = canCollapse && collapsed.has(group.groupId);
       items.push({
         kind: "header",
         key: `hdr:${group.groupId}`,
         groupId: group.groupId,
         title: group.title,
         count: group.modelIds.length,
+        selectedCount,
+        collapsed: isCollapsed,
+        collapsible: canCollapse,
         hasError: !!group.error,
         first: firstHeader,
       });
       firstHeader = false;
+      if (isCollapsed) continue;
       if (group.error) {
         items.push({ kind: "error", key: `err:${group.groupId}`, groupId: group.groupId, message: group.error });
       } else if (filteredIds.length === 0) {
@@ -285,24 +334,35 @@ export function ChannelForm(props: {
       }
     }
 
-    const unmatched = knownModels.filter(id => !groupedIds.has(id));
-    const filteredOther = query ? unmatched.filter(id => id.toLowerCase().includes(query)) : unmatched;
+    const unmatched = pinSelectedFirst(knownModels.filter(id => !groupedIds.has(id)), pinned);
+    let selectedOtherCount = 0;
+    for (const id of unmatched) {
+      if (selectedSet.has(id)) selectedOtherCount++;
+    }
+    const scopedOther = unmatched.filter(matchesSelected);
+    const filteredOther = query ? scopedOther.filter(id => id.toLowerCase().includes(query)) : scopedOther;
     if (filteredOther.length > 0) {
+      const isCollapsed = canCollapse && collapsed.has("other");
       items.push({
         kind: "header",
         key: "hdr:other",
         groupId: "other",
         title: t("channels.otherModels"),
         count: unmatched.length,
+        selectedCount: selectedOtherCount,
+        collapsed: isCollapsed,
+        collapsible: canCollapse,
         first: firstHeader,
       });
-      for (const id of filteredOther) {
-        items.push({
-          kind: "model",
-          key: `m:other:${id}`,
-          model: id,
-          testId: nextTestId("other", id),
-        });
+      if (!isCollapsed) {
+        for (const id of filteredOther) {
+          items.push({
+            kind: "model",
+            key: `m:other:${id}`,
+            model: id,
+            testId: nextTestId("other", id),
+          });
+        }
       }
     }
 
@@ -457,12 +517,20 @@ export function ChannelForm(props: {
     return !!a?.host && !!b?.host && a.protocol === b.protocol && a.host === b.host;
   }
 
+  function resetCatalogView(nextSelected: string[]) {
+    pinnedOrder.set(new Set(nextSelected));
+    selectedOnly.set(false);
+    selectedFilterSnapshot.set(new Set());
+    collapsedGroups.set(new Set());
+  }
+
   function resetScope() {
     keyTouched = true;
     keyLoadError.set(undefined);
     keyInputs.clear();
     keyEntries.set([createKeyEntry()]);
     selected.set(savedSelection);
+    resetCatalogView(savedSelection);
     manualModels.set([]);
     modelId.set("");
     invalidate();
@@ -532,6 +600,7 @@ export function ChannelForm(props: {
         invalidate();
       } else if (sameHost(previous, value)) {
         selected.set(savedSelection);
+        resetCatalogView(savedSelection);
         manualModels.set([]);
         modelId.set("");
         invalidate();
@@ -545,6 +614,7 @@ export function ChannelForm(props: {
   function changeProtocol(value: string) {
     if (protocol() === value) return;
     selected.set(savedSelection);
+    resetCatalogView(savedSelection);
     manualModels.set([]);
     modelId.set("");
     invalidate();
@@ -615,6 +685,8 @@ export function ChannelForm(props: {
       const groups = await props.discover(input);
       if (!active || request !== discoverySequence || !current()) return;
       setDiscoveryResult(groups, true);
+      pinnedOrder.set(new Set(selected()));
+      collapsedGroups.set(new Set());
       search.set("");
       const totalDiscovered = groups.reduce((sum, group) => sum + group.models.length, 0);
       discovery.set(totalDiscovered > 0 ? "loaded" : "empty");
@@ -623,6 +695,25 @@ export function ChannelForm(props: {
       discovery.set("idle");
       failure.set(credentialIssue(reason) ?? "channels.failed");
     }
+  }
+
+  function toggleSelectedOnly() {
+    if (selectedOnly()) {
+      selectedOnly.set(false);
+      selectedFilterSnapshot.set(new Set());
+    } else if (selected().length > 0) {
+      selectedFilterSnapshot.set(new Set(selected()));
+      selectedOnly.set(true);
+    }
+  }
+
+  function toggleGroupCollapsed(groupId: string) {
+    collapsedGroups.update(previous => {
+      const next = new Set(previous);
+      if (next.has(groupId)) next.delete(groupId);
+      else next.add(groupId);
+      return next;
+    });
   }
 
   function toggle(id: string, checked: boolean) {
@@ -839,10 +930,32 @@ export function ChannelForm(props: {
         </Scroll>
         <View class="min-w-0 flex-1 gap-2 px-4 py-3">
           <View class="shrink-0 flex-row items-center gap-2">
-            <Text role="header" class="text-[13px] font-semibold text-foreground">{t("channels.models")}</Text>
-            <Text testID="channels-count" class="min-w-0 flex-1 truncate text-xs tabular-nums text-muted-foreground">{t("channels.selected", { count: String(selected().length) })}</Text>
+            <Text role="header" class="shrink-0 text-[13px] font-semibold text-foreground">{t("channels.models")}</Text>
+            <Button
+              testID="channels-count"
+              style={{ userSelect: "none" }}
+              disabled={!selectedOnly() && selected().length === 0}
+              accessibilityLabel={selectedOnly() ? t("channels.showAllModels") : t("channels.filterSelected")}
+              accessibilityState={{ checked: selectedOnly() }}
+              onPress={toggleSelectedOnly}
+              tooltip={
+                <Tooltip class="max-w-[260px] rounded-md border border-border bg-card px-2 py-1 shadow-sm">
+                  <Text class="text-xs text-foreground">{selectedOnly() ? t("channels.showAllModels") : t("channels.filterSelected")}</Text>
+                </Tooltip>
+              }
+              class={`h-6 shrink-0 flex-row items-center gap-1 rounded-full border px-2 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary disabled:cursor-default disabled:opacity-60 ${
+                selectedOnly()
+                  ? "cursor-pointer border-primary/40 bg-accent"
+                  : "cursor-pointer border-border bg-muted/50 hover:border-foreground/25 hover:bg-foreground/[0.08] active:bg-foreground/[0.14]"
+              }`}
+            >
+              <Text class={`text-xs font-medium tabular-nums ${selectedOnly() ? "text-primary" : "text-muted-foreground"}`}>
+                {t("channels.selected", { count: String(selected().length) })}
+              </Text>
+            </Button>
+            <View class="min-w-0 flex-1" />
             <Button testID="channels-manual" style={{ userSelect: "none" }} disabled={readOnly()} onPress={() => manual() ? closeManual() : manual.set(true)}
-              class="h-6 cursor-pointer justify-center rounded-lg px-2 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
+              class="h-6 shrink-0 cursor-pointer justify-center rounded-lg px-2 transition-colors duration-150 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
               <Text class="text-xs font-medium text-primary">{manual() ? t("models.cancel") : t("channels.manual")}</Text>
             </Button>
           </View>
@@ -866,8 +979,14 @@ export function ChannelForm(props: {
             <Text accessibilityLiveRegion="polite" class="text-xs text-muted-foreground">{t("channels.empty")}</Text>
           </If>
           <If when={catalogItems().length > 0} else={
-            <View class="min-h-0 flex-1 items-center justify-center px-4">
+            <View class="min-h-0 flex-1 items-center justify-center gap-2 px-4">
               <Text class="text-center text-[13px] text-muted-foreground">{fetching() ? t("channels.loading") : hasCatalog() ? t("models.noResults") : discovery() === "idle" && !failure() ? t("channels.start") : ""}</Text>
+              <If when={selectedOnly()}>
+                <Button testID="channels-show-all" style={{ userSelect: "none" }} onPress={toggleSelectedOnly}
+                  class="h-7 cursor-pointer justify-center rounded-lg px-2.5 transition-colors duration-150 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
+                  <Text class="text-xs font-medium text-primary">{t("channels.showAllModels")}</Text>
+                </Button>
+              </If>
             </View>
           }>
             <List each={catalogItems()} keyExtractor={(item: CatalogItem) => item.key} estimatedItemSize={32} class="min-h-0 flex-1">
@@ -876,6 +995,7 @@ export function ChannelForm(props: {
                 const isHeader = () => currentItem().kind === "header";
                 const isError = () => currentItem().kind === "error";
                 const isEmpty = () => currentItem().kind === "empty";
+                const header = () => currentItem() as Extract<CatalogItem, { kind: "header" }>;
                 const model = () => {
                   const value = currentItem();
                   return value.kind === "model" ? value.model : "";
@@ -926,28 +1046,42 @@ export function ChannelForm(props: {
                       </View>
                     </If>
                   }>
-                    <View
-                      testID={`channels-group-header-${currentItem().kind === "header" ? (currentItem() as Extract<CatalogItem, { kind: "header" }>).groupId : ""}`}
-                      class={`flex-row items-center gap-2 px-1 ${
-                        currentItem().kind === "header" && (currentItem() as Extract<CatalogItem, { kind: "header" }>).first
-                          ? "pt-0.5 pb-1"
-                          : "mt-1.5 border-t border-border/70 pt-2 pb-1"
-                      }`}
-                    >
-                      <Text class="min-w-0 shrink truncate text-[11px] font-semibold text-foreground/85">
-                        {currentItem().kind === "header" ? (currentItem() as Extract<CatalogItem, { kind: "header" }>).title : ""}
-                      </Text>
-                      <Text class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
-                        currentItem().kind === "header" && (currentItem() as Extract<CatalogItem, { kind: "header" }>).hasError
-                          ? "border-destructive/30 bg-destructive/10 text-destructive"
-                          : "border-border bg-muted/60 text-muted-foreground"
-                      }`}>
-                        {currentItem().kind === "header"
-                          ? ((currentItem() as Extract<CatalogItem, { kind: "header" }>).hasError
-                              ? t("channels.groupFailed")
-                              : String((currentItem() as Extract<CatalogItem, { kind: "header" }>).count))
-                          : ""}
-                      </Text>
+                    <View class={header().first ? "pt-0.5 pb-0.5" : "mt-1.5 border-t border-border/70 pt-1.5 pb-0.5"}>
+                      <Button
+                        testID={`channels-group-header-${header().groupId}`}
+                        style={{ userSelect: "none" }}
+                        disabled={!header().collapsible}
+                        accessibilityLabel={t("channels.toggleGroupNamed", { name: header().title })}
+                        accessibilityState={{ expanded: !header().collapsed }}
+                        onPress={() => { if (header().collapsible) toggleGroupCollapsed(header().groupId); }}
+                        class={`h-6 flex-row items-center gap-1.5 rounded-md px-1 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary ${
+                          header().collapsible
+                            ? "cursor-pointer hover:bg-foreground/[0.06] active:bg-foreground/[0.10]"
+                            : "cursor-default"
+                        }`}
+                      >
+                        <Image
+                          src={header().collapsed ? chevronRightIcon : chevronDownIcon}
+                          class="size-3.5 shrink-0"
+                          style={{ tintColor: token("muted-foreground") }}
+                        />
+                        <Text class="min-w-0 shrink truncate text-[11px] font-semibold text-foreground/85">
+                          {header().title}
+                        </Text>
+                        <Text class={`shrink-0 rounded-full border px-1.5 py-0.5 text-[10px] font-medium tabular-nums ${
+                          header().hasError
+                            ? "border-destructive/30 bg-destructive/10 text-destructive"
+                            : header().selectedCount > 0
+                              ? "border-primary/30 bg-accent text-primary"
+                              : "border-border bg-muted/60 text-muted-foreground"
+                        }`}>
+                          {header().hasError
+                            ? t("channels.groupFailed")
+                            : header().selectedCount > 0
+                              ? `${header().selectedCount}/${header().count}`
+                              : String(header().count)}
+                        </Text>
+                      </Button>
                     </View>
                   </If>
                 );

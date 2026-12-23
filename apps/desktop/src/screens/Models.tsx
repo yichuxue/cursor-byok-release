@@ -684,7 +684,7 @@ function ModelLine(props: {
             accessibilityLabel={t("models.settingsNamed", { name: modelName() })}
             tooltip={<Tooltip class="rounded-md bg-foreground px-2 py-1"><Text class="text-xs text-background">{t("models.settingsAction")}</Text></Tooltip>}
             disabled={props.disabled || !props.row.testVersion || !!props.channel?.readOnly}
-            onPress={() => props.editSettings({ id: props.row.id, name: modelName(), version: props.row.testVersion })}
+            onPress={() => props.editSettings({ id: props.row.id, name: modelName(), model: props.row.model, version: props.row.testVersion })}
             class={iconActionClass}
           >
             <Image src={settingsIcon} class="size-3.5" style={{ tintColor: token("foreground") }} />

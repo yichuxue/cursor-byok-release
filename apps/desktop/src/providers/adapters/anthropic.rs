@@ -672,12 +672,45 @@ fn anthropic_parts(parts: &[ContentPart], allow_attachments: Attachments) -> Res
     Ok(content)
 }
 
+fn is_thinking_block(block: &Value) -> bool {
+    matches!(
+        block
+            .as_object()
+            .and_then(|map| map_text_field(Some(map), "type")),
+        Some("thinking" | "redacted_thinking")
+    )
+}
+
+fn valid_replay_block(block: &Value) -> Option<Value> {
+    let map = block.as_object()?;
+    match map_text_field(Some(map), "type")? {
+        "thinking" => {
+            let signature =
+                map_text_field(Some(map), "signature").filter(|sig| !sig.trim().is_empty())?;
+            let thinking = map_text_field(Some(map), "thinking").unwrap_or("");
+            Some(json!({
+                "type": "thinking",
+                "thinking": thinking,
+                "signature": signature,
+            }))
+        }
+        "redacted_thinking" => {
+            let data = map_text_field(Some(map), "data").filter(|data| !data.trim().is_empty())?;
+            Some(json!({
+                "type": "redacted_thinking",
+                "data": data,
+            }))
+        }
+        _ => None,
+    }
+}
+
 fn replay_blocks(value: &Value) -> Vec<Value> {
     value
         .as_object()
         .and_then(|value| value.get("blocks"))
         .and_then(Value::as_array)
-        .cloned()
+        .map(|blocks| blocks.iter().filter_map(valid_replay_block).collect())
         .unwrap_or_default()
 }
 
@@ -692,7 +725,16 @@ fn push_anthropic(output: &mut Vec<Value>, role: AnthropicRole, content: Vec<Val
             .and_then(|last| last.get_mut("content"))
             .and_then(Value::as_array_mut)
     {
-        existing.extend(content);
+        if role == AnthropicRole::Assistant && content.iter().any(is_thinking_block) {
+            let (mut thinking, other): (Vec<Value>, Vec<Value>) = existing
+                .drain(..)
+                .chain(content)
+                .partition(is_thinking_block);
+            thinking.extend(other);
+            *existing = thinking;
+        } else {
+            existing.extend(content);
+        }
         return;
     }
     output.push(json!({ "role": name, "content": content }));
@@ -1438,5 +1480,72 @@ mod tests {
             title: "Rust".into(),
             text: "Rust is fast.".into(),
         }));
+    }
+
+    #[test]
+    fn merged_assistant_turns_keep_valid_thinking_blocks_first_and_drop_malformed_replay_blocks() {
+        let mut req = invocation();
+        req.request.history = vec![
+            ProjectedMessage {
+                message_id: "u1".into(),
+                role: Role::User,
+                content: ProjectedContent::Parts(vec![ContentPart::Text { text: "go".into() }]),
+            },
+            ProjectedMessage {
+                message_id: "a1".into(),
+                role: Role::Assistant,
+                content: ProjectedContent::Assistant {
+                    text: "first".into(),
+                    thinking: String::new(),
+                    replay_state: Some(ProviderReplayState {
+                        provider_kind: REPLAY_KIND.into(),
+                        value: json!({
+                            "blocks": [
+                                { "type": "thinking", "thinking": "t1", "signature": "sig-1" },
+                                { "type": "thinking", "thinking": "bad", "signature": "   " },
+                                { "type": "redacted_thinking", "data": "\t" },
+                            ]
+                        }),
+                    }),
+                    calls: Vec::new(),
+                },
+            },
+            ProjectedMessage {
+                message_id: "a2".into(),
+                role: Role::Assistant,
+                content: ProjectedContent::Assistant {
+                    text: "second".into(),
+                    thinking: String::new(),
+                    replay_state: Some(ProviderReplayState {
+                        provider_kind: REPLAY_KIND.into(),
+                        value: json!({
+                            "blocks": [
+                                { "type": "thinking", "thinking": "t2", "signature": "sig-2" },
+                                { "type": "redacted_thinking", "data": "opaque-2" },
+                            ]
+                        }),
+                    }),
+                    calls: Vec::new(),
+                },
+            },
+        ];
+        let body = build_body(
+            "claude-sonnet-4-6",
+            &req,
+            &names(&req),
+            CallIdPolicy::Preserve,
+        )
+        .unwrap();
+        let content = body["messages"][1]["content"].as_array().unwrap();
+        assert_eq!(
+            content,
+            &vec![
+                json!({ "type": "thinking", "thinking": "t1", "signature": "sig-1" }),
+                json!({ "type": "thinking", "thinking": "t2", "signature": "sig-2" }),
+                json!({ "type": "redacted_thinking", "data": "opaque-2" }),
+                json!({ "type": "text", "text": "first" }),
+                json!({ "type": "text", "text": "second" }),
+            ]
+        );
     }
 }

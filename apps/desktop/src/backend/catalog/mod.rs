@@ -7,7 +7,7 @@ pub(crate) mod official_catalog;
 pub(crate) use molten_cache::invalidate_molten_model_catalog_cache;
 pub(crate) use official_catalog::{OfficialCatalog, OfficialSlug, TokenKey};
 
-use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
+use std::{collections::HashSet, fs, path::PathBuf, sync::Arc, time::Duration};
 
 use axum::{
     body::{Body, Bytes},
@@ -40,6 +40,12 @@ const CLI_LOCAL_MODEL_API_KEY: &str = "cursor-byok-local";
 const REQUEST_LIMIT: usize = 64 * 1024;
 const MAX_CATALOG_DECOMPRESSED_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_EFFORT: &str = "default";
+/// Upstream timeout for `AvailableModels` / `GetUsableModels` when a cached
+/// official catalog is already available to serve on failover.
+const CATALOG_WARM_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(4);
+/// Upstream timeout when no cached official catalog exists yet so slow initial
+/// logins do not prematurely fail closed while still avoiding 30s stalls.
+const CATALOG_COLD_UPSTREAM_TIMEOUT: Duration = Duration::from_secs(10);
 
 const BASE_EFFORTS: [(&str, &str); 2] = [("default", "Default"), ("none", "Off")];
 
@@ -902,6 +908,27 @@ pub async fn available_models(
     Extension(official_catalog): Extension<OfficialCatalog>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
+    available_models_with_timeouts(
+        providers,
+        proxy,
+        settings,
+        official_catalog,
+        request,
+        CATALOG_WARM_UPSTREAM_TIMEOUT,
+        CATALOG_COLD_UPSTREAM_TIMEOUT,
+    )
+    .await
+}
+
+async fn available_models_with_timeouts(
+    providers: ProviderStore,
+    proxy: CursorProxy,
+    settings: Arc<CatalogSettings>,
+    official_catalog: OfficialCatalog,
+    request: Request<Body>,
+    warm_timeout: Duration,
+    cold_timeout: Duration,
+) -> Result<Response<Body>> {
     let local_auth = harness::request_uses_local_cursor_token(request.headers());
     let format = super::ConnectFormat::from_headers(request.headers());
     let (parts, body) = request.into_parts();
@@ -933,8 +960,21 @@ pub async fn available_models(
     let token = OfficialCatalog::token_key(&parts.headers);
     let cursor_auth = CursorAuth::from_headers(&parts.headers);
     let byok_hashes: HashSet<String> = local_models.iter().map(|model| model.id.clone()).collect();
+    let has_cache = match format {
+        super::ConnectFormat::Proto => official_catalog
+            .cached_available_models_payload(token)
+            .is_some(),
+        super::ConnectFormat::Json => official_catalog
+            .cached_available_models_json(token)
+            .is_some(),
+    };
+    let timeout = if has_cache {
+        warm_timeout
+    } else {
+        cold_timeout
+    };
     let request = Request::from_parts(parts, Body::from(body));
-    match proxy::forward_buffered(&proxy, request).await {
+    match proxy::forward_buffered_with_timeout(&proxy, request, timeout).await {
         Ok(upstream) => merge_available_models(
             upstream,
             &addition,
@@ -966,6 +1006,27 @@ pub async fn usable_models(
     Extension(official_catalog): Extension<OfficialCatalog>,
     request: Request<Body>,
 ) -> Result<Response<Body>> {
+    usable_models_with_timeouts(
+        providers,
+        proxy,
+        settings,
+        official_catalog,
+        request,
+        CATALOG_WARM_UPSTREAM_TIMEOUT,
+        CATALOG_COLD_UPSTREAM_TIMEOUT,
+    )
+    .await
+}
+
+async fn usable_models_with_timeouts(
+    providers: ProviderStore,
+    proxy: CursorProxy,
+    settings: Arc<CatalogSettings>,
+    official_catalog: OfficialCatalog,
+    request: Request<Body>,
+    warm_timeout: Duration,
+    cold_timeout: Duration,
+) -> Result<Response<Body>> {
     let local_auth = harness::request_uses_local_cursor_token(request.headers());
     let local_models = providers.configured_models();
     tracing::info!(
@@ -983,7 +1044,15 @@ pub async fn usable_models(
 
     let token = OfficialCatalog::token_key(request.headers());
     let cursor_auth = CursorAuth::from_headers(request.headers());
-    match proxy::forward_buffered(&proxy, request).await {
+    let timeout = if official_catalog
+        .cached_usable_models_payload(token)
+        .is_some()
+    {
+        warm_timeout
+    } else {
+        cold_timeout
+    };
+    match proxy::forward_buffered_with_timeout(&proxy, request, timeout).await {
         Ok(upstream) => merge_usable_models(upstream, local, &official_catalog, token, cursor_auth),
         Err(error) => {
             tracing::warn!(%error, "Cursor GetUsableModels upstream unavailable");
@@ -1614,6 +1683,8 @@ pub(crate) fn catalog_revision(providers: &ProviderStore, settings: &CatalogSett
             }
             None => hasher.update([0_u8]),
         }
+        hash_opt_str(&mut hasher, model.default_context.as_deref());
+        hash_opt_str(&mut hasher, model.default_effort.as_deref());
     }
     hex::encode(&hasher.finalize()[..8])
 }
@@ -1825,7 +1896,7 @@ struct VariantLabels<'a> {
     context: &'a ContextChoice,
     /// Token count of the context choice marked default; its variant carries the bare model name.
     default_context_tokens: u64,
-    /// The effort marked default (`"default"`).
+    /// The effort marked default (`"default"` or a per-model default effort preset).
     default_effort: &'a str,
 }
 
@@ -1836,17 +1907,15 @@ struct VariantSelection<'a> {
     fast: FastMode,
 }
 
-fn model_variants(
+fn resolve_default_context_tokens(
     model: &CatalogModel,
-    tooltip: &TooltipData,
+    contexts: &[ContextChoice],
     default_context: ContextPreset,
-) -> Vec<ModelVariant> {
-    let contexts = allowed_contexts(model);
-    let efforts = allowed_efforts(model);
+) -> u64 {
     // Guarantee every model has a default context variant even when its
     // configured window is smaller than the global default preset (e.g., 128K
     // when the global default is 200K, or 356K when the global default is 500K).
-    let default_context_tokens = if contexts
+    let fallback = if contexts
         .iter()
         .any(|choice| choice.tokens() == default_context.tokens())
     {
@@ -1858,7 +1927,59 @@ fn model_variants(
             .max()
             .unwrap_or_else(|| default_context.tokens())
     };
-    let default_effort = DEFAULT_EFFORT;
+    let Some(configured) = model.default_context.as_deref() else {
+        return fallback;
+    };
+    let matched = contexts
+        .iter()
+        .find(|choice| choice.value().eq_ignore_ascii_case(configured))
+        .or_else(|| {
+            crate::model::parse_token_count(configured)
+                .and_then(|tokens| contexts.iter().find(|choice| choice.tokens() == tokens))
+        });
+    if let Some(choice) = matched {
+        choice.tokens()
+    } else {
+        tracing::warn!(
+            model_id = %model.id,
+            default_context = configured,
+            context_window = ?model.context_window,
+            fallback_tokens = fallback,
+            "model defaultContext preset is not supported by its context choices; falling back"
+        );
+        fallback
+    }
+}
+
+fn resolve_default_effort<'a>(model: &CatalogModel, efforts: &[(&'a str, &'a str)]) -> &'a str {
+    let Some(configured) = model.default_effort.as_deref() else {
+        return DEFAULT_EFFORT;
+    };
+    if let Some((value, _)) = efforts
+        .iter()
+        .find(|(value, _)| value.eq_ignore_ascii_case(configured))
+    {
+        value
+    } else {
+        tracing::warn!(
+            model_id = %model.id,
+            default_effort = configured,
+            allowed_efforts = ?model.efforts,
+            "model defaultEffort preset is not supported by its reasoning levels; falling back to default"
+        );
+        DEFAULT_EFFORT
+    }
+}
+
+fn model_variants(
+    model: &CatalogModel,
+    tooltip: &TooltipData,
+    default_context: ContextPreset,
+) -> Vec<ModelVariant> {
+    let contexts = allowed_contexts(model);
+    let efforts = allowed_efforts(model);
+    let default_context_tokens = resolve_default_context_tokens(model, &contexts, default_context);
+    let default_effort = resolve_default_effort(model, &efforts);
     let fast_modes: Vec<FastMode> = if model.fast {
         FastMode::ALL.to_vec()
     } else {

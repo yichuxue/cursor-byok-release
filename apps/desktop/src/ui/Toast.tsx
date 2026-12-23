@@ -238,15 +238,36 @@ export function createToastController(visible: () => boolean = () => true): Toas
 
 let nextHostId = 0;
 
-function toastIcon(tone: ToastTone) {
+function toastToneStyle(tone: ToastTone) {
   switch (tone) {
-    case "error":
-    case "warning":
-      return { src: exclamationIcon, bg: "bg-destructive", tint: () => token("card") };
     case "success":
-      return { src: checkIcon, bg: "bg-primary", tint: () => token("card") };
+      return {
+        src: checkIcon,
+        badge: "border-primary/35 bg-primary/[0.12]",
+        shellBorder: "border-input",
+        tint: () => token("primary"),
+      };
+    case "error":
+      return {
+        src: closeIcon,
+        badge: "border-destructive/35 bg-destructive/[0.14]",
+        shellBorder: "border-destructive/45",
+        tint: () => token("destructive"),
+      };
+    case "warning":
+      return {
+        src: exclamationIcon,
+        badge: "border-chart-output/35 bg-chart-output/[0.14]",
+        shellBorder: "border-chart-output/40",
+        tint: () => token("chart-output"),
+      };
     case "info":
-      return { src: infoIcon, bg: "bg-muted-foreground", tint: () => token("card") };
+      return {
+        src: infoIcon,
+        badge: "border-primary/35 bg-primary/[0.12]",
+        shellBorder: "border-input",
+        tint: () => token("primary"),
+      };
   }
 }
 
@@ -270,7 +291,7 @@ export function ToastViewport(props: { inDialog?: boolean }) {
             {entry => {
               const item = () => entry().item;
               const tone = () => item().tone;
-              const icon = () => toastIcon(tone());
+              const style = () => toastToneStyle(tone());
               const message = () => item().message();
               const description = () => item().description?.();
               const hints = () => item().hints?.() ?? [];
@@ -300,24 +321,24 @@ export function ToastViewport(props: { inDialog?: boolean }) {
                   startingClass="opacity-0 -translate-y-4 scale-95"
                   endingClass="opacity-0 -translate-y-3 scale-95"
                   swipingClass="transition-none"
-                  class={`max-w-[400px] flex-row gap-2 border border-foreground/[0.10] bg-card shadow-md ${
+                  class={`max-w-[400px] flex-row gap-2 border bg-selected shadow-xl ${style().shellBorder} ${
                     compact()
-                      ? `items-center rounded-full py-1.5 pl-2 ${dismissible() ? "pr-2" : "pr-3"}`
-                      : "items-start rounded-[18px] px-3 py-2"
+                      ? `min-h-[36px] items-center rounded-full py-[6px] pl-[6px] ${dismissible() ? "pr-[7px]" : "pr-3.5"}`
+                      : "items-start rounded-[18px] px-3 py-2.5"
                   }`}
                 >
                   <View
                     testID={`toast-icon-${entry().id}`}
-                    class={`size-4 shrink-0 items-center justify-center rounded-full ${compact() ? "" : "mt-0.5"} ${icon().bg}`}
+                    class={`size-[22px] shrink-0 items-center justify-center rounded-full border ${compact() ? "" : "mt-0.5"} ${style().badge}`}
                   >
-                    <Image src={icon().src} class="size-3" style={{ tintColor: icon().tint() }} />
+                    <Image src={style().src} class="size-[13px]" style={{ tintColor: style().tint() }} />
                   </View>
                   <View selectable class="min-w-0 shrink gap-1">
                     <Text
                       testID={item().testID ?? `toast-message-${entry().id}`}
                       role={role()}
                       accessibilityLiveRegion="polite"
-                      class="text-xs text-foreground"
+                      class="text-xs font-medium text-foreground"
                     >
                       {message()}
                     </Text>
@@ -368,7 +389,7 @@ export function ToastViewport(props: { inDialog?: boolean }) {
                       style={{ userSelect: "none" }}
                       accessibilityLabel={dismissLabel()}
                       onPress={() => controller.dismiss(entry().id)}
-                      class={`size-4 shrink-0 cursor-pointer items-center justify-center rounded-full opacity-55 transition-opacity duration-150 hover:bg-foreground/[0.08] hover:opacity-100 active:bg-foreground/[0.14] focus-visible:ring-2 focus-visible:ring-primary ${compact() ? "" : "mt-0.5"}`}
+                      class={`size-5 shrink-0 cursor-pointer items-center justify-center rounded-full opacity-45 transition-opacity duration-150 hover:bg-foreground/[0.08] hover:opacity-100 active:bg-foreground/[0.14] focus-visible:ring-2 focus-visible:ring-primary ${compact() ? "" : "mt-0.5"}`}
                     >
                       <Image src={closeIcon} class="size-3" style={{ tintColor: token("muted-foreground") }} />
                     </Button>

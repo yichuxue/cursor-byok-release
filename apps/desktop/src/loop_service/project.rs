@@ -8,6 +8,7 @@ use serde_json::{Map, Value};
 use super::{
     handshake::SubagentMode,
     options::{Options, parse_context_tokens},
+    response_info::NativeReplayEnvelope,
     subagent_models,
 };
 use crate::{
@@ -128,6 +129,7 @@ pub(crate) fn apply_grok_side_call_override(
         );
         return;
     };
+    let model_changed = request.model.model_id != target.id;
     let mut model = ModelSpec::new(&target.id);
     model.display_name = Some(target.display_name.clone());
     model.context_window_tokens = target.context_window;
@@ -143,6 +145,13 @@ pub(crate) fn apply_grok_side_call_override(
     }
     if let Some(config) = &input.model_config {
         apply_model_config(&mut model, config);
+    }
+    if model_changed {
+        for message in &mut request.history {
+            if let ProjectedContent::Assistant { replay_state, .. } = &mut message.content {
+                *replay_state = None;
+            }
+        }
     }
     tracing::info!(
         run_id,
@@ -178,6 +187,7 @@ pub(crate) fn project(
             history: project_history(
                 &input.messages[instructions.consumed..],
                 instructions.consumed,
+                model_id,
             )?,
         },
         resolved_options,
@@ -309,6 +319,7 @@ impl Instructions {
 fn project_history(
     messages: &[pb::InferenceCoreMessage],
     prefix_len: usize,
+    target_model_id: &str,
 ) -> Result<Vec<ProjectedMessage>> {
     let mut history = Vec::new();
     for (offset, message) in messages.iter().enumerate() {
@@ -322,7 +333,7 @@ fn project_history(
         }
         let parts = parts(message.content.as_ref())?;
         let content = if role == Role::Assistant {
-            assistant_content(message, &parts)
+            assistant_content(message, &parts, target_model_id)
         } else {
             ProjectedContent::Parts(parts)
         };
@@ -373,9 +384,61 @@ fn tool_results(
     Ok(results)
 }
 
+fn reasoning_part_matches_target(part: &pb::InferenceReasoningPart, target_model_id: &str) -> bool {
+    part.model_name
+        .as_deref()
+        .map(str::trim)
+        .filter(|name| !name.is_empty())
+        .is_none_or(|name| name == target_model_id)
+}
+
+fn reasoning_parts_allow_native_replay(
+    parts: &[pb::InferenceReasoningPart],
+    target_model_id: &str,
+) -> bool {
+    let mut saw_explicit_model = false;
+    for part in parts {
+        if let Some(name) = part
+            .model_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|name| !name.is_empty())
+        {
+            saw_explicit_model = true;
+            if name == target_model_id {
+                return true;
+            }
+        }
+    }
+    !saw_explicit_model
+}
+
+fn anthropic_reasoning_block(part: &pb::InferenceReasoningPart) -> Option<Value> {
+    let signature = part
+        .signature
+        .as_deref()
+        .filter(|sig| !sig.trim().is_empty());
+    let redacted = part
+        .redacted_data
+        .as_deref()
+        .filter(|data| !data.trim().is_empty());
+    if part.is_redacted {
+        redacted.map(|data| serde_json::json!({"type": "redacted_thinking", "data": data}))
+    } else if let Some(signature) = signature {
+        Some(serde_json::json!({
+            "type": "thinking",
+            "thinking": part.text,
+            "signature": signature,
+        }))
+    } else {
+        redacted.map(|data| serde_json::json!({"type": "redacted_thinking", "data": data}))
+    }
+}
+
 fn assistant_content(
     message: &pb::InferenceCoreMessage,
     parts: &[ContentPart],
+    target_model_id: &str,
 ) -> ProjectedContent {
     let calls = message
         .tool_calls
@@ -423,23 +486,28 @@ fn assistant_content(
     let blocks = message
         .reasoning_parts
         .iter()
-        .filter_map(|part| {
-            if let Some(signature) = &part.signature {
-                Some(serde_json::json!({
-                    "type": "thinking", "thinking": part.text, "signature": signature
-                }))
-            } else {
-                part.redacted_data
-                    .as_ref()
-                    .map(|data| serde_json::json!({"type": "redacted_thinking", "data": data}))
-            }
-        })
+        .filter(|part| reasoning_part_matches_target(part, target_model_id))
+        .filter_map(anthropic_reasoning_block)
         .collect::<Vec<_>>();
     let replay_state = message
         .anthropic_native_content
         .as_deref()
-        .and_then(|raw| serde_json::from_str::<ProviderReplayState>(raw).ok())
-        .filter(|state| !state.provider_kind.is_empty())
+        .and_then(|raw| serde_json::from_str::<NativeReplayEnvelope>(raw).ok())
+        .filter(|envelope| !envelope.state.provider_kind.is_empty())
+        .filter(|envelope| {
+            match envelope
+                .model_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|name| !name.is_empty())
+            {
+                Some(source_model) => source_model == target_model_id,
+                None => {
+                    reasoning_parts_allow_native_replay(&message.reasoning_parts, target_model_id)
+                }
+            }
+        })
+        .map(|envelope| envelope.state)
         .or_else(|| {
             (!blocks.is_empty()).then(|| ProviderReplayState {
                 provider_kind: "anthropic".into(),
@@ -1078,6 +1146,8 @@ mod tests {
                 images: false,
                 context_window: Some(200_000),
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: true,
             },
             CatalogModel {
@@ -1090,6 +1160,8 @@ mod tests {
                 images: false,
                 context_window: Some(32_000),
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: false,
             },
         ];
@@ -1217,6 +1289,8 @@ mod tests {
                 images: false,
                 context_window: None,
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: false,
             },
             CatalogModel {
@@ -1229,6 +1303,8 @@ mod tests {
                 images: false,
                 context_window: None,
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: false,
             },
         ];
@@ -1302,6 +1378,237 @@ mod tests {
         apply_grok_side_call_override(&mut request, &input, "run-1", &overrides, &[]);
 
         assert_eq!(request.model.model_id, "custom:p/main");
+    }
+
+    #[test]
+    fn assistant_history_accepts_multiple_reasoning_signatures_and_skips_empty_or_foreign_parts() {
+        let input = pb::InferenceStreamRequest {
+            messages: vec![
+                text(ROLE_USER, "step"),
+                pb::InferenceCoreMessage {
+                    role: ROLE_ASSISTANT,
+                    content: Some(pb::inference_core_message::Content::Text("done".into())),
+                    reasoning_parts: vec![
+                        pb::InferenceReasoningPart {
+                            text: "first ".into(),
+                            signature: Some("sig-1".into()),
+                            model_name: Some("custom:p/claude".into()),
+                            ..Default::default()
+                        },
+                        pb::InferenceReasoningPart {
+                            is_redacted: true,
+                            text: String::new(),
+                            signature: Some(String::new()),
+                            redacted_data: Some("opaque-1".into()),
+                            model_name: Some("custom:p/claude".into()),
+                            ..Default::default()
+                        },
+                        pb::InferenceReasoningPart {
+                            text: "blank-sig ".into(),
+                            signature: Some("   ".into()),
+                            redacted_data: Some(" \t ".into()),
+                            model_name: Some("custom:p/claude".into()),
+                            ..Default::default()
+                        },
+                        pb::InferenceReasoningPart {
+                            text: "foreign ".into(),
+                            signature: Some("gemini-thought-sig".into()),
+                            model_name: Some("custom:p/gemini".into()),
+                            ..Default::default()
+                        },
+                        pb::InferenceReasoningPart {
+                            text: "second".into(),
+                            signature: Some("sig-2".into()),
+                            model_name: None,
+                            ..Default::default()
+                        },
+                    ],
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let request =
+            project_with_run_model(&input, "custom:p/claude", None, &[], SubagentMode::Sync)
+                .unwrap();
+        let ProjectedContent::Assistant {
+            text,
+            thinking,
+            replay_state,
+            ..
+        } = &request.history[1].content
+        else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(text, "done");
+        assert_eq!(thinking, "first blank-sig foreign second");
+        let state = replay_state.as_ref().expect("matching signed blocks kept");
+        assert_eq!(state.provider_kind, "anthropic");
+        assert_eq!(
+            state.value["blocks"],
+            serde_json::json!([
+                { "type": "thinking", "thinking": "first ", "signature": "sig-1" },
+                { "type": "redacted_thinking", "data": "opaque-1" },
+                { "type": "thinking", "thinking": "second", "signature": "sig-2" },
+            ])
+        );
+    }
+
+    #[test]
+    fn cross_model_switch_drops_foreign_reasoning_signatures_and_native_replay_state() {
+        let legacy_native = serde_json::to_string(&ProviderReplayState {
+            provider_kind: "openai_responses".into(),
+            value: serde_json::json!({ "items": [{ "type": "reasoning", "encrypted_content": "enc" }] }),
+        })
+        .unwrap();
+        let tagged_native = serde_json::to_string(&NativeReplayEnvelope {
+            state: ProviderReplayState {
+                provider_kind: "openai_responses".into(),
+                value: serde_json::json!({ "items": [{ "type": "reasoning", "encrypted_content": "enc-tagged" }] }),
+            },
+            model_id: Some("custom:p1/gpt-5".into()),
+        })
+        .unwrap();
+        let input = pb::InferenceStreamRequest {
+            messages: vec![
+                text(ROLE_USER, "hi"),
+                pb::InferenceCoreMessage {
+                    role: ROLE_ASSISTANT,
+                    content: Some(pb::inference_core_message::Content::Text("reply".into())),
+                    reasoning_parts: vec![
+                        pb::InferenceReasoningPart {
+                            text: "other model thought".into(),
+                            signature: Some("foreign-sig".into()),
+                            model_name: Some("custom:p1/gpt-5".into()),
+                            ..Default::default()
+                        },
+                        pb::InferenceReasoningPart {
+                            text: " unattributed".into(),
+                            signature: None,
+                            model_name: None,
+                            ..Default::default()
+                        },
+                    ],
+                    anthropic_native_content: Some(legacy_native.clone()),
+                    ..Default::default()
+                },
+                pb::InferenceCoreMessage {
+                    role: ROLE_ASSISTANT,
+                    content: Some(pb::inference_core_message::Content::Text("reply2".into())),
+                    reasoning_parts: vec![],
+                    anthropic_native_content: Some(tagged_native),
+                    ..Default::default()
+                },
+                pb::InferenceCoreMessage {
+                    role: ROLE_ASSISTANT,
+                    content: Some(pb::inference_core_message::Content::Text("reply3".into())),
+                    reasoning_parts: vec![],
+                    anthropic_native_content: Some(legacy_native),
+                    ..Default::default()
+                },
+            ],
+            ..Default::default()
+        };
+
+        let switched =
+            project_with_run_model(&input, "custom:p2/gpt-5", None, &[], SubagentMode::Sync)
+                .unwrap();
+        let ProjectedContent::Assistant {
+            thinking,
+            replay_state,
+            ..
+        } = &switched.history[1].content
+        else {
+            panic!("expected assistant message");
+        };
+        assert_eq!(thinking, "other model thought unattributed");
+        assert!(
+            replay_state.is_none(),
+            "explicit foreign model_name must drop legacy native replay state even alongside an unattributed part"
+        );
+        let ProjectedContent::Assistant { replay_state, .. } = &switched.history[2].content else {
+            panic!("expected tagged assistant message");
+        };
+        assert!(
+            replay_state.is_none(),
+            "model_id-tagged native replay state must be dropped on cross-provider switch even when reasoning_parts is empty"
+        );
+        let ProjectedContent::Assistant { replay_state, .. } = &switched.history[3].content else {
+            panic!("expected legacy unattributed assistant message");
+        };
+        assert!(
+            replay_state.is_some(),
+            "legacy untagged native replay state without reasoning_parts attribution stays available"
+        );
+
+        let same_model =
+            project_with_run_model(&input, "custom:p1/gpt-5", None, &[], SubagentMode::Sync)
+                .unwrap();
+        let ProjectedContent::Assistant { replay_state, .. } = &same_model.history[2].content
+        else {
+            panic!("expected tagged assistant message");
+        };
+        assert!(
+            replay_state.is_some(),
+            "model_id-tagged native replay state is preserved for the matching model"
+        );
+    }
+
+    #[test]
+    fn grok_side_call_override_clears_replay_state_only_when_model_changes() {
+        let (models, run_requested, mut input) = sample_grok_title_input();
+        input.messages.push(pb::InferenceCoreMessage {
+            role: ROLE_ASSISTANT,
+            content: Some(pb::inference_core_message::Content::Text("prev".into())),
+            reasoning_parts: vec![pb::InferenceReasoningPart {
+                text: "plan".into(),
+                signature: Some("sig-main".into()),
+                model_name: Some("custom:p/main".into()),
+                ..Default::default()
+            }],
+            ..Default::default()
+        });
+
+        let mut switched = project_with_run_model(
+            &input,
+            "custom:p/main",
+            Some(&run_requested),
+            &models,
+            SubagentMode::Sync,
+        )
+        .unwrap();
+        let switch_overrides = GrokSideCallModels {
+            session_summary: Some("custom:p/free".into()),
+            session_summary_reasoning_effort: None,
+            prompt_suggestions: None,
+            prompt_suggestions_reasoning_effort: None,
+        };
+        apply_grok_side_call_override(&mut switched, &input, "run-1", &switch_overrides, &models);
+        let ProjectedContent::Assistant { replay_state, .. } = &switched.history[1].content else {
+            panic!("expected assistant message");
+        };
+        assert!(replay_state.is_none());
+
+        let mut same = project_with_run_model(
+            &input,
+            "custom:p/main",
+            Some(&run_requested),
+            &models,
+            SubagentMode::Sync,
+        )
+        .unwrap();
+        let same_overrides = GrokSideCallModels {
+            session_summary: Some("custom:p/main".into()),
+            session_summary_reasoning_effort: Some("low".into()),
+            prompt_suggestions: None,
+            prompt_suggestions_reasoning_effort: None,
+        };
+        apply_grok_side_call_override(&mut same, &input, "run-1", &same_overrides, &models);
+        let ProjectedContent::Assistant { replay_state, .. } = &same.history[1].content else {
+            panic!("expected assistant message");
+        };
+        assert!(replay_state.is_some());
     }
 
     fn text(role: i32, content: &str) -> pb::InferenceCoreMessage {

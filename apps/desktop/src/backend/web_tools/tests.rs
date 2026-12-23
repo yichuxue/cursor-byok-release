@@ -299,6 +299,8 @@ async fn run_web_search_executes_byok_model_with_native_search_and_citations() {
                 context_window: None,
                 price: None,
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: false,
                 call_id_policy: CallIdPolicy::default(),
                 system_prompt: None,

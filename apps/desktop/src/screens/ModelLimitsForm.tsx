@@ -1,12 +1,14 @@
 import type { DesktopGateway, ModelLimits } from "../shell/GatewayTypes";
-import { cleanup, computed, effect, resource, type Resource, signal, type Signal, Text, View, type InputRef } from "nsh";
-import { Button, Input } from "nsh/base";
+import { cleanup, computed, effect, Image, resource, type Resource, signal, type Signal, Text, token, View, type InputRef } from "nsh";
+import { Button, Input, Select } from "nsh/base";
 import { t } from "nsh/i18n";
+import downIcon from "../../assets/mdi/chevron-down.svg";
 import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
 
 export interface LimitsTarget {
   id: string;
   name: string;
+  model?: string;
   version: string;
 }
 
@@ -19,7 +21,94 @@ const fields = [
   { id: "context", key: "contextWindowTokens" },
   { id: "output", key: "maxOutputTokens" },
 ] as const;
+const GLOBAL_CONTEXT_SENTINEL = "__global__";
+const MODEL_DEFAULT_EFFORT_SENTINEL = "__default__";
+const CONTEXT_PRESETS = [
+  { value: "200k", label: "200K", tokens: 200_000 },
+  { value: "356k", label: "356K", tokens: 356_000 },
+  { value: "500k", label: "500K", tokens: 500_000 },
+  { value: "800k", label: "800K", tokens: 800_000 },
+  { value: "1m", label: "1M", tokens: 1_000_000 },
+] as const;
+const NAMED_EFFORTS = [
+  { value: "low", label: "Low" },
+  { value: "medium", label: "Medium" },
+  { value: "high", label: "High" },
+  { value: "xhigh", label: "Extra High" },
+  { value: "max", label: "Max" },
+] as const;
+type LimitsStringField = "displayName" | "contextWindowTokens" | "maxOutputTokens" | "defaultContext" | "defaultEffort";
+
 const buttonClass = "h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const selectPopupClass = "max-h-64 rounded-lg border border-border bg-card p-1 shadow-md";
+const selectItemClass = "h-7 justify-center rounded-md px-2 text-xs text-foreground focus:bg-muted selected:bg-accent selected:focus:bg-accent selected:text-primary";
+
+function parseWindowTokens(raw: string): number | undefined {
+  if (!raw || /[^0-9]/.test(raw)) return undefined;
+  const tokens = Number(raw);
+  return tokens >= 1 && tokens <= 2_147_483_647 ? tokens : undefined;
+}
+
+function formatContextTokens(tokens: number): string {
+  if (tokens >= 1_000_000 && tokens % 1_000_000 === 0) return `${tokens / 1_000_000}M`;
+  if (tokens >= 1_000 && tokens % 1_000 === 0) return `${tokens / 1_000}K`;
+  return String(tokens);
+}
+
+function formatContextPresetLabel(value: string): string {
+  const lower = value.trim().toLowerCase();
+  const preset = CONTEXT_PRESETS.find(item => item.value === lower);
+  if (preset) return preset.label;
+  const numeric = parseWindowTokens(lower);
+  if (numeric != null) return formatContextTokens(numeric);
+  return value;
+}
+
+function formatEffortLabel(value: string): string {
+  const lower = value.trim().toLowerCase();
+  if (lower === "none") return t("limits.effortOff");
+  const named = NAMED_EFFORTS.find(item => item.value === lower);
+  return named ? named.label : value;
+}
+
+function contextPresetItems(value: ModelLimits | undefined) {
+  const windowTokens = parseWindowTokens(value?.contextWindowTokens ?? "");
+  const items: { value: string; title: string }[] = [
+    { value: GLOBAL_CONTEXT_SENTINEL, title: t("limits.followGlobal") },
+  ];
+  for (const preset of CONTEXT_PRESETS) {
+    if (windowTokens == null || preset.tokens <= windowTokens) {
+      items.push({ value: preset.value, title: preset.label });
+    }
+  }
+  if (windowTokens != null && !CONTEXT_PRESETS.some(preset => preset.tokens === windowTokens)) {
+    items.push({ value: String(windowTokens), title: `${formatContextTokens(windowTokens)} (Custom)` });
+  }
+  const selected = value?.defaultContext?.trim().toLowerCase() ?? "";
+  if (selected && !items.some(item => item.value === selected)) {
+    items.push({ value: selected, title: t("limits.presetFallback", { value: formatContextPresetLabel(selected) }) });
+  }
+  return items;
+}
+
+function effortPresetItems(value: ModelLimits | undefined) {
+  const items: { value: string; title: string }[] = [
+    { value: MODEL_DEFAULT_EFFORT_SENTINEL, title: t("limits.modelDefault") },
+    { value: "none", title: t("limits.effortOff") },
+  ];
+  const allowed = value?.supportedEfforts;
+  const named = allowed && allowed.length > 0
+    ? NAMED_EFFORTS.filter(item => allowed.includes(item.value))
+    : NAMED_EFFORTS;
+  for (const effort of named) {
+    items.push({ value: effort.value, title: effort.label });
+  }
+  const selected = value?.defaultEffort?.trim().toLowerCase() ?? "";
+  if (selected && !items.some(item => item.value === selected)) {
+    items.push({ value: selected, title: t("limits.presetFallback", { value: formatEffortLabel(selected) }) });
+  }
+  return items;
+}
 
 export function limitsIssue(error: unknown) {
   switch (error instanceof Error ? error.message : error) {
@@ -125,12 +214,25 @@ export function LimitsPanel(props: {
     toast.clear("limits-form");
   });
 
-  function change(key: keyof ModelLimits, text: string) {
+  function change(key: LimitsStringField, text: string) {
     const value = current();
     if (!active || !value || locked()) return;
     saveError.set(undefined);
     draft.set({ ...value, [key]: text });
   }
+
+  const contextItems = computed(() => contextPresetItems(current()));
+  const selectedContextValue = () => current()?.defaultContext?.trim().toLowerCase() || GLOBAL_CONTEXT_SENTINEL;
+  const contextLabel = () => contextItems().find(item => item.value === selectedContextValue())?.title ?? t("limits.followGlobal");
+
+  const effortItems = computed(() => effortPresetItems(current()));
+  const selectedEffortValue = () => current()?.defaultEffort?.trim().toLowerCase() || MODEL_DEFAULT_EFFORT_SENTINEL;
+  const effortLabel = () => effortItems().find(item => item.value === selectedEffortValue())?.title ?? t("limits.modelDefault");
+  const selectTriggerClass = () => `h-8 min-w-0 flex-row items-center gap-2 rounded-lg border border-input px-2.5 transition-colors duration-150 focus-visible:ring-2 focus-visible:ring-primary ${
+    locked()
+      ? "cursor-default bg-muted opacity-50"
+      : "cursor-pointer bg-background hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16]"
+  }`;
 
   async function save() {
     const value = current();
@@ -173,6 +275,23 @@ export function LimitsPanel(props: {
           </If>
         </If>
         <If when={saved()}>
+          <View class="gap-1">
+            <Text class="text-xs font-medium text-foreground">{t("limits.displayName")}</Text>
+            <Input
+              testID="limits-display-name"
+              accessibilityLabel={t("limits.displayName")}
+              placeholder={props.target.model || props.target.name}
+              value={current()?.displayName ?? ""}
+              disabled={locked()}
+              autoCorrect={false}
+              autoCapitalize="none"
+              autoComplete="off"
+              onKeyPress={({ key }) => { if (key === "Escape" && active && !saving()) props.close(); }}
+              onChange={({ value }) => change("displayName", value)}
+              class="h-8 min-w-0 rounded-lg border border-input bg-background px-2.5 text-[13px] text-foreground focus:border-primary disabled:bg-muted"
+            />
+            <Text testID="limits-display-name-hint" class="text-[11px] text-muted-foreground">{t("limits.displayNameHint")}</Text>
+          </View>
           <View class="flex-row gap-2.5">
             <Each of={fields}>{field => {
               const invalidField = () => invalid()?.field === field().id;
@@ -190,6 +309,54 @@ export function LimitsPanel(props: {
                 </View>
               );
             }}</Each>
+          </View>
+          <View class="flex-row gap-2.5">
+            <View class="min-w-0 flex-1 gap-1">
+              <Text class="text-xs font-medium text-foreground">{t("limits.defaultContext")}</Text>
+              <Select
+                accessibilityLabel={t("limits.defaultContext")}
+                disabled={locked()}
+                items={contextItems()}
+                value={selectedContextValue()}
+                onChange={({ value }) => {
+                  if (value == null) return;
+                  change("defaultContext", value === GLOBAL_CONTEXT_SENTINEL ? "" : value);
+                }}
+                cover={false}
+                offset={4}
+                popupClass={selectPopupClass}
+                itemClass={selectItemClass}
+                trigger={
+                  <View testID="limits-default-context" class={selectTriggerClass()}>
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{contextLabel()}</Text>
+                    <Image src={downIcon} class="size-3.5 shrink-0" style={{ tintColor: token("muted-foreground") }} />
+                  </View>
+                }
+              />
+            </View>
+            <View class="min-w-0 flex-1 gap-1">
+              <Text class="text-xs font-medium text-foreground">{t("limits.defaultEffort")}</Text>
+              <Select
+                accessibilityLabel={t("limits.defaultEffort")}
+                disabled={locked()}
+                items={effortItems()}
+                value={selectedEffortValue()}
+                onChange={({ value }) => {
+                  if (value == null) return;
+                  change("defaultEffort", value === MODEL_DEFAULT_EFFORT_SENTINEL ? "" : value);
+                }}
+                cover={false}
+                offset={4}
+                popupClass={selectPopupClass}
+                itemClass={selectItemClass}
+                trigger={
+                  <View testID="limits-default-effort" class={selectTriggerClass()}>
+                    <Text class="min-w-0 flex-1 truncate text-xs text-foreground">{effortLabel()}</Text>
+                    <Image src={downIcon} class="size-3.5 shrink-0" style={{ tintColor: token("muted-foreground") }} />
+                  </View>
+                }
+              />
+            </View>
           </View>
           <Text testID="limits-hint" class="text-xs text-muted-foreground">{t("limits.hint")}</Text>
         </If>

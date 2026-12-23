@@ -594,6 +594,16 @@ pub async fn forward_buffered(
     proxy: &CursorProxy,
     request: Request<Body>,
 ) -> Result<BufferedResponse> {
+    forward_buffered_with_timeout(proxy, request, BUFFERED_UPSTREAM_TIMEOUT).await
+}
+
+/// Forwards `request` and buffers the whole reply within an explicit total
+/// deadline across connect retry, response headers, and body download.
+pub async fn forward_buffered_with_timeout(
+    proxy: &CursorProxy,
+    request: Request<Body>,
+    timeout: Duration,
+) -> Result<BufferedResponse> {
     let (prepared, body) = PreparedUpstream::new(proxy, request)?;
     let PreparedUpstream {
         method,
@@ -616,51 +626,73 @@ pub async fn forward_buffered(
     let request_body = super::read_body(body).await?;
     let started = Instant::now();
     let client = proxy.client();
-    let mut attempt = 0_u8;
-    let mut upstream = loop {
-        attempt += 1;
-        match client
-            .request(method.clone(), url.clone())
-            .headers(headers.clone())
-            .timeout(BUFFERED_UPSTREAM_TIMEOUT)
-            .body(request_body.clone())
-            .send()
-            .await
-        {
-            Ok(response) => break response,
-            Err(error) if attempt == 1 && error.is_connect() => {
-                tracing::warn!(
-                    %method,
-                    path = path,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    error = %error,
-                    "retrying buffered Cursor upstream request after connect failure"
-                );
-                tokio::time::sleep(BUFFERED_CONNECT_RETRY_DELAY).await;
-            }
-            Err(error) => {
-                let wrapped = crate::Error::from(error);
-                tracing::error!(
-                    %method,
-                    path = path,
-                    elapsed_ms = started.elapsed().as_millis(),
-                    error = %wrapped,
-                    "buffered Cursor upstream request failed"
-                );
-                return Err(wrapped);
-            }
-        }
-    };
-    let status = upstream.status();
-    let mut response_headers = std::mem::take(upstream.headers_mut());
-    remove_hop_by_hop_headers(&mut response_headers);
-    let body = upstream.bytes().await?;
+    let method_for_log = method.clone();
+    let path_for_log = path.clone();
 
-    Ok(BufferedResponse {
-        status,
-        headers: response_headers,
-        body,
+    let result = tokio::time::timeout(timeout, async move {
+        let mut attempt = 0_u8;
+        let mut upstream = loop {
+            attempt += 1;
+            match client
+                .request(method.clone(), url.clone())
+                .headers(headers.clone())
+                .body(request_body.clone())
+                .send()
+                .await
+            {
+                Ok(response) => break response,
+                Err(error) if attempt == 1 && error.is_connect() => {
+                    tracing::warn!(
+                        %method,
+                        path = path,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        error = %error,
+                        "retrying buffered Cursor upstream request after connect failure"
+                    );
+                    tokio::time::sleep(BUFFERED_CONNECT_RETRY_DELAY).await;
+                }
+                Err(error) => {
+                    let wrapped = crate::Error::from(error);
+                    tracing::error!(
+                        %method,
+                        path = path,
+                        elapsed_ms = started.elapsed().as_millis(),
+                        error = %wrapped,
+                        "buffered Cursor upstream request failed"
+                    );
+                    return Err(wrapped);
+                }
+            }
+        };
+        let status = upstream.status();
+        let mut response_headers = std::mem::take(upstream.headers_mut());
+        remove_hop_by_hop_headers(&mut response_headers);
+        let body = upstream.bytes().await?;
+
+        Ok(BufferedResponse {
+            status,
+            headers: response_headers,
+            body,
+        })
     })
+    .await;
+
+    if let Ok(outcome) = result {
+        outcome
+    } else {
+        let message = format!(
+            "buffered Cursor upstream request timed out after {}ms",
+            timeout.as_millis()
+        );
+        tracing::warn!(
+            method = %method_for_log,
+            path = path_for_log,
+            elapsed_ms = started.elapsed().as_millis(),
+            timeout_ms = timeout.as_millis(),
+            "{message}"
+        );
+        Err(crate::Error::Provider(message))
+    }
 }
 
 fn upstream_url(headers: &axum::http::HeaderMap, fallback: &str, path: &str) -> Result<String> {

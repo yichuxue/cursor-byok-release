@@ -303,8 +303,16 @@ pricing:
 
 limits:
   action: 上限
+  displayName: 显示名称（可选）
+  displayNameHint: 留空默认使用模型 ID；修改后不影响 Cursor 已有会话。
   context: 上下文窗口（Token）
   output: 输出上限（Token）
+  defaultContext: 默认上下文预设
+  defaultEffort: 默认思考强度
+  followGlobal: 跟随全局设置
+  modelDefault: 模型默认
+  effortOff: 关闭 (Off)
+  presetFallback: "%{value}（将回退）"
   hint: 留空时使用默认行为。客户端明确指定的参数优先。这里的配置未经模型能力实测。
   scope: 仅影响此渠道下该模型的新请求。保存时不会调用模型。
   invalid: 请留空，或输入 1 至 2147483647 之间的整数，只使用半角数字 0–9。
@@ -391,6 +399,9 @@ channels:
   empty: 渠道未返回模型，可手动填写模型 ID。
   models: 选择模型
   selected: 已选 %{count}
+  filterSelected: 仅查看已选模型
+  showAllModels: 显示全部模型
+  toggleGroupNamed: "折叠或展开分组 %{name}"
   selectOne: 请至少选择一个模型。
   search: 搜索模型 ID
   manual: 手动填写 ID

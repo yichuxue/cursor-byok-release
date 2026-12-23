@@ -11,6 +11,8 @@ fn descriptor() -> CatalogModel {
         images: false,
         context_window: None,
         efforts: None,
+        default_context: None,
+        default_effort: None,
         fast: true,
     }
 }
@@ -364,6 +366,111 @@ fn catalog_revision_is_stable_when_unchanged_and_changes_on_model_or_picker_edit
     settings.set_default_context(ContextPreset::M1).unwrap();
     let rev_ctx = catalog_revision(&providers, &settings);
     assert_ne!(rev_ctx, rev_added);
+}
+
+#[test]
+fn renaming_model_or_channel_keeps_stable_model_id_and_updates_display_and_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(dir.path().join("providers.json")).unwrap();
+    let settings = CatalogSettings::at(dir.path().join("catalog.json"));
+    let (pid, _) = providers
+        .create_provider(
+            "Primary Relay",
+            "https://relay.example/v1",
+            crate::providers::ProtocolKind::Anthropic,
+            Some("main"),
+            Some("sk-custom-12345678"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![crate::providers::AddModelInput {
+                id: "claude-opus-4-6".into(),
+                display_name: "Claude Opus".into(),
+                images: true,
+                max_output_tokens: Some(16_384),
+                context_window: Some(200_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+
+    let stable_id = format!("custom:{pid}/claude-opus-4-6");
+    let before_rev = catalog_revision(&providers, &settings);
+    let before =
+        build_available_models_addition(&providers, &settings, &providers.configured_models());
+    let before_variant_ids: Vec<_> = before.models[0]
+        .variants
+        .iter()
+        .map(|variant| variant.variant_string_representation.clone())
+        .collect();
+    let before_legacy_slugs = before.models[0].legacy_slugs.clone();
+
+    providers
+        .update_models(
+            &pid,
+            vec![crate::providers::ModelUpdate {
+                model_id: "claude-opus-4-6".into(),
+                display_name: "  My\nAlias\tOpus  ".into(),
+                protocol: None,
+                images: true,
+                max_output_tokens: Some(16_384),
+                context_window: Some(200_000),
+                price: None,
+                efforts: None,
+                default_context: None,
+                default_effort: None,
+                fast: true,
+                call_id_policy: crate::providers::CallIdPolicy::default(),
+                system_prompt: None,
+                headers: Vec::new(),
+                extra_params: None,
+            }],
+        )
+        .unwrap();
+    providers
+        .update_provider(
+            &pid,
+            "Renamed Relay",
+            "https://relay.example/v1",
+            crate::providers::ProtocolKind::Anthropic,
+        )
+        .unwrap();
+
+    let after_rev = catalog_revision(&providers, &settings);
+    let after =
+        build_available_models_addition(&providers, &settings, &providers.configured_models());
+    let after_entry = &after.models[0];
+    let after_variant_ids: Vec<_> = after_entry
+        .variants
+        .iter()
+        .map(|variant| variant.variant_string_representation.clone())
+        .collect();
+
+    assert_ne!(after_rev, before_rev);
+    assert_eq!(after_entry.name, stable_id);
+    assert_eq!(
+        after_entry.server_model_name.as_deref(),
+        Some(stable_id.as_str())
+    );
+    assert_eq!(after.model_names, vec![stable_id.clone()]);
+    assert_eq!(after_variant_ids, before_variant_ids);
+    assert_eq!(after_entry.legacy_slugs, before_legacy_slugs);
+    assert_eq!(
+        after_entry.client_display_name.as_deref(),
+        Some("My Alias Opus")
+    );
+    assert_eq!(
+        after_entry.inputbox_short_model_name.as_deref(),
+        Some("My Alias Opus")
+    );
+    assert_eq!(after_entry.vendor_name.as_deref(), Some("Renamed Relay"));
+    assert_eq!(after_entry.model_picker_badges[0].label, "Renamed Relay");
+    assert_eq!(
+        providers.model(&stable_id).unwrap().display_name,
+        "My Alias Opus"
+    );
 }
 
 #[test]
@@ -1281,5 +1388,311 @@ fn concurrent_catalog_updates_serialize_and_keep_disk_in_sync() {
         reloaded.export_state(),
         settings.export_state(),
         "catalog.json on disk must match in-memory state after concurrent updates"
+    );
+}
+
+async fn spawn_stallable_catalog_upstream(
+    stall: Arc<std::sync::atomic::AtomicBool>,
+) -> (String, tokio::task::JoinHandle<()>) {
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use axum::{Router, routing::post};
+
+    let stall_for_available = Arc::clone(&stall);
+    let stall_for_usable = Arc::clone(&stall);
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let upstream_url = format!("http://{}", listener.local_addr().unwrap());
+    let server = tokio::spawn(async move {
+        let app = Router::new()
+            .route(
+                "/available",
+                post(move || {
+                    let stall = Arc::clone(&stall_for_available);
+                    async move {
+                        if stall.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        let payload = AvailableModelsAddition {
+                            model_names: vec!["claude-4.5-opus".into()],
+                            models: vec![AvailableModel {
+                                name: "claude-4.5-opus".into(),
+                                default_on: true,
+                                ..Default::default()
+                            }],
+                            ..Default::default()
+                        }
+                        .encode_to_vec();
+                        Response::new(Body::from(payload))
+                    }
+                }),
+            )
+            .route(
+                "/usable",
+                post(move || {
+                    let stall = Arc::clone(&stall_for_usable);
+                    async move {
+                        if stall.load(Ordering::SeqCst) {
+                            tokio::time::sleep(Duration::from_secs(5)).await;
+                        }
+                        let payload = UsableModelsAddition {
+                            models: vec![agent::ModelDetails {
+                                model_id: "claude-4.5-opus".into(),
+                                display_name: "Claude 4.5 Opus".into(),
+                                ..Default::default()
+                            }],
+                        }
+                        .encode_to_vec();
+                        Response::new(Body::from(payload))
+                    }
+                }),
+            );
+        let _ = axum::serve(listener, app).await;
+    });
+    (upstream_url, server)
+}
+
+#[tokio::test]
+async fn available_and_usable_models_fall_back_to_cache_promptly_on_upstream_timeout() {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{Duration, Instant};
+
+    use axum::body::to_bytes;
+
+    let (dir, providers, local_id) = store_with_custom_chat_model();
+    let settings = Arc::new(CatalogSettings::at(dir.path().join("catalog.json")));
+    let official_catalog =
+        OfficialCatalog::with_cache_path(Some(dir.path().join("cursor-available-models.pb")));
+
+    let stall = Arc::new(AtomicBool::new(false));
+    let (upstream_url, server) = spawn_stallable_catalog_upstream(Arc::clone(&stall)).await;
+    let proxy = CursorProxy::at(&upstream_url);
+    let auth = "Bearer real-token-timeout-test";
+    let warm = Duration::from_millis(120);
+    let cold = Duration::from_millis(300);
+    let post_auth = |path: &str| {
+        Request::post(path)
+            .header(header::AUTHORIZATION, auth)
+            .body(Body::empty())
+            .unwrap()
+    };
+    let call_available = || {
+        available_models_with_timeouts(
+            providers.clone(),
+            proxy.clone(),
+            Arc::clone(&settings),
+            official_catalog.clone(),
+            post_auth("/available"),
+            warm,
+            cold,
+        )
+    };
+    let call_usable = || {
+        usable_models_with_timeouts(
+            providers.clone(),
+            proxy.clone(),
+            Arc::clone(&settings),
+            official_catalog.clone(),
+            post_auth("/usable"),
+            warm,
+            cold,
+        )
+    };
+
+    assert_eq!(call_available().await.unwrap().status(), StatusCode::OK);
+    assert_eq!(call_usable().await.unwrap().status(), StatusCode::OK);
+
+    stall.store(true, Ordering::SeqCst);
+
+    let avail_started = Instant::now();
+    let avail_fallback = call_available().await.unwrap();
+    assert!(avail_started.elapsed() < Duration::from_secs(2));
+    assert_eq!(avail_fallback.status(), StatusCode::OK);
+    let avail_body = to_bytes(avail_fallback.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let avail_decoded = AvailableModelsAddition::decode(avail_body.as_ref()).unwrap();
+    assert!(
+        avail_decoded
+            .model_names
+            .contains(&"claude-4.5-opus".into())
+    );
+    assert!(avail_decoded.model_names.contains(&local_id));
+
+    let usable_started = Instant::now();
+    let usable_fallback = call_usable().await.unwrap();
+    assert!(usable_started.elapsed() < Duration::from_secs(2));
+    assert_eq!(usable_fallback.status(), StatusCode::OK);
+    let usable_body = to_bytes(usable_fallback.into_body(), usize::MAX)
+        .await
+        .unwrap();
+    let usable_decoded = UsableModelsAddition::decode(usable_body.as_ref()).unwrap();
+    assert!(
+        usable_decoded
+            .models
+            .iter()
+            .any(|m| m.model_id == "claude-4.5-opus")
+    );
+    assert!(usable_decoded.models.iter().any(|m| m.model_id == local_id));
+
+    server.abort();
+}
+
+#[tokio::test]
+async fn available_models_cold_timeout_fails_closed_for_real_account() {
+    use std::sync::atomic::AtomicBool;
+    use std::time::{Duration, Instant};
+
+    let (dir, providers, _) = store_with_custom_chat_model();
+    let settings = Arc::new(CatalogSettings::at(dir.path().join("catalog.json")));
+    let official_catalog =
+        OfficialCatalog::with_cache_path(Some(dir.path().join("cursor-available-models.pb")));
+
+    let stall = Arc::new(AtomicBool::new(true));
+    let (upstream_url, server) = spawn_stallable_catalog_upstream(stall).await;
+    let proxy = CursorProxy::at(&upstream_url);
+
+    let started = Instant::now();
+    let outcome = available_models_with_timeouts(
+        providers,
+        proxy,
+        settings,
+        official_catalog,
+        Request::post("/available")
+            .header(header::AUTHORIZATION, "Bearer cold-real-token")
+            .body(Body::empty())
+            .unwrap(),
+        Duration::from_millis(80),
+        Duration::from_millis(180),
+    )
+    .await;
+    assert!(
+        started.elapsed() < Duration::from_secs(2),
+        "cold timeout must bound stalled upstream"
+    );
+    assert!(
+        outcome.is_err(),
+        "real account with no cached official catalog must still fail closed on timeout"
+    );
+
+    server.abort();
+}
+
+#[test]
+fn per_model_default_context_and_effort_mark_default_variant_and_bump_revision() {
+    let mut model = descriptor();
+    model.context_window = Some(500_000);
+    model.default_context = Some("500k".into());
+    model.default_effort = Some("high".into());
+
+    let available = available_plugin_model(&model, ContextPreset::K200, SmartModeClassifier::Off);
+    let defaults: Vec<_> = available
+        .variants
+        .iter()
+        .filter(|variant| variant.is_default_non_max_config == Some(true))
+        .collect();
+    assert_eq!(defaults.len(), 1);
+    assert_eq!(defaults[0].display_name, "Plugin Model");
+    assert_eq!(defaults[0].is_default_max_config, Some(true));
+    assert_eq!(
+        defaults[0].variant_string_representation.as_deref(),
+        Some("custom:test/model[context=500k,reasoning=high,fast=false]")
+    );
+
+    let default_effort_variant = available
+        .variants
+        .iter()
+        .find(|variant| {
+            variant.variant_string_representation.as_deref()
+                == Some("custom:test/model[context=500k,reasoning=default,fast=false]")
+        })
+        .expect("default effort variant present");
+    assert_eq!(default_effort_variant.is_default_non_max_config, None);
+    assert!(default_effort_variant.display_name.contains("Default"));
+
+    // Editing per-model presets bumps catalog_revision so Cursor refreshes.
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(dir.path().join("providers.json")).unwrap();
+    let settings = CatalogSettings::at(dir.path().join("catalog.json"));
+    let (pid, _) = providers
+        .create_provider(
+            "Relay",
+            "https://relay.example/v1",
+            crate::providers::ProtocolKind::Anthropic,
+            Some("main"),
+            Some("sk-preset-rev"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![crate::providers::AddModelInput {
+                id: "claude-opus".into(),
+                display_name: "Claude Opus".into(),
+                context_window: Some(500_000),
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    let rev_before = catalog_revision(&providers, &settings);
+    providers
+        .update_models(
+            &pid,
+            vec![crate::providers::ModelUpdate {
+                model_id: "claude-opus".into(),
+                display_name: "Claude Opus".into(),
+                protocol: None,
+                images: false,
+                max_output_tokens: None,
+                context_window: Some(500_000),
+                price: None,
+                efforts: None,
+                default_context: Some("500k".into()),
+                default_effort: Some("high".into()),
+                fast: true,
+                call_id_policy: crate::providers::CallIdPolicy::default(),
+                system_prompt: None,
+                headers: Vec::new(),
+                extra_params: None,
+            }],
+        )
+        .unwrap();
+    assert_ne!(rev_before, catalog_revision(&providers, &settings));
+}
+
+#[test]
+fn per_model_default_presets_support_custom_window_none_effort_and_fallback() {
+    let mut custom = descriptor();
+    custom.context_window = Some(128_000);
+    custom.default_context = Some("128000".into());
+    custom.default_effort = Some("none".into());
+    let custom_avail =
+        available_plugin_model(&custom, ContextPreset::K200, SmartModeClassifier::Off);
+    let custom_default = custom_avail
+        .variants
+        .iter()
+        .find(|variant| variant.is_default_non_max_config == Some(true))
+        .expect("custom default variant");
+    assert_eq!(
+        custom_default.variant_string_representation.as_deref(),
+        Some("custom:test/model[context=128000,reasoning=none,fast=false]")
+    );
+
+    // Unsupported presets fall back cleanly to global default context and "default" effort.
+    let mut unsupported = descriptor();
+    unsupported.context_window = Some(200_000);
+    unsupported.efforts = Some(vec!["low".into(), "medium".into()]);
+    unsupported.default_context = Some("1m".into());
+    unsupported.default_effort = Some("xhigh".into());
+    let fallback_avail =
+        available_plugin_model(&unsupported, ContextPreset::K200, SmartModeClassifier::Off);
+    let fallback_default = fallback_avail
+        .variants
+        .iter()
+        .find(|variant| variant.is_default_non_max_config == Some(true))
+        .expect("fallback default variant");
+    assert_eq!(
+        fallback_default.variant_string_representation.as_deref(),
+        Some("custom:test/model[context=200k,reasoning=default,fast=false]")
     );
 }

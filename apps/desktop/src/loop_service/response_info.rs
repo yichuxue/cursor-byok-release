@@ -15,6 +15,7 @@
 
 use std::collections::BTreeMap;
 
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 use super::handshake::SubagentMode;
@@ -26,6 +27,21 @@ use crate::{
 };
 
 use super::run_ready::SUPPORTS_SELF_SUMMARY;
+
+/// Wire envelope carried inside Cursor's opaque `anthropic_native_content`
+/// field for non-Anthropic provider replay state (Responses `encrypted_content`,
+/// Gemini `thoughtSignature` parts, Chat `reasoning_content`).
+///
+/// Tagging `model_id` allows projection to drop foreign replay state even when
+/// a turn has no `reasoning_parts` summary text, while remaining deserialization-
+/// compatible with legacy envelopes that omit `model_id`.
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub(super) struct NativeReplayEnvelope {
+    #[serde(flatten)]
+    pub(super) state: ProviderReplayState,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) model_id: Option<String>,
+}
 
 /// Assistant turn role, as `pb::InferenceResponseMessage` carries it. The
 /// generated enum is `#[repr(i32)]`, and the field takes the wire integer.
@@ -229,10 +245,13 @@ impl ResponseEncoder {
             completed.sort_by_key(|(index, _)| *index);
         }
         let tool_calls = completed.into_iter().map(|(_, call)| call).collect();
-        let anthropic_native_content = self
-            .replay_state
-            .as_ref()
-            .and_then(|state| serde_json::to_string(state).ok());
+        let anthropic_native_content = self.replay_state.as_ref().and_then(|state| {
+            serde_json::to_string(&NativeReplayEnvelope {
+                state: state.clone(),
+                model_id: (!model.trim().is_empty()).then(|| model.clone()),
+            })
+            .ok()
+        });
         Some(pb::InferenceResponseInfo {
             id: self.message_id.clone(),
             model,

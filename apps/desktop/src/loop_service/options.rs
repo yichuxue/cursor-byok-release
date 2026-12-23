@@ -8,8 +8,8 @@ use parking_lot::Mutex;
 use super::project::is_task_tool;
 use crate::{
     Error, Result,
-    backend::catalog::TokenKey,
-    model::{ModelLatency, ModelSpec, Reasoning, parse_token_count},
+    backend::{ContextPreset, catalog::TokenKey},
+    model::{CatalogModel, ModelLatency, ModelSpec, Reasoning, parse_token_count},
     protocol::proto::inference::v1 as pb,
 };
 
@@ -48,16 +48,32 @@ impl ReasoningOption {
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub(crate) struct Options {
     pub(crate) reasoning: Option<ReasoningOption>,
+    /// True when the client explicitly chose `"default"` for reasoning effort so
+    /// a per-model `default_effort` fallback does not override that choice.
+    pub(crate) explicit_default_reasoning: bool,
     pub(crate) fast: Option<bool>,
     pub(crate) context: Option<u64>,
 }
 
 impl Options {
+    /// Builds base fallback options from one [`CatalogModel`]'s configured
+    /// window and per-model default context / reasoning effort presets.
+    pub(crate) fn from_catalog_model(model: &CatalogModel) -> Self {
+        Self {
+            reasoning: resolve_model_default_effort(model),
+            explicit_default_reasoning: false,
+            fast: None,
+            context: resolve_model_default_context(model),
+        }
+    }
+
     /// Parses one Cursor `InferenceRequestedModel` into 3-state [`Options`].
     ///
     /// - `"effort" | "reasoning" | "reasoning_effort"`:
-    ///   - `""` or `"default"` (case-insensitive) is treated as unset (never
-    ///     forwarded as a literal effort string to providers).
+    ///   - `""` is treated as unset; `"default"` (case-insensitive) leaves
+    ///     `reasoning` unset while marking `explicit_default_reasoning` so a
+    ///     per-model default effort preset does not override an explicit
+    ///     provider-default choice.
     ///   - `"none"` or `"off"` (case-insensitive) maps to `ReasoningOption::Disabled`.
     ///   - Any other non-empty value maps to `ReasoningOption::Effort(...)`.
     /// - `"thinking"`: boolean (`true` -> `Adaptive` unless a named effort is
@@ -73,9 +89,16 @@ impl Options {
             match parameter.id.as_str() {
                 "effort" | "reasoning" | "reasoning_effort" => {
                     let effort = parameter.value.trim();
-                    if effort.is_empty() || effort.eq_ignore_ascii_case("default") {
+                    if effort.is_empty() {
                         continue;
                     }
+                    if effort.eq_ignore_ascii_case("default") {
+                        if options.reasoning.is_none() {
+                            options.explicit_default_reasoning = true;
+                        }
+                        continue;
+                    }
+                    options.explicit_default_reasoning = false;
                     if effort.eq_ignore_ascii_case("none") || effort.eq_ignore_ascii_case("off") {
                         options.reasoning = Some(ReasoningOption::Disabled);
                     } else {
@@ -84,6 +107,7 @@ impl Options {
                 }
                 "thinking" => {
                     let enabled = parse_bool_parameter("thinking", &parameter.value)?;
+                    options.explicit_default_reasoning = false;
                     if enabled {
                         if !matches!(options.reasoning, Some(ReasoningOption::Effort(_))) {
                             options.reasoning = Some(ReasoningOption::Adaptive);
@@ -112,6 +136,10 @@ impl Options {
                 selected.inherit_from(parent);
             }
             self.reasoning = Some(selected);
+            self.explicit_default_reasoning = false;
+        } else if explicit.explicit_default_reasoning {
+            self.reasoning = None;
+            self.explicit_default_reasoning = true;
         }
         self.fast = explicit.fast.or(self.fast);
         self.context = explicit.context.or(self.context);
@@ -175,6 +203,61 @@ pub(crate) fn parse_context_tokens(value: &str) -> Result<u64> {
     parse_token_count(value)
         .filter(|tokens| (1..=max_tokens).contains(tokens))
         .ok_or_else(|| Error::Protocol(format!("invalid Cursor context token count: {value}")))
+}
+
+fn resolve_model_default_context(model: &CatalogModel) -> Option<u64> {
+    let Some(configured) = model.default_context.as_deref() else {
+        return model.context_window;
+    };
+    let supported = parse_context_tokens(configured).ok().filter(|&tokens| {
+        let is_standard = ContextPreset::ALL
+            .iter()
+            .any(|preset| preset.tokens() == tokens)
+            && model.context_window.is_none_or(|window| tokens <= window);
+        let matches_custom_window = model.context_window == Some(tokens);
+        is_standard || matches_custom_window
+    });
+    if let Some(tokens) = supported {
+        Some(tokens)
+    } else {
+        tracing::warn!(
+            model_id = %model.id,
+            default_context = configured,
+            context_window = ?model.context_window,
+            "model defaultContext preset is not supported by its context window; falling back"
+        );
+        model.context_window
+    }
+}
+
+fn resolve_model_default_effort(model: &CatalogModel) -> Option<ReasoningOption> {
+    let configured = model.default_effort.as_deref()?.trim();
+    if configured.is_empty() || configured.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    if configured.eq_ignore_ascii_case("none") || configured.eq_ignore_ascii_case("off") {
+        return Some(ReasoningOption::Disabled);
+    }
+    let normalized = configured.to_ascii_lowercase();
+    let is_named = matches!(
+        normalized.as_str(),
+        "low" | "medium" | "high" | "xhigh" | "max"
+    );
+    let allowed = is_named
+        && model.efforts.as_ref().is_none_or(|efforts| {
+            efforts.is_empty() || efforts.iter().any(|item| item == &normalized)
+        });
+    if allowed {
+        Some(ReasoningOption::Effort(normalized))
+    } else {
+        tracing::warn!(
+            model_id = %model.id,
+            default_effort = configured,
+            allowed_efforts = ?model.efforts,
+            "model defaultEffort preset is not supported by its reasoning levels; falling back"
+        );
+        None
+    }
 }
 
 #[derive(Debug)]
@@ -316,19 +399,16 @@ impl RunOptions {
     }
 
     /// Computes effective default [`Options`] for one invocation on this run,
-    /// layering configured model window → parent Task/run options (when scoped
-    /// to the same conversation, token, and model) → parent subagent override →
-    /// this run's handshake selection.
+    /// layering model defaults (configured window + per-model default presets)
+    /// → parent Task/run options (when scoped to the same conversation, token,
+    /// and model) → parent subagent override → this run's handshake selection.
     pub(crate) fn defaults(
         &self,
         input: &pb::InferenceStreamRequest,
         parent: Option<&Self>,
-        configured_window: Option<u64>,
+        model_defaults: Options,
     ) -> Options {
-        let mut options = Options {
-            context: configured_window,
-            ..Default::default()
-        };
+        let mut options = model_defaults;
         if let Some(parent) = parent.filter(|parent| {
             self.same_conversation(input)
                 && parent.token == self.token
@@ -423,7 +503,14 @@ mod tests {
         let child = run(&[("fast", "false")]);
         let input = pb::InferenceStreamRequest::default();
 
-        let inherited = child.defaults(&input, Some(&parent), Some(32_000));
+        let inherited = child.defaults(
+            &input,
+            Some(&parent),
+            Options {
+                context: Some(32_000),
+                ..Default::default()
+            },
+        );
         assert_eq!(inherited.context, Some(200_000));
         assert_eq!(inherited.fast, Some(false));
         assert_eq!(
@@ -440,12 +527,18 @@ mod tests {
         assert_eq!(model.latency, ModelLatency::Standard);
 
         // Cross-token or cross-conversation parents never leak options.
-        let isolated = child.defaults(&input, None, None);
+        let isolated = child.defaults(&input, None, Options::default());
         parent.token = Some([1; 32]);
-        assert_eq!(child.defaults(&input, Some(&parent), None), isolated);
+        assert_eq!(
+            child.defaults(&input, Some(&parent), Options::default()),
+            isolated
+        );
         parent.token = None;
         parent.conversation = "other".into();
-        assert_eq!(child.defaults(&input, Some(&parent), None), isolated);
+        assert_eq!(
+            child.defaults(&input, Some(&parent), Options::default()),
+            isolated
+        );
     }
 
     #[test]
@@ -455,7 +548,11 @@ mod tests {
         let leaf = run(&[]);
         let mut model = ModelSpec::new("custom:p/model");
         let middle_resolved = middle
-            .defaults(&pb::InferenceStreamRequest::default(), Some(&root), None)
+            .defaults(
+                &pb::InferenceStreamRequest::default(),
+                Some(&root),
+                Options::default(),
+            )
             .apply(Some(&selection(&[("fast", "false")])), &mut model)
             .unwrap();
         middle.tasks.start("task-call-1", "Task");
@@ -465,7 +562,7 @@ mod tests {
             parent_agent_tool_call_id: Some("task-call-1".into()),
             ..Default::default()
         };
-        let inherited = leaf.defaults(&input, Some(&middle), None);
+        let inherited = leaf.defaults(&input, Some(&middle), Options::default());
         assert_eq!(inherited.context, Some(64_000));
         assert_eq!(inherited.fast, Some(false));
         assert_eq!(
@@ -482,16 +579,107 @@ mod tests {
         let child_off = run(&[("thinking", "false")]);
 
         assert_eq!(
-            child_on.defaults(&input, Some(&parent), None).reasoning,
+            child_on
+                .defaults(&input, Some(&parent), Options::default())
+                .reasoning,
             Some(ReasoningOption::Effort("medium".into()))
         );
         assert_eq!(
-            child_off.defaults(&input, Some(&parent), None).reasoning,
+            child_off
+                .defaults(&input, Some(&parent), Options::default())
+                .reasoning,
             Some(ReasoningOption::Disabled)
         );
         assert_eq!(
-            child_on.defaults(&input, Some(&child_off), None).reasoning,
+            child_on
+                .defaults(&input, Some(&child_off), Options::default())
+                .reasoning,
             Some(ReasoningOption::Adaptive)
         );
+    }
+
+    fn preset_model(
+        context_window: Option<u64>,
+        efforts: Option<Vec<String>>,
+        default_context: Option<&str>,
+        default_effort: Option<&str>,
+    ) -> CatalogModel {
+        CatalogModel {
+            id: "custom:p/model".into(),
+            model_id: "model".into(),
+            display_name: "Model".into(),
+            description: None,
+            provider_type: "p".into(),
+            max_output_tokens: None,
+            images: false,
+            context_window,
+            efforts,
+            default_context: default_context.map(str::to_owned),
+            default_effort: default_effort.map(str::to_owned),
+            fast: true,
+        }
+    }
+
+    #[test]
+    fn model_default_presets_apply_when_omitted_and_yield_to_explicit_params() {
+        let input = pb::InferenceStreamRequest::default();
+        let base = Options::from_catalog_model(&preset_model(
+            Some(500_000),
+            None,
+            Some("356k"),
+            Some("high"),
+        ));
+
+        // Omitted client params inherit model defaults.
+        let omitted = run(&[]).defaults(&input, None, base.clone());
+        assert_eq!(omitted.context, Some(356_000));
+        assert_eq!(
+            omitted.reasoning,
+            Some(ReasoningOption::Effort("high".into()))
+        );
+
+        // Explicit "default" clears per-model default effort back to provider default.
+        let explicit_default =
+            run(&[("reasoning", "default")]).defaults(&input, None, base.clone());
+        assert_eq!(explicit_default.context, Some(356_000));
+        assert_eq!(explicit_default.reasoning, None);
+
+        // Explicit named effort / none / context always win.
+        let explicit_override =
+            run(&[("context", "200k"), ("reasoning", "low")]).defaults(&input, None, base);
+        assert_eq!(explicit_override.context, Some(200_000));
+        assert_eq!(
+            explicit_override.reasoning,
+            Some(ReasoningOption::Effort("low".into()))
+        );
+
+        // Per-invocation "default" also overrides run defaults.
+        let mut spec = ModelSpec::new("custom:p/model");
+        let applied = omitted
+            .apply(Some(&selection(&[("reasoning", "default")])), &mut spec)
+            .unwrap();
+        assert_eq!(applied.reasoning, None);
+        assert_eq!(spec.reasoning, Reasoning::Off);
+    }
+
+    #[test]
+    fn unsupported_model_default_presets_fall_back_safely() {
+        let unsupported = Options::from_catalog_model(&preset_model(
+            Some(200_000),
+            Some(vec!["low".into(), "medium".into()]),
+            Some("1m"),
+            Some("xhigh"),
+        ));
+        assert_eq!(unsupported.context, Some(200_000));
+        assert_eq!(unsupported.reasoning, None);
+
+        let custom = Options::from_catalog_model(&preset_model(
+            Some(128_000),
+            None,
+            Some("128000"),
+            Some("none"),
+        ));
+        assert_eq!(custom.context, Some(128_000));
+        assert_eq!(custom.reasoning, Some(ReasoningOption::Disabled));
     }
 }

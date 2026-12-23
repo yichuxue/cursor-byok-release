@@ -1984,20 +1984,18 @@ impl LoopState {
                 Some(InferenceRoute::Local(run)) => Some(Arc::clone(run)),
                 _ => None,
             });
-        let configured_window = models
+        let model_defaults = models
             .iter()
             .find(|model| model.id == setup.model_id)
-            .and_then(|model| model.context_window);
+            .map(Options::from_catalog_model)
+            .unwrap_or_default();
         let defaults = match current_run.as_deref() {
             Some(current) => current.options.defaults(
                 &input,
                 parent_run.as_deref().map(|run| &run.options),
-                configured_window,
+                model_defaults,
             ),
-            None => Options {
-                context: configured_window,
-                ..Default::default()
-            },
+            None => model_defaults,
         };
         let (mut request, resolved_options) = match project::project(
             &input,

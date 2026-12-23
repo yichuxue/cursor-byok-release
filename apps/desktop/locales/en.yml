@@ -303,8 +303,16 @@ pricing:
 
 limits:
   action: Limits
+  displayName: Display name (optional)
+  displayNameHint: Leave blank to use the model ID. Renaming keeps existing Cursor sessions intact.
   context: Context window (tokens)
   output: Maximum output (tokens)
+  defaultContext: Default context preset
+  defaultEffort: Default reasoning effort
+  followGlobal: Follow global setting
+  modelDefault: Model default
+  effortOff: "Off"
+  presetFallback: "%{value} (fallback)"
   hint: Leave a field blank to use the default behavior. Explicit client parameters take priority. These settings do not verify model capabilities.
   scope: Only new requests for this model on this channel are affected. Saving sends no model request.
   invalid: Leave the field blank or enter a whole number from 1 to 2147483647 using only digits 0–9.
@@ -391,6 +399,9 @@ channels:
   empty: The channel returned no models. Enter a model ID manually.
   models: Choose models
   selected: "%{count} selected"
+  filterSelected: Show selected models only
+  showAllModels: Show all models
+  toggleGroupNamed: "Collapse or expand group %{name}"
   selectOne: Select at least one model.
   search: Search model IDs
   manual: Enter ID manually

@@ -22,6 +22,10 @@ pub struct CatalogModel {
     pub context_window: Option<u64>,
     /// Reasoning depths the picker offers; `None` offers every depth.
     pub efforts: Option<Vec<String>>,
+    /// Per-model default context preset (`"200k"`, `"500k"`, `"128000"`, etc.); `None` follows global setting.
+    pub default_context: Option<String>,
+    /// Per-model default reasoning effort (`"none"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`); `None` uses `"default"`.
+    pub default_effort: Option<String>,
     /// Whether the picker offers the model's fast tier.
     pub fast: bool,
 }

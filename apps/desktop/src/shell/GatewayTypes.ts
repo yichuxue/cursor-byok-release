@@ -248,8 +248,12 @@ export interface CallExportResult {
 }
 
 export interface ModelLimits {
+  displayName?: string;
   contextWindowTokens: string;
   maxOutputTokens: string;
+  defaultContext?: string;
+  defaultEffort?: string;
+  supportedEfforts?: string[] | null;
 }
 
 export interface ModelTestMetrics {

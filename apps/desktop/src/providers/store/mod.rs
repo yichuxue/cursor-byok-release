@@ -216,6 +216,10 @@ pub(crate) struct CustomModelRecord {
     price: Option<ModelPrice>,
     #[serde(default)]
     efforts: Option<Vec<String>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_context: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    default_effort: Option<String>,
     #[serde(default = "default_true")]
     fast: bool,
     #[serde(default)]
@@ -239,6 +243,8 @@ struct ModelFields {
     context_window: Option<u64>,
     price: Option<ModelPrice>,
     efforts: Option<Vec<String>>,
+    default_context: Option<String>,
+    default_effort: Option<String>,
     fast: bool,
     call_id_policy: CallIdPolicy,
     system_prompt: Option<String>,
@@ -255,12 +261,23 @@ impl ModelFields {
         model.context_window = self.context_window;
         model.price = self.price;
         model.efforts = self.efforts;
+        model.default_context = self.default_context;
+        model.default_effort = self.default_effort;
         model.fast = self.fast;
         model.call_id_policy = self.call_id_policy;
         model.system_prompt = self.system_prompt;
         model.headers = self.headers;
         model.extra_params = self.extra_params;
     }
+}
+
+fn clean_display_name(raw: &str) -> String {
+    raw.chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect::<String>()
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
 }
 
 #[expect(
@@ -276,6 +293,8 @@ fn validated_model_fields(
     context_window: Option<u64>,
     price: Option<ModelPrice>,
     efforts: Option<Vec<String>>,
+    default_context: Option<String>,
+    default_effort: Option<String>,
     fast: bool,
     call_id_policy: CallIdPolicy,
     system_prompt: Option<String>,
@@ -283,13 +302,15 @@ fn validated_model_fields(
     extra_params: Option<serde_json::Value>,
 ) -> Result<ModelFields> {
     Ok(ModelFields {
-        display_name: display_name.trim().to_owned(),
+        display_name: clean_display_name(display_name),
         protocol,
         images,
         max_output_tokens: positive_tokens(max_output_tokens),
         context_window: positive_tokens(context_window),
         price: clean_price(price)?,
         efforts: clean_efforts(efforts)?,
+        default_context: clean_default_context(default_context)?,
+        default_effort: clean_default_effort(default_effort)?,
         fast,
         call_id_policy,
         system_prompt: clean_prompt(system_prompt),
@@ -340,6 +361,52 @@ fn clean_efforts(efforts: Option<Vec<String>>) -> Result<Option<Vec<String>>> {
     } else {
         Ok(Some(ordered))
     }
+}
+
+fn clean_default_context(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Ok(None);
+    }
+    let max_tokens = u64::try_from(i32::MAX).expect("i32::MAX fits in u64");
+    let Some(tokens) =
+        crate::model::parse_token_count(trimmed).filter(|tokens| (1..=max_tokens).contains(tokens))
+    else {
+        return Err(Error::Config(format!(
+            "invalid default context preset '{trimmed}': expected a preset like 200k or a positive token count"
+        )));
+    };
+    if let Some(preset) = crate::backend::ContextPreset::ALL
+        .into_iter()
+        .find(|preset| preset.tokens() == tokens)
+    {
+        Ok(Some(preset.value().to_owned()))
+    } else {
+        Ok(Some(tokens.to_string()))
+    }
+}
+
+fn clean_default_effort(raw: Option<String>) -> Result<Option<String>> {
+    let Some(raw) = raw else {
+        return Ok(None);
+    };
+    let effort = raw.trim().to_ascii_lowercase();
+    if effort.is_empty() || effort == "default" {
+        return Ok(None);
+    }
+    if effort == "none" || effort == "off" {
+        return Ok(Some("none".to_owned()));
+    }
+    if CANONICAL_EFFORTS.contains(&effort.as_str()) {
+        return Ok(Some(effort));
+    }
+    Err(Error::Config(format!(
+        "unknown default reasoning effort '{effort}': expected default, none, or one of {}",
+        CANONICAL_EFFORTS.join(", ")
+    )))
 }
 
 fn clean_prompt(prompt: Option<String>) -> Option<String> {
@@ -1310,6 +1377,8 @@ impl Store {
                 item.context_window,
                 item.price,
                 item.efforts,
+                item.default_context,
+                item.default_effort,
                 item.fast,
                 item.call_id_policy,
                 item.system_prompt,
@@ -1325,6 +1394,8 @@ impl Store {
                 context_window: None,
                 price: None,
                 efforts: None,
+                default_context: None,
+                default_effort: None,
                 fast: true,
                 call_id_policy: CallIdPolicy::default(),
                 system_prompt: None,
@@ -1378,6 +1449,8 @@ impl Store {
                 update.context_window,
                 update.price,
                 update.efforts,
+                update.default_context,
+                update.default_effort,
                 update.fast,
                 update.call_id_policy,
                 update.system_prompt,
@@ -1761,6 +1834,8 @@ fn normalize_imported_models(
             model.context_window,
             model.price.clone(),
             model.efforts.clone(),
+            model.default_context.clone(),
+            model.default_effort.clone(),
             model.fast,
             model.call_id_policy,
             model.system_prompt.clone(),
@@ -1776,6 +1851,8 @@ fn normalize_imported_models(
             context_window: fields.context_window,
             price: fields.price,
             efforts: fields.efforts,
+            default_context: fields.default_context,
+            default_effort: fields.default_effort,
             fast: fields.fast,
             call_id_policy: fields.call_id_policy,
             system_prompt: fields.system_prompt,
@@ -2127,6 +2204,8 @@ fn snapshot_provider(provider: &CustomProviderRecord) -> CustomProviderSnapshot 
                 context_window: model.context_window,
                 price: model.price.clone(),
                 efforts: model.efforts.clone(),
+                default_context: model.default_context.clone(),
+                default_effort: model.default_effort.clone(),
                 fast: model.fast,
                 call_id_policy: model.call_id_policy,
                 system_prompt: model.system_prompt.clone(),
@@ -2149,6 +2228,8 @@ struct CatalogModelSpec<'a> {
     images: bool,
     context_window: Option<u64>,
     efforts: Option<&'a [String]>,
+    default_context: Option<&'a str>,
+    default_effort: Option<&'a str>,
     fast: bool,
 }
 
@@ -2168,6 +2249,8 @@ pub(super) fn catalog_model_from_snapshot(
         images: model.images,
         context_window: model.context_window,
         efforts: model.efforts.as_deref(),
+        default_context: model.default_context.as_deref(),
+        default_effort: model.default_effort.as_deref(),
         fast: model.fast,
     })
 }
@@ -2183,6 +2266,8 @@ fn catalog_model(provider: &CustomProviderRecord, model: &CustomModelRecord) -> 
         images: model.images,
         context_window: model.context_window,
         efforts: model.efforts.as_deref(),
+        default_context: model.default_context.as_deref(),
+        default_effort: model.default_effort.as_deref(),
         fast: model.fast,
     })
 }
@@ -2210,6 +2295,8 @@ fn build_catalog_model(spec: &CatalogModelSpec<'_>) -> CatalogModel {
         images: spec.images,
         context_window: spec.context_window,
         efforts: spec.efforts.map(<[String]>::to_vec),
+        default_context: spec.default_context.map(str::to_owned),
+        default_effort: spec.default_effort.map(str::to_owned),
         fast: spec.fast,
     }
 }
