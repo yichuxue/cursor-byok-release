@@ -169,6 +169,24 @@ function providerRevision(provider: CustomProviderView): string {
   }));
 }
 
+function providerTestVersion(provider: CustomProviderView): string {
+  return stableHash(JSON.stringify({
+    id: provider.id,
+    name: provider.name,
+    baseUrl: provider.baseUrl,
+    protocol: provider.protocol,
+    keys: provider.keys.map(key => [key.id, key.label, key.maskedSecret, key.enabled, key.models ?? null]),
+    models: provider.models.map(model => [
+      model.id,
+      model.displayName,
+      model.protocol ?? null,
+      model.contextWindow ?? null,
+      model.maxOutputTokens ?? null,
+      model.price ?? null,
+    ]),
+  }));
+}
+
 function callSnapshotSignature(snap: CallsSnapshot): string {
   const latest = snap.calls[0];
   let running = 0;
@@ -876,28 +894,31 @@ export function createNativeGateway(): DesktopGateway {
       );
 
       const revisions = new Map<string, string>();
+      const providerEnabled = new Map<string, boolean>();
       const providerHasGrant = new Map<string, boolean>();
       const candidateModels: ModelRow[] = [];
 
       for (const provider of visibleProviders) {
         const revision = providerRevision(provider);
+        const testVersion = providerTestVersion(provider);
         revisions.set(provider.id, revision);
+        providerEnabled.set(provider.id, provider.enabled);
         providerHasGrant.set(
           provider.id,
           provider.kind === "local-magpie" ? true : provider.keys.some(key => key.enabled),
         );
-        if (!provider.enabled) continue;
         for (const model of provider.models) {
-          if (!model.enabled || isDecisionModel(provider, model)) continue;
+          if (isDecisionModel(provider, model)) continue;
           const id = formatModelId(provider.id, model.id);
           candidateModels.push({
             id,
             channelId: provider.id,
+            enabled: model.enabled,
             name: model.displayName.trim() || model.id,
             model: model.id,
             protocol: toUiProtocol(model.protocol ?? provider.protocol),
             origin: provider.baseUrl || provider.host,
-            testVersion: revision,
+            testVersion,
             contextWindowTokens: model.contextWindow ?? null,
             isDefault: false,
           });
@@ -905,28 +926,31 @@ export function createNativeGateway(): DesktopGateway {
       }
 
       const configuredDefault = modelsState.defaultModel ?? null;
-      const grantModels = candidateModels.filter(row => providerHasGrant.get(row.channelId));
+      const activeModels = candidateModels.filter(row => row.enabled !== false && providerEnabled.get(row.channelId));
+      const grantModels = activeModels.filter(row => providerHasGrant.get(row.channelId));
       const effectiveDefault = configuredDefault && grantModels.some(row => row.id === configuredDefault)
         ? configuredDefault
         : grantModels[0]?.id
-          ?? (configuredDefault && candidateModels.some(row => row.id === configuredDefault)
+          ?? (configuredDefault && activeModels.some(row => row.id === configuredDefault)
             ? configuredDefault
-            : (candidateModels[0]?.id ?? ""));
+            : (activeModels[0]?.id ?? ""));
 
       const models: ModelRow[] = candidateModels.map(row => ({
         ...row,
-        isDefault: row.id === effectiveDefault,
+        isDefault: row.enabled !== false && !!providerEnabled.get(row.channelId) && row.id === effectiveDefault,
       }));
 
       const channels: ChannelRow[] = visibleProviders.map(provider => {
         const revision = revisions.get(provider.id) ?? providerRevision(provider);
         const chatModels = provider.models.filter(model => !isDecisionModel(provider, model));
-        const defaultEntry = chatModels.find(
-          model => model.enabled && formatModelId(provider.id, model.id) === effectiveDefault,
-        );
+        const defaultEntry = provider.enabled
+          ? chatModels.find(model => model.enabled && formatModelId(provider.id, model.id) === effectiveDefault)
+          : undefined;
         return {
           id: provider.id,
           revision,
+          enabled: provider.enabled,
+          readOnly: provider.kind === "local-magpie",
           hasEnabledGrant: provider.kind === "local-magpie" ? true : provider.keys.some(key => key.enabled),
           keys: provider.kind === "local-magpie"
             ? undefined
@@ -1218,10 +1242,6 @@ export function createNativeGateway(): DesktopGateway {
           throw error;
         }
 
-        if (!existing.enabled && selectedModels.length > 0) {
-          await providers.setProviderEnabled(draft.id, true);
-        }
-
         const selectedSet = new Set(selectedModels);
         const existingIds = new Set(existing.models.map(model => model.id));
 
@@ -1288,12 +1308,61 @@ export function createNativeGateway(): DesktopGateway {
       notifyChange();
     },
 
+    async setChannelEnabled(id: string, revision: string, enabled: boolean) {
+      const providers = getProviders();
+      if (revision) {
+        const currentSnap = await providers.snapshot();
+        const existing = currentSnap.providers.find(provider => provider.id === id);
+        if (!existing || providerRevision(existing) !== revision) {
+          throw new Error("channel stale");
+        }
+      }
+      let mutated = false;
+      try {
+        await providers.setProviderEnabled(id, enabled);
+        mutated = true;
+        if (!enabled) {
+          const modelsState = await getModels().snapshot();
+          if (modelsState.defaultModel?.startsWith(`custom:${id}/`)) {
+            await getModels().setDefaultModel(null);
+          }
+        }
+      } finally {
+        if (mutated) notifyChange();
+      }
+    },
+
+    async setModelEnabled(fullId: string, revision: string | null | undefined, enabled: boolean) {
+      const { providerId, modelId } = parseCustomModelId(fullId);
+      const providers = getProviders();
+      if (revision) {
+        const currentSnap = await providers.snapshot();
+        const existing = currentSnap.providers.find(provider => provider.id === providerId);
+        if (!existing || providerRevision(existing) !== revision) {
+          throw new Error("channel stale");
+        }
+      }
+      let mutated = false;
+      try {
+        await providers.setModelEnabled(providerId, modelId, enabled);
+        mutated = true;
+        if (!enabled) {
+          const modelsState = await getModels().snapshot();
+          if (modelsState.defaultModel === fullId) {
+            await getModels().setDefaultModel(null);
+          }
+        }
+      } finally {
+        if (mutated) notifyChange();
+      }
+    },
+
     async modelLimits(fullId: string, version: string): Promise<ModelLimits> {
       const { providerId, modelId } = parseCustomModelId(fullId);
       const snap = await getProviders().snapshot();
       const provider = snap.providers.find(item => item.id === providerId);
       const model = provider?.models.find(item => item.id === modelId);
-      if (!provider || !model || (version && providerRevision(provider) !== version)) {
+      if (!provider || !model || (version && providerTestVersion(provider) !== version)) {
         throw new Error("model limits changed");
       }
       return {
@@ -1308,7 +1377,7 @@ export function createNativeGateway(): DesktopGateway {
       const snap = await providers.snapshot();
       const provider = snap.providers.find(item => item.id === providerId);
       const model = provider?.models.find(item => item.id === modelId);
-      if (!provider || !model || (version && providerRevision(provider) !== version)) {
+      if (!provider || !model || (version && providerTestVersion(provider) !== version)) {
         throw new Error("model limits changed");
       }
       const contextWindow = parseOptionalPositiveInt(value.contextWindowTokens);

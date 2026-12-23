@@ -34,7 +34,7 @@ test("desktop chrome and the usage charts fit the smallest window", async () => 
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 820, height: 558, locale: "zh-Hans-US", colorScheme: "light",
   });
-  expect(app.layout("desktop-header")).toMatchObject({ height: 44, width: 820 });
+  expect(app.layout("desktop-header")).toMatchObject({ height: 52, width: 820 });
   expect(app.layout("desktop-status")).toMatchObject({ height: 34, width: 820 });
   expect(app.count("role:tab")).toBe(4);
   for (const selector of ["overview-metrics", "overview-trend", "overview-composition", "overview-heatmap", "status-theme"]) {
@@ -1127,11 +1127,13 @@ test("first use auto-selects a default and keeps channels editable when all mode
 test("channels stay editable when all their models are disabled", async () => {
   const app = await desktop({ "fixture.noDefault": "yes" });
   await app.press("nav-models");
-  for (const [channel, model] of [["north", "alpha-1"], ["south", "beta-2"]]) {
+  for (const [channel, rowId, model] of [["north", "alpha", "alpha-1"], ["south", "beta", "beta-2"]]) {
     await app.press(`channels-edit-${channel}`);
     await app.press(`channels-model-${model}`);
     await app.press("models-save");
-    expect(app.shows(`channels-group-${channel} >> channels-empty-${channel}`)).toBe(true);
+    expect(app.shows(`models-table-${channel} >> models-row-${rowId}`)).toBe(true);
+    expect(app.accessibility(`models-enable-${rowId}`)?.checked).toBe("false");
+    expect(app.shows(`models-muted-${rowId}`)).toBe(true);
   }
   expect(app.shows("models-empty")).toBe(false);
   expect(app.shows("models-search")).toBe(true);
@@ -1140,7 +1142,8 @@ test("channels stay editable when all their models are disabled", async () => {
   await app.press("channels-model-beta-2");
   await app.press("models-save");
   expect(app.shows("models-table-south >> models-row-beta")).toBe(true);
-  expect(app.shows("channels-empty-south")).toBe(false);
+  expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+  expect(app.shows("models-muted-beta")).toBe(false);
 });
 
 test("model search reveals matches under their channel and restores collapsed tables when cleared", async () => {
@@ -1340,14 +1343,20 @@ test("the same upstream model in two channels can be disabled and reselected ind
   await app.press("channels-model-gamma-3");
   await app.press("models-save");
   expect(app.value("models-search")).toBe("");
-  expect(app.shows("models-row-south-gamma-3")).toBe(false);
+  expect(app.shows("models-row-south-gamma-3")).toBe(true);
+  expect(app.accessibility("models-enable-south-gamma-3")?.checked).toBe("false");
+  expect(app.shows("models-muted-south-gamma-3")).toBe(true);
   expect(app.shows("models-row-north-gamma-3")).toBe(true);
+  expect(app.accessibility("models-enable-north-gamma-3")?.checked).toBe("true");
+  expect(app.shows("models-muted-north-gamma-3")).toBe(false);
   expect(app.shows("models-default-alpha")).toBe(true);
   await app.press("channels-edit-south");
   expect(app.accessibility("channels-model-gamma-3")?.checked).toBe("false");
   await app.press("channels-model-gamma-3");
   await app.press("models-save");
   expect(app.shows("models-row-south-gamma-3")).toBe(true);
+  expect(app.accessibility("models-enable-south-gamma-3")?.checked).toBe("true");
+  expect(app.shows("models-muted-south-gamma-3")).toBe(false);
   expect(app.storage()["fixture.discoveries"]).toBe(JSON.stringify(["north", "south"]));
   expect(app.storage()["fixture.tests"]).toBeUndefined();
 });
@@ -1732,40 +1741,54 @@ test("removing the first saved API key row keeps focus and submit working and hi
   expect(JSON.parse(app.storage()["fixture.channelWrites"])).toEqual(["south"]);
 });
 
-test("takeover self-check reports live proxy, roundtrip, and real Cursor traffic", async () => {
+test("takeover self-check opens a modal dialog without shifting card layout", async () => {
   const app = await desktop();
   await app.press("cursor-toggle");
   await app.press("nav-settings");
   await app.press("settings-tab-proxy");
   expect(app.shows("cursor-takeover-check")).toBe(true);
   expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  const cardBefore = app.layout("cursor-proxy-card");
 
   await app.press("cursor-takeover-check");
   expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(app.shows("cursor-diag-summary")).toBe(true);
   expect(app.shows("cursor-diag-roundtrip")).toBe(true);
   expect(app.shows("cursor-diag-traffic")).toBe(true);
   expect(app.texts()).toContain("OK (4 ms)");
   expect(app.texts()).toContain("No traffic yet — restart Cursor or reconfigure Remote SSH");
+  expect(app.layout("cursor-proxy-card")).toMatchObject({ height: cardBefore?.height, y: cardBefore?.y });
 
-  // Turning takeover off clears the stale diagnostic panel.
+  await app.press("cursor-takeover-close");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  expect(app.layout("cursor-proxy-card")).toMatchObject({ height: cardBefore?.height, y: cardBefore?.y });
+
+  // Turning takeover off and running offline self-check hides the raw English proxy-not-running round-trip detail.
   await app.press("cursor-toggle");
   expect(app.accessibility("cursor-toggle")?.checked).toBe("false");
-  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
-
-  // Offline self-check hides the raw English proxy-not-running round-trip detail.
   await app.press("cursor-takeover-check");
   expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
   expect(app.shows("cursor-diag-roundtrip-detail")).toBe(false);
   expect(app.texts()).not.toContain("Local proxy is not running");
+  await app.keyboard.press("escape");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  // Re-opening after Escape confirms onOpenChange synced dialog state back to Settings.
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  await app.press("cursor-takeover-close");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
 });
 
-test("takeover self-check renders Agents window states accurately and clears stale panels on error", async () => {
+test("takeover self-check renders Agents window states accurately, navigates to settings, and uses toasts on error", async () => {
   const pendingDetail = "Not enabled (recommended for official models & Agents window)";
+  const outdatedDetail = "Hook is outdated (update in Models settings for official models & Agents window)";
 
-  for (const [state, label, expectsDetail] of [
-    ["notFound", "Not found", false],
-    ["outdated", "Update needed", true],
-    ["unreadable", "Unreadable", false],
+  for (const [state, label, detail, actionLabel] of [
+    ["disabled", "Pending", pendingDetail, "Open settings"],
+    ["notFound", "Not found", null, null],
+    ["outdated", "Update needed", outdatedDetail, "Go to update"],
+    ["unreadable", "Unreadable", null, null],
   ] as const) {
     const app = await desktop({ "fixture.diagnoseAgentsWindowState": state });
     await app.press("cursor-toggle");
@@ -1773,31 +1796,172 @@ test("takeover self-check renders Agents window states accurately and clears sta
     await app.press("settings-tab-proxy");
     await app.press("cursor-takeover-check");
     expect(app.shows(`cursor-diag-agents-window >> text:${label}`)).toBe(true);
-    expect(app.shows("cursor-diag-agents-window >> text:Pending")).toBe(false);
-    expect(app.shows("cursor-diag-agents-window-detail")).toBe(expectsDetail);
-    if (expectsDetail) {
-      expect(app.texts()).toContain(pendingDetail);
+    if (state !== "disabled") {
+      expect(app.shows("cursor-diag-agents-window >> text:Pending")).toBe(false);
+    }
+    expect(app.shows("cursor-diag-agents-window-detail")).toBe(detail !== null);
+    expect(app.shows("cursor-diag-agents-action")).toBe(actionLabel !== null);
+    if (detail && actionLabel) {
+      expect(app.texts()).toContain(detail);
+      expect(app.accessibility("cursor-diag-agents-action")?.name).toBe(actionLabel);
+      await app.press("cursor-diag-agents-action");
+      expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+      expect(app.accessibility("settings-tab-models")?.checked).toBe("true");
     } else {
       expect(app.texts()).not.toContain(pendingDetail);
+      expect(app.texts()).not.toContain(outdatedDetail);
     }
   }
 
-  // Initial failure displays the error without a diagnostic panel, and retrying succeeds.
+  // Without advanced settings support, the Agents window shortcut button is omitted.
+  const noAdvanced = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US",
+    host: { params: { advanced: false } },
+    storage: { "fixture.diagnoseAgentsWindowState": "outdated" },
+  });
+  await noAdvanced.press("cursor-toggle");
+  await noAdvanced.press("nav-settings");
+  await noAdvanced.press("settings-tab-proxy");
+  await noAdvanced.press("cursor-takeover-check");
+  expect(noAdvanced.shows("cursor-diag-agents-window-detail")).toBe(true);
+  expect(noAdvanced.shows("cursor-diag-agents-action")).toBe(false);
+
+  // Initial failure shows a floating toast without opening a dialog or shifting card height, and retrying succeeds.
   const failing = await desktop({ "fixture.diagnoseTakeoverError": "diagnose failed" });
   await failing.press("cursor-toggle");
   await failing.press("nav-settings");
   await failing.press("settings-tab-proxy");
+  const cardBefore = failing.layout("cursor-proxy-card");
   await failing.press("cursor-takeover-check");
   expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(true);
   expect(failing.shows("cursor-takeover-diagnostic")).toBe(false);
+  expect(failing.layout("cursor-proxy-card")).toMatchObject({ height: cardBefore?.height, y: cardBefore?.y });
 
-  // Succeeding clears the error and renders the panel; a subsequent failure clears the old panel.
+  // Succeeding clears the error toast and opens the diagnostic dialog; failing on re-check closes the dialog and shows the toast.
   await failing.press("cursor-takeover-check");
   expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(false);
   expect(failing.shows("cursor-takeover-diagnostic")).toBe(true);
 
   await failing.host.send("setDiagnoseTakeoverError", "diagnose failed again");
-  await failing.press("cursor-takeover-check");
+  await failing.press("cursor-takeover-recheck");
   expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(true);
   expect(failing.shows("cursor-takeover-diagnostic")).toBe(false);
+});
+
+test("takeover self-check supports backdrop dismissal, in-place recheck, cancellation on close, live-state dismissal, and zh-CN unattached layout", async () => {
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+  });
+  await app.press("cursor-toggle");
+  await app.press("nav-settings");
+  await app.press("settings-tab-proxy");
+
+  // Clicking the backdrop closes the dialog and allows reopening.
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  await app.press("cursor-takeover-diagnostic-backdrop", { position: { x: 8, y: 8 } });
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(app.texts()).toContain("OK (4 ms)");
+
+  // Successful recheck updates the open dialog report in-place.
+  await app.host.send("setDiagnoseOverride", {
+    proxyRoundtripMs: 19,
+    observedRequests: 5,
+    lastObservedPath: "/aiserver.v1.InferenceService/StreamChat",
+  });
+  await app.press("cursor-takeover-recheck");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(app.texts()).toContain("OK (19 ms)");
+  expect(app.texts()).toContain("5 requests");
+  expect(app.texts()).toContain("/aiserver.v1.InferenceService/StreamChat");
+
+  // Closing the dialog while recheck is in-flight prevents late resolution from resurrecting it.
+  await app.host.send("setDiagnoseOverride", { slowMs: 500, proxyRoundtripMs: 31 });
+  await app.press("cursor-takeover-recheck");
+  expect(app.enabled("cursor-takeover-recheck")).toBe(false);
+  await app.press("cursor-takeover-close");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  await app.wait(600);
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  expect(app.shows("cursor-takeover-diagnostic-error")).toBe(false);
+
+  // Closing the dialog while a failing recheck is in-flight prevents a late error toast.
+  await app.host.send("setDiagnoseOverride", null);
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  await app.host.send("setDiagnoseOverride", { slowMs: 500 });
+  await app.host.send("setDiagnoseTakeoverError", "late recheck failure");
+  await app.press("cursor-takeover-recheck");
+  await app.press("cursor-takeover-close");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  await app.wait(600);
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+  expect(app.shows("cursor-takeover-diagnostic-error")).toBe(false);
+
+  // Open diagnostic dialog auto-dismisses when live takeover state turns off.
+  await app.host.send("setDiagnoseOverride", null);
+  await app.press("cursor-takeover-check");
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  await app.host.send("setCursorState", { enabled: false });
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  // Background CA state update during an offline self-check does not cancel the check,
+  // while toggling takeover on does cancel the stale offline check.
+  await app.host.send("setDiagnoseOverride", { slowMs: 500 });
+  await app.press("cursor-takeover-check");
+  expect(app.enabled("cursor-takeover-check")).toBe(false);
+  await app.host.send("setCaState", { state: "untrusted" });
+  await app.wait(600);
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+  await app.press("cursor-takeover-close");
+
+  await app.host.send("setCaState", { state: "ready" });
+  await app.host.send("setDiagnoseOverride", { slowMs: 500 });
+  await app.press("cursor-takeover-check");
+  expect(app.enabled("cursor-takeover-check")).toBe(false);
+  await app.press("cursor-toggle");
+  expect(app.accessibility("cursor-toggle")?.checked).toBe("true");
+  await app.wait(600);
+  expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+
+  // proxyRunning && !backendAttached hides raw English detail in zh-CN and dialog renders unclipped at 820x558.
+  const zh = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "zh-CN", clock: {},
+    storage: { "fixture.diagnoseBackendAttached": "no", "fixture.diagnoseAgentsWindowState": "outdated" },
+  });
+  await zh.press("cursor-toggle");
+  await zh.press("nav-settings");
+  await zh.press("settings-tab-proxy");
+  await zh.press("cursor-takeover-check");
+  expect(zh.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(zh.shows("cursor-diag-backend >> text:异常")).toBe(true);
+  expect(zh.shows("cursor-diag-roundtrip >> text:异常")).toBe(true);
+  expect(zh.shows("cursor-diag-roundtrip-detail")).toBe(false);
+  expect(zh.texts().join(" ")).not.toContain("Local backend is not attached");
+  expect(zh.texts()).toContain("Hook 版本已过旧（请在模型设置中更新以支持官方模型和 Agents 窗口）");
+  expect(zh.accessibility("cursor-diag-agents-action")?.name).toBe("前往更新");
+  expect(zh.layout("cursor-takeover-diagnostic-backdrop")).toMatchObject({ width: 820, height: 558 });
+  for (const id of [
+    "cursor-takeover-diagnostic", "cursor-diag-title", "cursor-diag-summary", "cursor-diag-summary-hint",
+    "cursor-diag-ca", "cursor-diag-settings", "cursor-diag-proxy", "cursor-diag-roundtrip",
+    "cursor-diag-backend", "cursor-diag-checked-at", "cursor-takeover-recheck", "cursor-takeover-close",
+  ]) {
+    expect(zh.layout(id)).toMatchObject({ hidden: false, clipped: false });
+  }
+  await zh.scroll("cursor-diag-scroll", 240);
+  for (const id of ["cursor-diag-traffic", "cursor-diag-agents-window", "cursor-diag-agents-window-detail", "cursor-diag-agents-action"]) {
+    expect(zh.layout(id)).toMatchObject({ hidden: false, clipped: false });
+  }
+
+  // Long monospace round-trip error wraps cleanly without clipping at 820x558.
+  await zh.host.send("setDiagnoseOverride", {
+    backendAttached: true,
+    proxyRoundtripOk: false,
+    proxyRoundtripMs: null,
+    proxyRoundtripError: "TLS handshake failed: x509 certificate signed by unknown authority on local proxy endpoint",
+  });
+  await zh.press("cursor-takeover-recheck");
+  expect(zh.layout("cursor-diag-roundtrip-detail")).toMatchObject({ hidden: false, clipped: false });
 });

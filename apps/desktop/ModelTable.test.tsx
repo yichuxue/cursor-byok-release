@@ -21,7 +21,7 @@ test("unified channel and model table centers headings and values at minimum wid
   const app = await open("./src/fixtures/Desktop.tsx", { platform: "macos", width: 820, height: 558, locale: "en-US" });
   await app.press("nav-models");
   centered(app, "channels-header", ["Channel / Model", "Host / Model ID", "Protocol / Default", "Actions"]);
-  centered(app, "channels-row-north", ["North", "1", "north.invalid", "OpenAI Chat", "Edit"]);
+  centered(app, "channels-row-north", ["North", "1", "north.invalid", "OpenAI Chat", "Edit", "Test all"]);
   centered(app, "models-row-alpha", ["Alpha", "200K", "alpha-1", "Default model", "Test"]);
   expect(app.shows("models-history-alpha")).toBe(false);
   expect(app.shows("models-pricing-alpha")).toBe(false);
@@ -29,9 +29,12 @@ test("unified channel and model table centers headings and values at minimum wid
   expect(app.shows("models-batch")).toBe(false);
   expect(app.shows("models-reorder")).toBe(false);
   expect(app.shows("models-no-default")).toBe(false);
+  expect(app.layout("channels-enable-north")).toMatchObject({ hidden: false, clipped: false });
+  expect(app.layout("channels-batch-test-north")).toMatchObject({ hidden: false, clipped: false });
+  expect(app.layout("models-enable-alpha")).toMatchObject({ hidden: false, clipped: false });
   expect(app.layout("models-settings-alpha")).toMatchObject({ hidden: false, clipped: false });
-  expect(app.layout("channels-header >> text:Actions")!.x).toBe(app.layout("models-settings-alpha")!.x);
-  expect(app.layout("channels-header >> text:Actions")!.x).toBe(app.layout("channels-edit-north")!.x);
+  expect(app.layout("channels-header >> text:Actions")!.x).toBe(app.layout("models-enable-alpha")!.x);
+  expect(app.layout("channels-header >> text:Actions")!.x).toBe(app.layout("channels-enable-north")!.x);
 });
 
 test("compact search hints preserve the full accessible name and room for the default badge", async () => {
@@ -53,7 +56,7 @@ test("compact search hints preserve the full accessible name and room for the de
 test("dark-mode secondary buttons provide clear hover highlight", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", { platform: "macos", width: 820, height: 558, locale: "zh-CN", colorScheme: "dark" });
   await app.press("nav-models");
-  for (const id of ["models-batch-test", "channels-edit-north", "models-settings-alpha", "models-test-alpha"]) {
+  for (const id of ["models-batch-test", "channels-edit-north", "channels-batch-test-north", "models-settings-alpha", "models-test-alpha"]) {
     const idleBg = app.viewStyle(id)?.backgroundColor;
     await app.hover(id);
     const hoverBg = app.viewStyle(id)?.backgroundColor;
@@ -528,4 +531,285 @@ test("first-use hint stays visible during batch testing so the table does not ju
   await app.press("models-batch-test");
   expect(app.shows("setup-choose")).toBe(true);
   expect(app.layout("channels-table")!.y).toBe(tableBefore);
+});
+
+test("channel and model switches mute models in place without shifting layout and reconcile defaults", async () => {
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "zh-CN", clock: {},
+  });
+  await app.press("nav-models");
+  const tableBefore = app.layout("channels-table")!;
+  const alphaRowBefore = app.layout("models-row-alpha")!;
+
+  // Muting a model keeps its row in place and transfers default to Beta, while model testing stays unaffected.
+  await app.press("models-enable-alpha");
+  expect(app.accessibility("models-enable-alpha")?.checked).toBe("false");
+  expect(app.shows("models-muted-alpha")).toBe(true);
+  expect(app.accessibility("models-muted-alpha")?.name).toBe("已屏蔽");
+  expect(app.shows("models-default-beta")).toBe(true);
+  expect(app.shows("status-model >> text:Beta")).toBe(true);
+  expect(app.layout("channels-table")).toMatchObject({ height: tableBefore.height, y: tableBefore.y });
+  expect(app.layout("models-row-alpha")).toMatchObject({ height: alphaRowBefore.height, y: alphaRowBefore.y });
+
+  // Model testing ignores mute switches: top-bar batch test still tests both Alpha and Beta.
+  await app.press("models-batch-test");
+  expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["alpha", "beta"]);
+  expect(app.accessibility("models-test-status-alpha")?.name).toBe("1250ms");
+  expect(app.accessibility("models-test-status-beta")?.name).toBe("1250ms");
+
+  // Re-enabling Alpha preserves its test badge and restores it as effective default since configuredDefault was cleared on mute.
+  await app.press("models-enable-alpha");
+  expect(app.accessibility("models-enable-alpha")?.checked).toBe("true");
+  expect(app.shows("models-muted-alpha")).toBe(false);
+  expect(app.accessibility("models-test-status-alpha")?.name).toBe("1250ms");
+  expect(app.shows("models-default-alpha")).toBe(true);
+
+  // Muting a whole channel marks the channel & child models muted, reconciles default, and keeps layout fixed.
+  await app.press("models-set-default-beta");
+  expect(app.shows("models-default-beta")).toBe(true);
+  await app.press("channels-enable-south");
+  expect(app.accessibility("channels-enable-south")?.checked).toBe("false");
+  expect(app.shows("channels-muted-south")).toBe(true);
+  expect(app.accessibility("channels-muted-south")?.name).toBe("已屏蔽");
+  expect(app.shows("models-muted-beta")).toBe(true);
+  expect(app.accessibility("models-muted-beta")?.name).toBe("渠道已屏蔽");
+  expect(app.shows("models-default-alpha")).toBe(true);
+  expect(app.shows("status-model >> text:Alpha")).toBe(true);
+  expect(app.layout("channels-table")).toMatchObject({ height: tableBefore.height, y: tableBefore.y });
+
+  // Re-enabling the channel restores child model state without losing its individual switch.
+  await app.press("channels-enable-south");
+  expect(app.accessibility("channels-enable-south")?.checked).toBe("true");
+  expect(app.shows("channels-muted-south")).toBe(false);
+  expect(app.shows("models-muted-beta")).toBe(false);
+  expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+
+  // First-use setup banner switches to enable hint when all channels are muted.
+  const firstUse = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: { "fixture.history": "0" },
+  });
+  await firstUse.press("nav-models");
+  await firstUse.press("channels-enable-north");
+  await firstUse.press("channels-enable-south");
+  expect(firstUse.accessibility("setup-choose")?.name).toBe(
+    "Enable a channel or model switch, or edit a channel to select models before testing.",
+  );
+});
+
+test("per-channel batch test runs only that channel's models, supports stopping, and works on muted channels", async () => {
+  for (const [locale, batchLabel, stopLabel] of [
+    ["zh-CN", "批量测试", "停止 (0/1)"],
+    ["en-US", "Test all", "Stop (0/1)"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {},
+    });
+    await app.press("nav-models");
+    expect(app.layout("channels-batch-test-north")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout("channels-batch-test-south")).toMatchObject({ hidden: false, clipped: false });
+
+    await app.press("channels-batch-test-south");
+    expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["beta"]);
+    expect(app.accessibility("models-test-status-beta")?.name).toBe("1250ms");
+    expect(app.shows("models-test-status-alpha")).toBe(false);
+
+    // Muting North still allows per-channel batch test on North (testing ignores mute switches).
+    await app.press("channels-enable-north");
+    expect(app.enabled("channels-batch-test-north")).toBe(true);
+    await app.press("channels-batch-test-north");
+    expect(JSON.parse(app.storage()["fixture.tests"])).toEqual(["beta", "alpha"]);
+    expect(app.accessibility("models-test-status-alpha")?.name).toBe("1250ms");
+
+    const slow = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {}, storage: { "fixture.slow": "yes" },
+    });
+    await slow.press("nav-models");
+    await slow.press("channels-batch-test-north");
+    expect(slow.shows(`channels-batch-test-north >> text:${stopLabel}`)).toBe(true);
+    expect(slow.layout("channels-batch-test-north")).toMatchObject({ hidden: false, clipped: false });
+    expect(slow.enabled("channels-batch-test-south")).toBe(false);
+    expect(slow.shows("models-test-status-beta")).toBe(false);
+    await slow.press("channels-batch-test-north");
+    expect(slow.shows(`channels-batch-test-north >> text:${batchLabel}`)).toBe(true);
+    expect(slow.enabled("channels-batch-test-south")).toBe(true);
+  }
+});
+
+test("stopping a single-row model test keeps stop button and test badge unclipped at 820x558 in zh-CN and en-US", async () => {
+  for (const [locale, stoppingLabel, runningLabel, canceledLabel, defaultLabel] of [
+    ["zh-CN", "正在停止…", "测试中…", "已取消", "默认模型"],
+    ["en-US", "Stopping…", "Testing…", "Canceled", "Default model"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {},
+      storage: { "fixture.slow": "yes", "fixture.slowCancelTest": "600" },
+    });
+    await app.press("nav-models");
+    await app.press("models-test-alpha");
+    await app.press("models-stop-alpha");
+    expect(app.enabled("models-stop-alpha")).toBe(false);
+    expect(app.shows(`models-stop-alpha >> text:${stoppingLabel}`)).toBe(true);
+    expect(app.shows(`models-test-status-alpha >> text:${runningLabel}`)).toBe(true);
+    expect(app.layout("models-stop-alpha")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout(`models-stop-alpha >> text:${stoppingLabel}`)).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout("models-test-status-alpha")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout(`models-test-status-alpha >> text:${runningLabel}`)).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout("models-row-alpha >> text:Alpha")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout("models-row-alpha >> text:alpha-1")).toMatchObject({ hidden: false, clipped: false });
+    expect(app.layout(`models-default-alpha >> text:${defaultLabel}`)).toMatchObject({ hidden: false, clipped: false });
+    await app.wait(700);
+    expect(app.shows("models-stop-alpha")).toBe(false);
+    expect(app.accessibility("models-test-status-alpha")?.name).toBe(canceledLabel);
+  }
+});
+
+test("channel and model toggle stale or generic failures roll back switches, show scoped toasts, and clear on retry", async () => {
+  for (const [locale, staleText, channelFailedText, modelFailedText] of [
+    ["en-US", "Channel changed. Refreshed — try again.", "Could not update channel status. Try again.", "Could not update model status. Try again."],
+    ["zh-CN", "渠道已变更，已刷新状态，请重试。", "更新渠道状态失败，请重试。", "更新模型状态失败，请重试。"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {},
+    });
+    await app.press("nav-models");
+
+    // Stale channel toggle refreshes revision, keeps switch rolled back, and retry clears the error toast.
+    await app.host.send("changeChannel", { id: "north", silent: true });
+    await app.press("channels-enable-north");
+    expect(app.shows("channel-toggle-error")).toBe(true);
+    expect(app.accessibility("channel-toggle-error")?.name).toBe(staleText);
+    expect(app.accessibility("channels-enable-north")?.checked).toBe("true");
+    await app.press("channels-enable-north");
+    expect(app.shows("channel-toggle-error")).toBe(false);
+    expect(app.accessibility("channels-enable-north")?.checked).toBe("false");
+
+    // Generic channel toggle failure keeps switch rolled back and retry succeeds & clears toast.
+    await app.host.send("setToggleError", { target: "channel", reason: "write failed" });
+    await app.press("channels-enable-north");
+    expect(app.shows("channel-toggle-error")).toBe(true);
+    expect(app.accessibility("channel-toggle-error")?.name).toBe(channelFailedText);
+    expect(app.accessibility("channels-enable-north")?.checked).toBe("false");
+    await app.press("channels-enable-north");
+    expect(app.shows("channel-toggle-error")).toBe(false);
+    expect(app.accessibility("channels-enable-north")?.checked).toBe("true");
+
+    // Stale model toggle shows table-scoped stale toast, rolls back, and retry clears toast.
+    await app.host.send("changeChannel", { id: "south", silent: true });
+    await app.press("models-enable-beta");
+    expect(app.shows("model-toggle-error")).toBe(true);
+    expect(app.accessibility("model-toggle-error")?.name).toBe(staleText);
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+    await app.press("models-enable-beta");
+    expect(app.shows("model-toggle-error")).toBe(false);
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("false");
+
+    // Generic model toggle failure rolls back and retry clears toast.
+    await app.host.send("setToggleError", { target: "model", reason: "write failed" });
+    await app.press("models-enable-beta");
+    expect(app.shows("model-toggle-error")).toBe(true);
+    expect(app.accessibility("model-toggle-error")?.name).toBe(modelFailedText);
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("false");
+    await app.press("models-enable-beta");
+    expect(app.shows("model-toggle-error")).toBe(false);
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+  }
+});
+
+test("mute switches lock during single or batch tests and on read-only channels, while channel batch test disables keyless and empty channels", async () => {
+  // Single-row test disables all channel & model mute switches until stopped.
+  const single = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: { "fixture.slow": "yes" },
+  });
+  await single.press("nav-models");
+  await single.press("models-test-alpha");
+  for (const id of ["channels-enable-north", "channels-enable-south", "models-enable-alpha", "models-enable-beta"]) {
+    expect(single.enabled(id)).toBe(false);
+  }
+  await single.press("models-stop-alpha");
+  for (const id of ["channels-enable-north", "channels-enable-south", "models-enable-alpha", "models-enable-beta"]) {
+    expect(single.enabled(id)).toBe(true);
+  }
+
+  // Batch test disables all channel & model mute switches until stopped.
+  await single.press("models-batch-test");
+  for (const id of ["channels-enable-north", "channels-enable-south", "models-enable-alpha", "models-enable-beta"]) {
+    expect(single.enabled(id)).toBe(false);
+  }
+  await single.press("models-batch-test");
+  for (const id of ["channels-enable-north", "channels-enable-south", "models-enable-alpha", "models-enable-beta"]) {
+    expect(single.enabled(id)).toBe(true);
+  }
+
+  // Read-only channels disable mute switches, edit, model settings, and delete while keeping testing enabled.
+  const readOnly = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: { "fixture.readOnlyChannel": "north" },
+  });
+  await readOnly.press("nav-models");
+  for (const id of [
+    "channels-enable-north", "channels-edit-north", "channels-delete-north",
+    "models-enable-alpha", "models-settings-alpha", "models-delete-alpha",
+  ]) {
+    expect(readOnly.enabled(id)).toBe(false);
+  }
+  for (const id of [
+    "channels-batch-test-north", "models-test-alpha",
+    "channels-enable-south", "channels-edit-south", "channels-delete-south",
+    "models-enable-beta", "models-settings-beta", "models-delete-beta",
+  ]) {
+    expect(readOnly.enabled(id)).toBe(true);
+  }
+
+  // Per-channel batch test is disabled on keyless and empty channels.
+  const keyless = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: { "fixture.missingKey": "north" },
+  });
+  await keyless.press("nav-models");
+  expect(keyless.enabled("channels-batch-test-north")).toBe(false);
+  expect(keyless.accessibility("channels-batch-test-north")?.description).toContain("No API key");
+  expect(keyless.enabled("channels-batch-test-south")).toBe(true);
+
+  const emptyChannel = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: { "fixture.emptyChannel": "north" },
+  });
+  await emptyChannel.press("nav-models");
+  expect(emptyChannel.shows("channels-empty-north")).toBe(true);
+  expect(emptyChannel.enabled("channels-batch-test-north")).toBe(false);
+  expect(emptyChannel.enabled("channels-batch-test-south")).toBe(true);
+});
+
+test("toggling a child model switch while its parent channel is muted keeps channel-muted status and preserves the child state on restore", async () => {
+  for (const [locale, channelMutedLabel, modelMutedLabel] of [
+    ["zh-CN", "渠道已屏蔽", "已屏蔽"],
+    ["en-US", "Channel muted", "Muted"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {},
+    });
+    await app.press("nav-models");
+    await app.press("channels-enable-south");
+    expect(app.accessibility("channels-enable-south")?.checked).toBe("false");
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+    expect(app.accessibility("models-muted-beta")?.name).toBe(channelMutedLabel);
+
+    // Turning the child model off while its channel is muted keeps the channel-muted label.
+    await app.press("models-enable-beta");
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("false");
+    expect(app.accessibility("models-muted-beta")?.name).toBe(channelMutedLabel);
+
+    // Re-enabling the parent channel preserves the child's off state and switches its label to model-muted.
+    await app.press("channels-enable-south");
+    expect(app.accessibility("channels-enable-south")?.checked).toBe("true");
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("false");
+    expect(app.accessibility("models-muted-beta")?.name).toBe(modelMutedLabel);
+
+    // Re-enabling the child model makes it active again.
+    await app.press("models-enable-beta");
+    expect(app.accessibility("models-enable-beta")?.checked).toBe("true");
+    expect(app.shows("models-muted-beta")).toBe(false);
+  }
 });

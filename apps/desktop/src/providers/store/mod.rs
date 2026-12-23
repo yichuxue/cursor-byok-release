@@ -105,6 +105,18 @@ pub(crate) enum SecretPolicy {
     Redact,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ExternalCachePolicy {
+    Preserve,
+    Invalidate,
+}
+
+impl ExternalCachePolicy {
+    pub(crate) const fn should_invalidate(self) -> bool {
+        matches!(self, Self::Invalidate)
+    }
+}
+
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(crate) struct ProviderBackupSummary {
     pub custom_provider_count: usize,
@@ -567,6 +579,7 @@ impl fmt::Debug for ResolvedProviderEndpoint {
 
 pub(super) struct Store {
     path: PathBuf,
+    external_cache_policy: ExternalCachePolicy,
     file: RwLock<ProvidersFile>,
     persist_lock: Mutex<()>,
     round_robin: Mutex<HashMap<String, usize>>,
@@ -575,17 +588,24 @@ pub(super) struct Store {
 impl Store {
     pub(super) fn managed() -> Result<Self> {
         let dir = crate::storage::data_dir()?;
-        Ok(Self::open(dir.join(STORE_FILENAME))?.with_local_magpie())
+        let mut store = Self::open(dir.join(STORE_FILENAME))?.with_local_magpie();
+        store.external_cache_policy = ExternalCachePolicy::Invalidate;
+        Ok(store)
     }
 
     pub(super) fn open(path: PathBuf) -> Result<Self> {
         let file = load_file(&path)?;
         Ok(Self {
             path,
+            external_cache_policy: ExternalCachePolicy::Preserve,
             file: RwLock::new(file),
             persist_lock: Mutex::new(()),
             round_robin: Mutex::new(HashMap::new()),
         })
+    }
+
+    pub(super) const fn external_cache_policy(&self) -> ExternalCachePolicy {
+        self.external_cache_policy
     }
 
     pub(super) fn snapshot(&self) -> ProvidersSnapshotData {
@@ -1437,14 +1457,20 @@ impl Store {
     where
         F: FnOnce(&mut ProvidersFile) -> Result<()>,
     {
-        let _persist = self.persist_lock.lock();
-        let mut next = self.file.read().clone();
-        next.version = STORE_VERSION;
-        update(&mut next)?;
-        let snapshot = ProvidersSnapshotData {
-            providers: next.providers.iter().map(snapshot_provider).collect(),
+        let snapshot = {
+            let _persist = self.persist_lock.lock();
+            let mut next = self.file.read().clone();
+            next.version = STORE_VERSION;
+            update(&mut next)?;
+            let snapshot = ProvidersSnapshotData {
+                providers: next.providers.iter().map(snapshot_provider).collect(),
+            };
+            self.write_locked(next)?;
+            snapshot
         };
-        self.write_locked(next)?;
+        if self.external_cache_policy.should_invalidate() {
+            crate::backend::catalog::invalidate_molten_model_catalog_cache();
+        }
         Ok(snapshot)
     }
 
@@ -1466,10 +1492,15 @@ impl Store {
     }
 
     pub(super) fn restore_rollback(&self, snapshot: ProvidersRollbackSnapshot) -> Result<()> {
-        let _persist = self.persist_lock.lock();
-        restore_optional_disk_bytes(&self.path, snapshot.disk_bytes.as_deref())?;
-        *self.file.write() = snapshot.file;
-        self.round_robin.lock().clear();
+        {
+            let _persist = self.persist_lock.lock();
+            restore_optional_disk_bytes(&self.path, snapshot.disk_bytes.as_deref())?;
+            *self.file.write() = snapshot.file;
+            self.round_robin.lock().clear();
+        }
+        if self.external_cache_policy.should_invalidate() {
+            crate::backend::catalog::invalidate_molten_model_catalog_cache();
+        }
         Ok(())
     }
 
@@ -1501,24 +1532,35 @@ impl Store {
         secrets: SecretPolicy,
     ) -> Result<(ProviderImportStats, ProvidersRollbackSnapshot)> {
         let normalized = normalize_imported_providers(incoming, secrets)?;
-        let _persist = self.persist_lock.lock();
-        let prev_file = self.file.read().clone();
-        let disk_bytes = read_optional_disk_bytes(&self.path)?;
-        let existing = prev_file.providers.clone();
-        let (providers, stats) =
-            merge_or_replace_providers(existing, normalized, mode, secrets, crate::time::now_ms());
-        self.write_locked(ProvidersFile {
-            version: STORE_VERSION,
-            providers,
-        })?;
-        self.round_robin.lock().clear();
-        Ok((
-            stats,
-            ProvidersRollbackSnapshot {
-                file: prev_file,
-                disk_bytes,
-            },
-        ))
+        let (stats, rollback) = {
+            let _persist = self.persist_lock.lock();
+            let prev_file = self.file.read().clone();
+            let disk_bytes = read_optional_disk_bytes(&self.path)?;
+            let existing = prev_file.providers.clone();
+            let (providers, stats) = merge_or_replace_providers(
+                existing,
+                normalized,
+                mode,
+                secrets,
+                crate::time::now_ms(),
+            );
+            self.write_locked(ProvidersFile {
+                version: STORE_VERSION,
+                providers,
+            })?;
+            self.round_robin.lock().clear();
+            (
+                stats,
+                ProvidersRollbackSnapshot {
+                    file: prev_file,
+                    disk_bytes,
+                },
+            )
+        };
+        if self.external_cache_policy.should_invalidate() {
+            crate::backend::catalog::invalidate_molten_model_catalog_cache();
+        }
+        Ok((stats, rollback))
     }
 }
 

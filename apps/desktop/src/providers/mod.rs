@@ -77,7 +77,10 @@ impl std::fmt::Debug for ProviderStore {
 impl ProviderStore {
     fn build(store: Store) -> Self {
         let http = Arc::new(HttpClients::default());
-        let local_magpie = Arc::new(LocalMagpie::new(Arc::clone(&http)));
+        let local_magpie = Arc::new(LocalMagpie::new(
+            Arc::clone(&http),
+            store.external_cache_policy(),
+        ));
         if let Some(config) = store.local_magpie_config() {
             if store
                 .local_magpie_meta()

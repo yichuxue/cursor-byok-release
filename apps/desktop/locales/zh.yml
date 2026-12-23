@@ -1,6 +1,6 @@
 setup:
   add: 添加第一个模型
-  enableHint: 编辑已有渠道，勾选模型并保存，再测试模型连接。
+  enableHint: 开启渠道或模型开关，或编辑渠道勾选模型后再测试模型连接。
   keyHint: 请编辑模型所属渠道并填写 API Key，再测试模型。
   choose: 点击模型旁的「测试」或顶栏「批量测试」，即可验证服务商连接。
 usage:
@@ -251,6 +251,14 @@ models:
   saving: 保存中
   defaultModel: 默认模型
   setDefault: 设为默认
+  muted: 已屏蔽
+  channelMuted: 渠道已屏蔽
+  enableNamed: "对 Cursor 开放模型 %{name}"
+  disableNamed: "对 Cursor 屏蔽模型 %{name}"
+  enableHint: 已对 Cursor 屏蔽，点击恢复显示和使用
+  disableHint: 已对 Cursor 开放，点击屏蔽此模型
+  channelMutedHint: 所属渠道已屏蔽，恢复渠道后将按此开关生效
+  toggleFailed: 更新模型状态失败，请重试。
   settingsAction: 模型设置
   settingsNamed: "模型设置 · %{name}"
   deleteAction: 删除模型
@@ -311,6 +319,16 @@ channels:
   create: 添加渠道
   edit: 编辑渠道
   editAction: 编辑
+  muted: 已屏蔽
+  enableNamed: "对 Cursor 开放渠道 %{name}"
+  disableNamed: "对 Cursor 屏蔽渠道 %{name}"
+  enableHint: 已对 Cursor 屏蔽，点击恢复该渠道下已启用模型
+  disableHint: 已对 Cursor 开放，点击屏蔽整个渠道
+  toggleFailed: 更新渠道状态失败，请重试。
+  toggleStale: 渠道已变更，已刷新状态，请重试。
+  batchTest: 批量测试
+  batchTestNamed: "批量测试渠道 %{name}"
+  batchStopping: "停止 (%{done}/%{total})"
   deleteAction: 删除渠道
   deleteNamed: "删除渠道 %{name}"
   deleteTitle: 删除渠道
@@ -319,7 +337,7 @@ channels:
   deleteFailed: 删除渠道失败，请重试。
   close: 关闭
   saveFailed: 无法保存渠道，请检查配置
-  savedCursorRefresh: 已保存，在 Cursor 重载窗口即可刷新模型
+  savedCursorRefresh: 已保存，在 Cursor 的 Models 设置点刷新或重启生效
   editNamed: "编辑 %{name}"
   table: 渠道
   nameOrModel: 渠道 / 模型
@@ -429,6 +447,21 @@ cursorProxy:
   diagnose: 接管自检
   diagnosing: 自检中…
   diagnoseFailed: 接管自检执行失败，请稍后重试。
+  diagTitle: 接管自检报告
+  diagSectionCore: 核心链路
+  diagSectionOptional: 可选增强
+  diagSummaryOk: "核心链路正常 · %{ms} ms"
+  diagSummaryOkHint: 从根证书到本地推理链路均已就绪，可正常代理 Cursor 请求。
+  diagSummaryWarn: 待确认
+  diagSummaryWarnHint: 本地代理链路正常，但尚未确认 Cursor 接管流量或配置生效。
+  diagSummaryFailOne: 发现 1 项异常
+  diagSummaryFail: "发现 %{count} 项异常"
+  diagSummaryFailHint: 核心链路存在异常，请优先处理标红项。
+  diagCheckedAt: "检测于 %{time}"
+  diagRecheck: 重新检测
+  diagClose: 关闭
+  diagAgentsEnableAction: 前往开启
+  diagAgentsUpdateAction: 前往更新
   diagCa: 本地根证书信任
   diagProxy: 本地代理监听
   diagSettings: Cursor 代理设置
@@ -444,6 +477,7 @@ cursorProxy:
   diagTrafficCount: "已收到 %{count} 次"
   diagTrafficEmpty: 尚未收到流量，请重启 Cursor 或重新配置远程 SSH
   diagAgentsHookPending: 未开启（使用官方模型或 Agents 窗口时建议开启）
+  diagAgentsHookOutdated: Hook 版本已过旧（请在模型设置中更新以支持官方模型和 Agents 窗口）
 
 remoteSsh:
   title: 远程 SSH 代理

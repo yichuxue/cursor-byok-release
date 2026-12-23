@@ -38,8 +38,9 @@ use super::{
     },
     snapshots::LocalMagpieStatusSnapshot,
     store::{
-        LOCAL_MAGPIE_DEFAULT_URL, LOCAL_MAGPIE_PROVIDER_ID, LocalMagpieConfig, ResolvedCallTarget,
-        ResolvedProviderEndpoint, ResolvedTestTarget, Toggle, normalize_base_url,
+        ExternalCachePolicy, LOCAL_MAGPIE_DEFAULT_URL, LOCAL_MAGPIE_PROVIDER_ID, LocalMagpieConfig,
+        ResolvedCallTarget, ResolvedProviderEndpoint, ResolvedTestTarget, Toggle,
+        normalize_base_url,
     },
 };
 
@@ -99,6 +100,7 @@ impl Drop for WatcherGuard {
 pub(super) struct LocalMagpie {
     http: Arc<HttpClients>,
     state: Arc<RwLock<LocalMagpieState>>,
+    cache_policy: ExternalCachePolicy,
     watcher: Mutex<Option<WatcherGuard>>,
     runtime_handle: Mutex<Option<Handle>>,
 }
@@ -121,13 +123,14 @@ impl Drop for LocalMagpie {
 }
 
 impl LocalMagpie {
-    pub(super) fn new(http: Arc<HttpClients>) -> Self {
+    pub(super) fn new(http: Arc<HttpClients>, cache_policy: ExternalCachePolicy) -> Self {
         Self {
             http,
             state: Arc::new(RwLock::new(LocalMagpieState {
                 gateway_url: LOCAL_MAGPIE_DEFAULT_URL.to_owned(),
                 ..LocalMagpieState::default()
             })),
+            cache_policy,
             watcher: Mutex::new(None),
             runtime_handle: Mutex::new(None),
         }
@@ -196,9 +199,9 @@ impl LocalMagpie {
         // away without ever calling `block_on` on a Tokio worker thread.
         let handle = self.runtime_handle.lock().clone();
         match load_from_state_file_with_retry(&paths) {
-            Ok(success) => apply_sync_outcome(&self.state, &paths, Ok(success)),
+            Ok(success) => apply_sync_outcome(&self.state, &paths, Ok(success), self.cache_policy),
             Err(error) if handle.is_none() => {
-                apply_sync_outcome(&self.state, &paths, Err(error));
+                apply_sync_outcome(&self.state, &paths, Err(error), self.cache_policy);
             }
             Err(_) => {}
         }
@@ -208,8 +211,9 @@ impl LocalMagpie {
             let http = Arc::clone(&self.http);
             let state = Arc::clone(&self.state);
             let bg_paths = paths.clone();
+            let cache_policy = self.cache_policy;
             handle.spawn(async move {
-                sync_async(&http, &state, &bg_paths).await;
+                sync_async(&http, &state, &bg_paths, cache_policy).await;
             });
         }
 
@@ -219,6 +223,7 @@ impl LocalMagpie {
             Arc::clone(&self.http),
             Arc::clone(&self.state),
             handle,
+            self.cache_policy,
         ) {
             Ok(guard) => {
                 *self.watcher.lock() = Some(guard);
@@ -248,7 +253,7 @@ impl LocalMagpie {
                 }
             }
         };
-        sync_async(&self.http, &self.state, &paths).await;
+        sync_async(&self.http, &self.state, &paths, self.cache_policy).await;
     }
 
     pub(super) fn snapshot_overlay(
@@ -409,6 +414,7 @@ fn start_watcher(
     http: Arc<HttpClients>,
     state: Arc<RwLock<LocalMagpieState>>,
     handle: Option<Handle>,
+    cache_policy: ExternalCachePolicy,
 ) -> std::result::Result<WatcherGuard, notify::Error> {
     let (tx, rx) = mpsc::channel();
     let event_tx = tx.clone();
@@ -444,7 +450,7 @@ fn start_watcher(
                     Ok(WatchSignal::Stop) | Err(RecvTimeoutError::Disconnected) => break,
                     Err(RecvTimeoutError::Timeout) => {
                         dirty = false;
-                        sync_blocking(&http, &state, &paths, handle.as_ref());
+                        sync_blocking(&http, &state, &paths, handle.as_ref(), cache_policy);
                     }
                 }
             }
@@ -506,6 +512,7 @@ fn sync_blocking(
     state: &Arc<RwLock<LocalMagpieState>>,
     paths: &ResolvedPaths,
     handle: Option<&Handle>,
+    cache_policy: ExternalCachePolicy,
 ) {
     let outcome = if is_providers_state_fresh(paths) {
         load_from_state_file_with_retry(paths)
@@ -514,20 +521,21 @@ fn sync_blocking(
     } else {
         load_from_state_file_with_retry(paths)
     };
-    apply_sync_outcome(state, paths, outcome);
+    apply_sync_outcome(state, paths, outcome, cache_policy);
 }
 
 async fn sync_async(
     http: &Arc<HttpClients>,
     state: &Arc<RwLock<LocalMagpieState>>,
     paths: &ResolvedPaths,
+    cache_policy: ExternalCachePolicy,
 ) {
     let outcome = if is_providers_state_fresh(paths) {
         load_from_state_file_with_retry(paths)
     } else {
         load_stale_or_missing(http, paths).await
     };
-    apply_sync_outcome(state, paths, outcome);
+    apply_sync_outcome(state, paths, outcome, cache_policy);
 }
 
 struct SyncSuccess {
@@ -540,24 +548,46 @@ fn apply_sync_outcome(
     state: &Arc<RwLock<LocalMagpieState>>,
     paths: &ResolvedPaths,
     outcome: Result<SyncSuccess>,
+    cache_policy: ExternalCachePolicy,
 ) {
-    let mut guard = state.write();
-    guard.config_dir = paths.config_dir.display().to_string();
-    guard.cache_dir = paths.cache_dir.display().to_string();
-    match outcome {
-        Ok(success) => {
-            guard.gateway_url = success.gateway_url;
-            guard.models = success.models;
-            guard.image_models = success.image_models;
-            guard.synced_at_ms = Some(crate::time::now_ms());
-            guard.error = None;
+    apply_sync_outcome_with(state, paths, outcome, cache_policy, || {
+        crate::backend::catalog::invalidate_molten_model_catalog_cache();
+    });
+}
+
+fn apply_sync_outcome_with(
+    state: &Arc<RwLock<LocalMagpieState>>,
+    paths: &ResolvedPaths,
+    outcome: Result<SyncSuccess>,
+    cache_policy: ExternalCachePolicy,
+    on_invalidate: impl FnOnce(),
+) {
+    let changed = {
+        let mut guard = state.write();
+        guard.config_dir = paths.config_dir.display().to_string();
+        guard.cache_dir = paths.cache_dir.display().to_string();
+        match outcome {
+            Ok(success) => {
+                let changed =
+                    guard.models != success.models || guard.gateway_url != success.gateway_url;
+                guard.gateway_url = success.gateway_url;
+                guard.models = success.models;
+                guard.image_models = success.image_models;
+                guard.synced_at_ms = Some(crate::time::now_ms());
+                guard.error = None;
+                changed
+            }
+            Err(error) => {
+                // Keep the last valid model catalog on transient read/network errors
+                // so active sessions do not drop mid-flight, while still surfacing the issue.
+                guard.gateway_url = resolve_gateway_url(&paths.config_dir, None);
+                guard.error = Some(error.to_string());
+                false
+            }
         }
-        Err(error) => {
-            // Keep the last valid model catalog on transient read/network errors
-            // so active sessions do not drop mid-flight, while still surfacing the issue.
-            guard.gateway_url = resolve_gateway_url(&paths.config_dir, None);
-            guard.error = Some(error.to_string());
-        }
+    };
+    if changed && cache_policy.should_invalidate() {
+        on_invalidate();
     }
 }
 
@@ -1425,3 +1455,122 @@ fn is_responses_family(tail: &str) -> bool {
 
 #[cfg(test)]
 mod tests;
+
+#[cfg(test)]
+mod cache_invalidation_tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    use super::*;
+
+    fn sample_model(id: &str) -> ProviderModelSnapshot {
+        ProviderModelSnapshot {
+            id: id.to_owned(),
+            display_name: id.to_owned(),
+            protocol: Some(ProtocolKind::OpenAiChat),
+            images: false,
+            max_output_tokens: None,
+            context_window: None,
+            price: None,
+            efforts: None,
+            fast: false,
+            call_id_policy: CallIdPolicy::default(),
+            system_prompt: None,
+            headers: Vec::new(),
+            extra_params: None,
+            enabled: true,
+        }
+    }
+
+    #[test]
+    fn apply_sync_outcome_invalidates_only_on_model_or_gateway_change_when_enabled() {
+        let state = Arc::new(RwLock::new(LocalMagpieState {
+            gateway_url: LOCAL_MAGPIE_DEFAULT_URL.to_owned(),
+            ..LocalMagpieState::default()
+        }));
+        let paths = ResolvedPaths {
+            config_dir: PathBuf::from("/tmp/magpie-cfg"),
+            cache_dir: PathBuf::from("/tmp/magpie-cache"),
+        };
+        let invalidations = AtomicUsize::new(0);
+
+        // Initial model addition under Invalidate policy triggers invalidation after dropping lock.
+        apply_sync_outcome_with(
+            &state,
+            &paths,
+            Ok(SyncSuccess {
+                gateway_url: LOCAL_MAGPIE_DEFAULT_URL.to_owned(),
+                models: vec![sample_model("acme/gpt-6")],
+                image_models: Vec::new(),
+            }),
+            ExternalCachePolicy::Invalidate,
+            || {
+                assert!(
+                    state.try_read().is_some(),
+                    "state write lock must be dropped before external cache invalidation"
+                );
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // Unchanged models + gateway must not re-invalidate.
+        apply_sync_outcome_with(
+            &state,
+            &paths,
+            Ok(SyncSuccess {
+                gateway_url: LOCAL_MAGPIE_DEFAULT_URL.to_owned(),
+                models: vec![sample_model("acme/gpt-6")],
+                image_models: Vec::new(),
+            }),
+            ExternalCachePolicy::Invalidate,
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 1);
+
+        // Gateway URL change triggers invalidation.
+        apply_sync_outcome_with(
+            &state,
+            &paths,
+            Ok(SyncSuccess {
+                gateway_url: "http://127.0.0.1:4100".to_owned(),
+                models: vec![sample_model("acme/gpt-6")],
+                image_models: Vec::new(),
+            }),
+            ExternalCachePolicy::Invalidate,
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 2);
+
+        // Preserve policy never invalidates even when models change.
+        apply_sync_outcome_with(
+            &state,
+            &paths,
+            Ok(SyncSuccess {
+                gateway_url: "http://127.0.0.1:4100".to_owned(),
+                models: vec![sample_model("acme/claude-next")],
+                image_models: Vec::new(),
+            }),
+            ExternalCachePolicy::Preserve,
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 2);
+
+        // Transient sync error never invalidates.
+        apply_sync_outcome_with(
+            &state,
+            &paths,
+            Err(Error::Storage("transient read error".into())),
+            ExternalCachePolicy::Invalidate,
+            || {
+                invalidations.fetch_add(1, Ordering::SeqCst);
+            },
+        );
+        assert_eq!(invalidations.load(Ordering::SeqCst), 2);
+    }
+}

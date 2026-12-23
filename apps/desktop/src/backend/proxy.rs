@@ -601,7 +601,9 @@ pub async fn forward_buffered(
         mut headers,
         path,
     } = prepared;
-    // A body this side rewrites must be read uncompressed.
+    // A body this side rewrites must be read uncompressed, and its byte length
+    // may differ from the client's original Content-Length header.
+    headers.remove(header::CONTENT_LENGTH);
     headers.insert(
         "connect-accept-encoding",
         HeaderValue::from_static("identity"),

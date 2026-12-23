@@ -65,7 +65,14 @@ function App(gateway: DesktopGateway, background: boolean, updaterDriver?: Updat
   cleanup(() => Tray.set(null));
 
   return (
-    <Window id="main" title={title()} titleBar={{ style: "hidden", height: 44 }}
+    <Window
+      id="main"
+      title={title()}
+      titleBar={{
+        style: "hidden",
+        height: 52,
+        ...(platform.os === "macos" ? { controlsOffset: { x: 18, y: 19 } } : {}),
+      }}
       defaultSize={manifest.window.defaultSize} minSize={manifest.window.minSize} restoreBounds
       open={shown()} onOpenChange={({ open }) => shown.set(open)}>
       {() => <Desktop state={state} />}

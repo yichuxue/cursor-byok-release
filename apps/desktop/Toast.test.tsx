@@ -18,7 +18,7 @@ test("error toasts float at top-center as circular pills with status icon and en
   // Top-center alignment: single-line compact pill centered near top, well clear of toolbar buttons.
   const toastBounds = app.layout("toast-desktop-error")!;
   const batchBounds = app.layout("models-batch-test")!;
-  expect(toastBounds.y).toBeGreaterThanOrEqual(44);
+  expect(toastBounds.y).toBeGreaterThanOrEqual(52);
   expect(toastBounds.y).toBeLessThan(90);
   expect(toastBounds.height).toBeLessThanOrEqual(36);
   expect(toastBounds.x + toastBounds.width).toBeLessThan(batchBounds.x);
@@ -74,7 +74,7 @@ test("saving a channel shows a Cursor reload toast only when Cursor takeover is 
   await active.press("channels-edit-south");
   await active.press("models-save");
   expect(active.shows("channel-saved-toast")).toBe(true);
-  expect(active.accessibility("channel-saved-toast")?.name).toContain("重载窗口");
+  expect(active.accessibility("channel-saved-toast")?.name).toContain("Models");
   expect(active.layout("toast-channel-saved")!.height).toBeLessThanOrEqual(36);
 });
 

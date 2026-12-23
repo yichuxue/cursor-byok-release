@@ -258,7 +258,7 @@ export function ToastViewport(props: { inDialog?: boolean }) {
 
   return (
     <If when={active()}>
-      <Overlay style={{ pointerEvents: "box-none" }} class={`inset-0 items-center justify-start px-4 ${props.inDialog ? "pt-3" : "pt-[52px]"}`}>
+      <Overlay style={{ pointerEvents: "box-none" }} class={`inset-0 items-center justify-start px-4 ${props.inDialog ? "pt-3" : "pt-[60px]"}`}>
         <View
           testID="toast-viewport"
           style={{ pointerEvents: "box-none" }}

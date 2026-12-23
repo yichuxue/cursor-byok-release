@@ -1,8 +1,10 @@
 //! Publishes configured Magpie models into Cursor's picker.
 
 mod display;
+mod molten_cache;
 pub(crate) mod official_catalog;
 
+pub(crate) use molten_cache::invalidate_molten_model_catalog_cache;
 pub(crate) use official_catalog::{OfficialCatalog, OfficialSlug, TokenKey};
 
 use std::{collections::HashSet, fs, path::PathBuf, sync::Arc};
@@ -435,6 +437,7 @@ pub(crate) struct CatalogState {
 #[derive(Debug)]
 pub struct CatalogSettings {
     path: PathBuf,
+    invalidate_external_caches: bool,
     state: RwLock<CatalogState>,
     persist_lock: Mutex<()>,
     default_model_tx: watch::Sender<Option<String>>,
@@ -476,7 +479,9 @@ impl CatalogSettings {
     ///
     /// Fails when `~/.cursor-byok-next` cannot be resolved.
     pub fn managed() -> Result<Self> {
-        Ok(Self::at(crate::storage::data_dir()?.join("catalog.json")))
+        let mut settings = Self::at(crate::storage::data_dir()?.join("catalog.json"));
+        settings.invalidate_external_caches = true;
+        Ok(settings)
     }
 
     /// A settings store over an explicit file, for tests. A missing or unreadable
@@ -514,6 +519,7 @@ impl CatalogSettings {
         let (subagent_mode_tx, _) = watch::channel(state.subagent_mode);
         Self {
             path,
+            invalidate_external_caches: false,
             state: RwLock::new(state),
             persist_lock: Mutex::new(()),
             default_model_tx,
@@ -727,7 +733,7 @@ impl CatalogSettings {
     }
 
     pub(crate) fn restore_rollback(&self, snapshot: CatalogRollbackSnapshot) -> Result<()> {
-        let _persist = self.persist_lock.lock();
+        let persist = self.persist_lock.lock();
         match snapshot.disk_bytes.as_deref() {
             Some(data) => {
                 if let Some(parent) = self.path.parent()
@@ -760,6 +766,10 @@ impl CatalogSettings {
             ask_question,
             subagent_mode,
         );
+        drop(persist);
+        if self.invalidate_external_caches {
+            invalidate_molten_model_catalog_cache();
+        }
         Ok(())
     }
 
@@ -769,7 +779,7 @@ impl CatalogSettings {
     }
 
     fn update_state(&self, mutate: impl FnOnce(&mut CatalogState)) -> Result<()> {
-        let _persist = self.persist_lock.lock();
+        let persist = self.persist_lock.lock();
         let mut state = self.state.read().clone();
         mutate(&mut state);
         if let Some(parent) = self.path.parent()
@@ -797,6 +807,10 @@ impl CatalogSettings {
             ask_question,
             subagent_mode,
         );
+        drop(persist);
+        if self.invalidate_external_caches {
+            invalidate_molten_model_catalog_cache();
+        }
         Ok(())
     }
 

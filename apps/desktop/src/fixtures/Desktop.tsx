@@ -81,19 +81,22 @@ if (host.params.trackIntervals) {
 }
 
 let channels: Omit<ChannelRow, "revision" | "hasEnabledGrant">[] = [
-  { id: "north", name: "North", protocol: "openai-chat", baseUrl: "https://north.invalid", useFullUrl: false, models: [{ id: "alpha", model: "alpha-1", selected: true }], defaultModel: "alpha-1" },
-  { id: "south", name: "South", protocol: "anthropic", baseUrl: "https://south.invalid", useFullUrl: false, models: [{ id: "beta", model: "beta-2", selected: true }], defaultModel: "" },
+  { id: "north", enabled: true, name: "North", protocol: "openai-chat", baseUrl: "https://north.invalid", useFullUrl: false, models: [{ id: "alpha", model: "alpha-1", selected: true }], defaultModel: "alpha-1" },
+  { id: "south", enabled: true, name: "South", protocol: "anthropic", baseUrl: "https://south.invalid", useFullUrl: false, models: [{ id: "beta", model: "beta-2", selected: true }], defaultModel: "" },
 ];
 type FixtureModel = Omit<Snapshot["models"][number], "origin" | "testVersion" | "contextWindowTokens">;
 let models: FixtureModel[] = [
-  { id: "alpha", channelId: "north", name: "Alpha", model: "alpha-1", protocol: "openai-chat", isDefault: true },
-  { id: "beta", channelId: "south", name: "Beta", model: "beta-2", protocol: "anthropic", isDefault: false },
+  { id: "alpha", channelId: "north", enabled: true, name: "Alpha", model: "alpha-1", protocol: "openai-chat", isDefault: false },
+  { id: "beta", channelId: "south", enabled: true, name: "Beta", model: "beta-2", protocol: "anthropic", isDefault: false },
 ];
+let configuredDefault: string | null = "alpha";
+let diagnoseOverride: (Partial<TakeoverDiagnostic> & { slowMs?: number | null }) | null = null;
 const discoveries: string[] = [];
 let testChange = "";
 const tests: string[] = [];
 const channelWrites: string[] = [];
 const channelRevisions = new Map<string, number>();
+const channelTestRevisions = new Map<string, number>();
 let nextFixtureKeyId = 1;
 interface FixtureKeyRecord {
   id: string;
@@ -351,16 +354,34 @@ function backgroundCall() {
   }, 900);
 }
 
+function allModels(): FixtureModel[] {
+  return models.map(row => {
+    if (!row.channelId) return { ...row, enabled: row.enabled !== false };
+    const channel = channels.find(item => item.id === row.channelId);
+    const entry = channel?.models.find(item => item.id === row.id);
+    const enabled = entry ? entry.selected : row.enabled !== false;
+    return { ...row, enabled };
+  });
+}
+
 function enabledModels() {
-  return models.filter(row => !row.channelId || channels.some(channel => channel.id === row.channelId && channel.models.some(item => item.id === row.id && item.selected)));
+  return allModels().filter(row => {
+    if (row.enabled === false) return false;
+    if (!row.channelId) return true;
+    const channel = channels.find(item => item.id === row.channelId);
+    return !!channel && channel.enabled !== false && channel.models.some(item => item.id === row.id && item.selected);
+  });
 }
 
 function channelRevision(id: string) {
   return `${id}:${channelRevisions.get(id) ?? 0}`;
 }
 
-function advanceRevision(id: string) {
+function advanceRevision(id: string, preserveTestVersion = false) {
   channelRevisions.set(id, (channelRevisions.get(id) ?? 0) + 1);
+  if (!preserveTestVersion) {
+    channelTestRevisions.set(id, (channelTestRevisions.get(id) ?? 0) + 1);
+  }
 }
 
 function applySelection(ids: string[], enabled: boolean) {
@@ -371,12 +392,25 @@ function applySelection(ids: string[], enabled: boolean) {
   });
 }
 
-function reconcileDefault() {
-  const enabled = enabledModels();
-  if (!enabled.some(row => row.isDefault)) {
-    const nextDefault = enabled.find(row => !row.channelId || hasEnabledFixtureKey(row.channelId)) ?? enabled[0];
-    models = models.map(row => ({ ...row, isDefault: !!nextDefault && row.id === nextDefault.id }));
-  }
+function isChannelActive(channelId: string): boolean {
+  if (!channelId) return true;
+  const channel = channels.find(item => item.id === channelId);
+  return !!channel && channel.enabled !== false;
+}
+
+function isChannelGranted(channelId: string): boolean {
+  if (!channelId) return true;
+  const channel = channels.find(item => item.id === channelId);
+  return !!channel?.readOnly || hasEnabledFixtureKey(channelId);
+}
+
+function effectiveDefaultId(candidateModels = allModels()): string {
+  const activeModels = candidateModels.filter(row => row.enabled !== false && isChannelActive(row.channelId));
+  const grantModels = activeModels.filter(row => isChannelGranted(row.channelId));
+  if (configuredDefault && grantModels.some(row => row.id === configuredDefault)) return configuredDefault;
+  if (grantModels[0]) return grantModels[0].id;
+  if (configuredDefault && activeModels.some(row => row.id === configuredDefault)) return configuredDefault;
+  return activeModels[0]?.id ?? "";
 }
 
 function effectiveLimits(id: string): ModelLimits {
@@ -413,6 +447,21 @@ host.on("setDiagnoseTakeoverError", (reason?: string | null) => {
   else void Storage.removeItem("fixture.diagnoseTakeoverError");
 });
 
+host.on("setDiagnoseOverride", (patch: (Partial<TakeoverDiagnostic> & { slowMs?: number | null }) | null) => {
+  diagnoseOverride = patch ? { ...patch } : null;
+});
+
+host.on("setToggleError", ({ target, reason }: { target: "channel" | "model"; reason?: string | null }) => {
+  const key = target === "channel" ? "fixture.setChannelEnabledError" : "fixture.setModelEnabledError";
+  if (reason) void Storage.setItem(key, reason);
+  else void Storage.removeItem(key);
+});
+
+host.on("setCursorState", ({ enabled, silent }: { enabled: boolean; silent?: boolean }) => {
+  cursor = { ...initialCursor, cursorEnabled: enabled };
+  if (!silent) notify();
+});
+
 host.on("testInProgress", (busy: boolean) => { testInProgress = busy; });
 
 host.on("measureSearchHint", ({ mode, text }: { mode: string; text: string }) => {
@@ -444,14 +493,14 @@ function testTarget(row: FixtureModel) {
   const channel = channels.find(channel => channel.id === row.channelId);
   const changed = row.id === "alpha" ? testChange : "";
   const origin = changed === "unknown" ? "" : new URL(channel?.baseUrl ?? "https://unassigned.invalid").origin;
-  const revision = channelRevisions.get(row.channelId) ?? 0;
+  const revision = channelTestRevisions.get(row.channelId) ?? 0;
   const savedWindow = effectiveLimits(row.id).contextWindowTokens;
   const contextWindowTokens = savedWindow ? Number(savedWindow) : null;
   return { ...row, origin, contextWindowTokens, testVersion: `${row.id}:${row.protocol}:${origin}:${revision}` };
 }
 
 function limitsTarget(id: string, version: string) {
-  const row = enabledModels().find(model => model.id === id);
+  const row = allModels().find(model => model.id === id);
   if (!row?.channelId || testTarget(row).testVersion !== version) throw new Error("model limits changed");
   return row;
 }
@@ -610,7 +659,7 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
       ...advancedModels,
       askQuestion: { ...advancedModels.askQuestion, enabledModes: [...advancedModels.askQuestion.enabledModes] },
       defaultContext: defaultContextWindow as ContextPreset,
-      defaultModel: models.find(row => row.isDefault)?.id ?? null,
+      defaultModel: configuredDefault,
     };
   }
 
@@ -874,7 +923,6 @@ const gateway: DesktopGateway = {
       throw new Error("internal database details");
     }
     started = true;
-    reconcileDefault();
   },
   onChange(listener: () => void, cursorState?: (state: string) => void) {
     const subscription = { listener, cursorState };
@@ -890,18 +938,32 @@ const gateway: DesktopGateway = {
     void Storage.setItem("fixture.reads", String(++reads));
     if (!started) throw new Error("snapshot before startup");
     if (reads === 1 && await Storage.getItem("fixture.snapshotFailure")) throw new Error("internal snapshot details");
+    const candidateModels = allModels();
+    const effectiveDefault = effectiveDefaultId(candidateModels);
+    const snapshotModels = candidateModels.map(row => ({
+      ...testTarget(row),
+      isDefault: row.enabled !== false && isChannelActive(row.channelId) && row.id === effectiveDefault,
+    }));
     const data: Snapshot = {
       ...cursor,
       defaultContextWindow,
       cursorProxy: currentCursorProxy(),
-      channels: channels.map(channel => ({
-        ...channel,
-        revision: channelRevision(channel.id),
-        hasEnabledGrant: hasEnabledFixtureKey(channel.id),
-        keys: fixtureKeySummaries(channel.id),
-        defaultModel: models.find(row => row.channelId === channel.id && row.isDefault)?.model ?? "",
-      })),
-      models: enabledModels().map(testTarget),
+      channels: channels.map(channel => {
+        const active = channel.enabled !== false;
+        const defaultEntry = active
+          ? candidateModels.find(row => row.channelId === channel.id && row.enabled !== false && row.id === effectiveDefault)
+          : undefined;
+        return {
+          ...channel,
+          enabled: active,
+          readOnly: !!channel.readOnly,
+          revision: channelRevision(channel.id),
+          hasEnabledGrant: channel.readOnly ? true : hasEnabledFixtureKey(channel.id),
+          keys: channel.readOnly ? undefined : fixtureKeySummaries(channel.id),
+          defaultModel: defaultEntry?.model ?? "",
+        };
+      }),
+      models: snapshotModels,
       callCount: history.length ? 1234 : windowCalls.length + testCalls.length,
       traceCount: history.length ? 47 : 0,
     };
@@ -918,8 +980,15 @@ const gateway: DesktopGateway = {
     notify();
   },
   async diagnoseTakeover(): Promise<TakeoverDiagnostic> {
+    const slowRaw = diagnoseOverride?.slowMs !== undefined
+      ? diagnoseOverride.slowMs
+      : Number(await Storage.getItem("fixture.slowDiagnoseTakeover") ?? 0);
+    if (slowRaw && slowRaw > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, slowRaw));
+    }
     await failOnce("diagnoseTakeover");
     const active = cursor.cursorEnabled && caState === "ready";
+    const backendAttached = await Storage.getItem("fixture.diagnoseBackendAttached") !== "no";
     const configuredAgentsState = await Storage.getItem("fixture.diagnoseAgentsWindowState");
     const agentsWindowState: AgentsWindowPatchState =
       configuredAgentsState === "notFound"
@@ -929,20 +998,28 @@ const gateway: DesktopGateway = {
       || configuredAgentsState === "unreadable"
         ? configuredAgentsState
         : "disabled";
-    return {
+    const roundtripOk = active && backendAttached;
+    const base: TakeoverDiagnostic = {
       proxyRunning: active,
       proxyUrl: active ? proxyUrl : null,
       settingsApplied: active,
       caState,
-      backendAttached: true,
-      proxyRoundtripOk: active,
-      proxyRoundtripMs: active ? 4 : null,
-      proxyRoundtripError: active ? null : "Local proxy is not running",
+      backendAttached,
+      proxyRoundtripOk: roundtripOk,
+      proxyRoundtripMs: roundtripOk ? 4 : null,
+      proxyRoundtripError: !active
+        ? "Local proxy is not running"
+        : !backendAttached
+          ? "Local backend is not attached"
+          : null,
       observedRequests: cursor.editorInferenceObserved ? 3 : 0,
       lastObservedAtMs: cursor.editorInferenceObserved ? Date.now() - 5_000 : null,
       lastObservedPath: cursor.editorInferenceObserved ? "/aiserver.v1.InferenceService/RunInferenceSSE" : null,
       agentsWindowState,
     };
+    if (!diagnoseOverride) return base;
+    const { slowMs: _slowMs, ...patch } = diagnoseOverride;
+    return { ...base, ...patch };
   },
   async callPage(query: CallQuery): Promise<CallPage> {
     if (logFailed) {
@@ -1212,16 +1289,16 @@ const gateway: DesktopGateway = {
     }
     const known = new Map(current?.models.map(item => [item.model, item.id]));
     const next = {
-      id: channelId, name: name || new URL(baseUrl).host, baseUrl, protocol, useFullUrl, defaultModel: "",
+      id: channelId, enabled: current?.enabled ?? true, readOnly: current?.readOnly, name: name || new URL(baseUrl).host, baseUrl, protocol, useFullUrl, defaultModel: "",
       models: Array.from(new Set([...known.keys(), ...selected]), model => ({
         id: known.get(model) ?? `${channelId}-${model}`, model, selected: selected.includes(model),
       })),
     };
     channels = current ? channels.map(channel => channel.id === id ? next : channel) : [...channels, next];
-    models = models.map(row => row.channelId === channelId ? { ...row, protocol } : row);
+    models = models.map(row => row.channelId === channelId ? { ...row, protocol, enabled: selected.includes(row.model) } : row);
     for (const model of selected) {
       if (known.has(model)) continue;
-      models.push({ id: `${channelId}-${model}`, channelId, name: model, model, protocol, isDefault: false });
+      models.push({ id: `${channelId}-${model}`, channelId, enabled: true, name: model, model, protocol, isDefault: false });
     }
     const protocolChanged = !!current && current.protocol !== protocol;
     if (protocolChanged) {
@@ -1239,7 +1316,8 @@ const gateway: DesktopGateway = {
       const tokens = contexts.get(entry.model);
       if (tokens != null) declaredLimits.set(entry.id, String(tokens));
     }
-    reconcileDefault();
+    const disabledIds = new Set(next.models.filter(entry => !entry.selected).map(entry => entry.id));
+    if (configuredDefault && disabledIds.has(configuredDefault)) configuredDefault = null;
     advanceRevision(channelId);
     notify();
   },
@@ -1248,10 +1326,11 @@ const gateway: DesktopGateway = {
     const current = channels.find(channel => channel.id === id);
     if (!current) throw new Error("channel delete failed");
     if (revision !== channelRevision(id)) throw new Error("channel stale");
+    const removedIds = new Set(models.filter(model => model.channelId === id).map(model => model.id));
     channels = channels.filter(channel => channel.id !== id);
     models = models.filter(model => model.channelId !== id);
     channelKeys.delete(id);
-    reconcileDefault();
+    if (configuredDefault && removedIds.has(configuredDefault)) configuredDefault = null;
     notify();
   },
   async deleteModel(id: string, revision?: string | null) {
@@ -1273,7 +1352,33 @@ const gateway: DesktopGateway = {
       }
     }
     models = models.filter(model => model.id !== id);
-    reconcileDefault();
+    if (configuredDefault === id) configuredDefault = null;
+    notify();
+  },
+  async setChannelEnabled(id: string, revision: string, enabled: boolean) {
+    await failOnce("setChannelEnabled");
+    const current = channels.find(channel => channel.id === id);
+    if (!current) throw new Error("channel toggle failed");
+    if (revision !== channelRevision(id)) throw new Error("channel stale");
+    channels = channels.map(channel => channel.id === id ? { ...channel, enabled } : channel);
+    if (!enabled && configuredDefault && models.some(model => model.channelId === id && model.id === configuredDefault)) {
+      configuredDefault = null;
+    }
+    advanceRevision(id, true);
+    notify();
+  },
+  async setModelEnabled(id: string, revision: string | null | undefined, enabled: boolean) {
+    await failOnce("setModelEnabled");
+    const target = models.find(model => model.id === id);
+    if (!target || !target.channelId) throw new Error("model toggle failed");
+    if ((revision ?? "") !== channelRevision(target.channelId)) throw new Error("channel stale");
+    channels = channels.map(channel => channel.id !== target.channelId ? channel : {
+      ...channel,
+      models: channel.models.map(entry => entry.id === id ? { ...entry, selected: enabled } : entry),
+    });
+    models = models.map(model => model.id === id ? { ...model, enabled } : model);
+    if (!enabled && configuredDefault === id) configuredDefault = null;
+    advanceRevision(target.channelId, true);
     notify();
   },
   async setDefaultContextWindow(preset: string) {
@@ -1287,7 +1392,7 @@ const gateway: DesktopGateway = {
   },
   async setDefault(id: string) {
     if (await Storage.getItem("fixture.modelWriteFailure")) throw new Error("fixture default failure");
-    models = models.map(model => ({ ...model, isDefault: model.id === id }));
+    configuredDefault = id || null;
   },
   async modelPricing(id: string): Promise<ModelPricingSnapshot> {
     priceReads.push(id);
@@ -1399,11 +1504,11 @@ const gateway: DesktopGateway = {
   },
   async testModel({ id, testVersion }: Snapshot["models"][number]) {
     if (testInProgress || activeTests.has(id)) throw new Error("test in progress");
-    const selected = enabledModels().map(testTarget).find(model => model.id === id);
+    const selected = allModels().map(testTarget).find(model => model.id === id);
     if (!selected?.origin || selected.testVersion !== testVersion) {
       throw new Error("model test target changed");
     }
-    if (selected.channelId && !hasEnabledFixtureKey(selected.channelId)) throw new Error("model test failed");
+    if (selected.channelId && !isChannelGranted(selected.channelId)) throw new Error("model test failed");
     let cancelled = false;
     activeTests.set(id, () => { cancelled = true; });
     try {
@@ -1499,7 +1604,9 @@ void Promise.all([
   Storage.getItem("fixture.remoteSshHosts"),
   Storage.getItem("fixture.updater"),
   Storage.getItem("fixture.advanced"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialRemoteSshHosts, initialUpdater, initialAdvanced]) => {
+  Storage.getItem("fixture.readOnlyChannel"),
+  Storage.getItem("fixture.emptyChannel"),
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialRemoteSshHosts, initialUpdater, initialAdvanced, readOnlyChannel, emptyChannel]) => {
   if (initialCaState) {
     caState = initialCaState;
     caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
@@ -1576,6 +1683,18 @@ void Promise.all([
     models = [];
     channels = [];
     channelKeys.clear();
+    configuredDefault = null;
+  }
+  if (readOnlyChannel) {
+    const ids = new Set(readOnlyChannel.split(",").map(id => id.trim()).filter(Boolean));
+    channels = channels.map(channel => ids.has(channel.id) ? { ...channel, readOnly: true } : channel);
+  }
+  if (emptyChannel) {
+    const ids = new Set(emptyChannel.split(",").map(id => id.trim()).filter(Boolean));
+    const removedIds = new Set(models.filter(model => ids.has(model.channelId)).map(model => model.id));
+    channels = channels.map(channel => ids.has(channel.id) ? { ...channel, models: [] } : channel);
+    models = models.filter(model => !ids.has(model.channelId));
+    if (configuredDefault && removedIds.has(configuredDefault)) configuredDefault = null;
   }
   if (unassigned) models.push({ ...models[0], channelId: "", id: "legacy", isDefault: false });
   if (orderCatalog) {
@@ -1597,7 +1716,7 @@ void Promise.all([
     if (!change) return;
     function changeTarget(change: string) {
       testChange = change;
-      if (change === "default") models = models.map(row => ({ ...row, isDefault: row.id === "beta" }));
+      if (change === "default") configuredDefault = "beta";
       if (change === "origin") channels[0] = { ...channels[0], baseUrl: "http://other.invalid:8080/private" };
       if (change === "protocol") {
         channels[0] = { ...channels[0], protocol: "openai-responses" };
@@ -1607,13 +1726,16 @@ void Promise.all([
         channelKeys.set("north", [{ id: "key-north-1", label: "Key 1", secret: "fixture-north-key", enabled: true }]);
       }
       if (["origin", "protocol", "version"].includes(change)) advanceRevision("north");
-      if (change === "removed") applySelection(["alpha"], false);
+      if (change === "removed") {
+        applySelection(["alpha"], false);
+        if (configuredDefault === "alpha") configuredDefault = null;
+      }
       if (!missed) notify();
     }
     if (host.params.deferModelChange) host.on("changeModel", () => changeTarget(change));
     else setTimeout(() => changeTarget(change), 500);
   });
-  if (unset) models = models.map(model => ({ ...model, isDefault: false }));
+  if (unset) configuredDefault = null;
   if (observed || unsupported) {
     cursor = {
       cursorEnabled: true,

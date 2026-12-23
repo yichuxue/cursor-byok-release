@@ -1,6 +1,6 @@
 setup:
   add: Add your first model
-  enableHint: Edit an existing channel, select a model, and save before testing.
+  enableHint: Enable a channel or model switch, or edit a channel to select models before testing.
   keyHint: Edit the model’s channel and enter an API key before testing.
   choose: Click Test next to a model or Test all to check provider connectivity.
 usage:
@@ -251,6 +251,14 @@ models:
   saving: Saving…
   defaultModel: Default model
   setDefault: Set as default
+  muted: Muted
+  channelMuted: Channel muted
+  enableNamed: "Show model %{name} in Cursor"
+  disableNamed: "Hide model %{name} from Cursor"
+  enableHint: Hidden from Cursor. Turn on to allow use again.
+  disableHint: Available in Cursor. Turn off to hide this model.
+  channelMutedHint: Parent channel is muted. This switch takes effect once the channel is enabled.
+  toggleFailed: Could not update model status. Try again.
   settingsAction: Model settings
   settingsNamed: "Model settings · %{name}"
   deleteAction: Delete model
@@ -311,6 +319,16 @@ channels:
   create: Add channel
   edit: Edit channel
   editAction: Edit
+  muted: Muted
+  enableNamed: "Show channel %{name} in Cursor"
+  disableNamed: "Hide channel %{name} from Cursor"
+  enableHint: Hidden from Cursor. Turn on to restore enabled models in this channel.
+  disableHint: Available in Cursor. Turn off to hide the whole channel.
+  toggleFailed: Could not update channel status. Try again.
+  toggleStale: Channel changed. Refreshed — try again.
+  batchTest: Test all
+  batchTestNamed: "Test all models in %{name}"
+  batchStopping: "Stop (%{done}/%{total})"
   deleteAction: Delete channel
   deleteNamed: "Delete channel %{name}"
   deleteTitle: Delete channel
@@ -319,7 +337,7 @@ channels:
   deleteFailed: Could not delete the channel. Try again.
   close: Close
   saveFailed: Could not save the channel. Check settings.
-  savedCursorRefresh: Saved. Reload Cursor to refresh models.
+  savedCursorRefresh: Saved. Refresh Models in Cursor Settings or restart.
   editNamed: Edit %{name}
   table: Channels
   nameOrModel: Channel / Model
@@ -429,6 +447,21 @@ cursorProxy:
   diagnose: Run self-check
   diagnosing: Checking…
   diagnoseFailed: Self-check failed. Try again.
+  diagTitle: Takeover self-check
+  diagSectionCore: Core pipeline
+  diagSectionOptional: Optional
+  diagSummaryOk: "Core checks passed · %{ms} ms"
+  diagSummaryOkHint: Everything from local CA trust to inference routing is ready.
+  diagSummaryWarn: Action needed
+  diagSummaryWarnHint: Local proxy is healthy, but live Cursor traffic or settings are still pending.
+  diagSummaryFailOne: 1 issue found
+  diagSummaryFail: "%{count} issues found"
+  diagSummaryFailHint: Fix the highlighted core checks below to restore takeover.
+  diagCheckedAt: "Checked at %{time}"
+  diagRecheck: Run again
+  diagClose: Close
+  diagAgentsEnableAction: Open settings
+  diagAgentsUpdateAction: Go to update
   diagCa: Local CA trust
   diagProxy: Local proxy listener
   diagSettings: Cursor proxy settings
@@ -444,6 +477,7 @@ cursorProxy:
   diagTrafficCount: "%{count} requests"
   diagTrafficEmpty: No traffic yet — restart Cursor or reconfigure Remote SSH
   diagAgentsHookPending: Not enabled (recommended for official models & Agents window)
+  diagAgentsHookOutdated: Hook is outdated (update in Models settings for official models & Agents window)
 
 remoteSsh:
   title: Remote SSH proxy

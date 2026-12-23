@@ -6,6 +6,7 @@ import refreshIcon from "../../assets/mdi/refresh.svg";
 import { bindCallExportToast, createCallExport } from "../screens/CallExport";
 import type { MetricKey } from "../screens/CallMetric";
 import { CallFilters, Calls, type CallStatus, createCallView } from "../screens/Calls";
+import { isModelActive } from "../screens/ChannelAccess";
 import type { SaveChannel } from "../screens/ChannelForm";
 import type { LimitsActions } from "../screens/ModelLimitsForm";
 import { createModelFilters, createModelView, ModelActions, Models, type ModelTesting, type ModelTestOutcome } from "../screens/Models";
@@ -34,7 +35,7 @@ function Header(props: {
   select: (page: Page) => void;
 }) {
   return (
-    <View testID="desktop-header" desktop={{ windowDrag: true }} class="h-11 shrink-0 items-center justify-center border-b border-border bg-chrome">
+    <View testID="desktop-header" desktop={{ windowDrag: true }} class="h-[52px] shrink-0 items-center justify-center border-b border-border bg-chrome">
       <Tabs
         orientation="horizontal"
         desktop={{ windowDrag: false }}
@@ -91,6 +92,7 @@ export function createDesktopState(
   const snapshot = resource<boolean, Snapshot>(subscribed, () => gateway.snapshot());
   const activeTests = signal<ReadonlyMap<string, { stopping: boolean }>>(new Map());
   const batchRunning = signal(false);
+  const batchChannelId = signal<string | null>(null);
   const batchStopping = signal(false);
   const testProgress = signal({ done: 0, total: 0 });
   const testResults = signal<ReadonlyMap<string, ModelTestOutcome>>(new Map());
@@ -349,6 +351,46 @@ export function createDesktopState(
     }
     return deleted;
   }
+  async function setChannelEnabled(id: string, revision: string, enabled: boolean) {
+    return run(async () => {
+      toast.clear("channel-toggle-error");
+      await gateway.setChannelEnabled(id, revision, enabled);
+    }, {
+      blocked: blocked() || dirty(),
+      handlesError: (issue, error) => {
+        invalidate();
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        toast.show({
+          id: "channel-toggle-error",
+          testID: "channel-toggle-error",
+          tone: "error",
+          message: () => issue ? t(issue) : reason === "channel stale" ? t("channels.toggleStale") : t("channels.toggleFailed"),
+          timeout: DEFAULT_TOAST_TIMEOUT,
+        });
+        return true;
+      },
+    });
+  }
+  async function setModelEnabled(id: string, revision: string | undefined, enabled: boolean) {
+    return run(async () => {
+      toast.clear("model-toggle-error");
+      await gateway.setModelEnabled(id, revision ?? null, enabled);
+    }, {
+      blocked: blocked() || dirty(),
+      handlesError: (issue, error) => {
+        invalidate();
+        const reason = error instanceof Error ? error.message : String(error ?? "");
+        toast.show({
+          id: "model-toggle-error",
+          testID: "model-toggle-error",
+          tone: "error",
+          message: () => issue ? t(issue) : reason === "channel stale" ? t("channels.toggleStale") : t("models.toggleFailed"),
+          timeout: DEFAULT_TOAST_TIMEOUT,
+        });
+        return true;
+      },
+    });
+  }
   const pricing = {
     load: (id: string) => gateway.modelPricing(id),
     save: (id: string, value: ModelPricing, dialogOpen: () => boolean) =>
@@ -553,13 +595,14 @@ export function createDesktopState(
     void executeModelTest(model, false);
   }
 
-  async function startBatchTests(models: ModelRow[]) {
+  async function startBatchTests(models: ModelRow[], channelId?: string) {
     if (!active || blocked() || dirty()) return;
     const targets = models.filter(validTestTarget);
     if (targets.length === 0) return;
     writeError.set(undefined);
     batchCancelled = false;
     batchRunning.set(true);
+    batchChannelId.set(channelId ?? null);
     batchStopping.set(false);
     testProgress.set({ done: 0, total: targets.length });
     testResults.update(previous => {
@@ -602,6 +645,7 @@ export function createDesktopState(
     } finally {
       if (active) {
         batchRunning.set(false);
+        batchChannelId.set(null);
         batchStopping.set(false);
         invalidate();
       }
@@ -683,6 +727,7 @@ export function createDesktopState(
     firstUse,
     blocked,
     batchRunning,
+    batchChannelId,
     isRunning: id => activeTests().has(id),
     isStopping: id => activeTests().get(id)?.stopping ?? false,
     canTest: canTestModel,
@@ -690,7 +735,7 @@ export function createDesktopState(
     progress: testProgress,
     results: testResults,
     startSingle: startSingleTest,
-    startBatch: models => { void startBatchTests(models); },
+    startBatch: (models, channelId) => { void startBatchTests(models, channelId); },
     stopOne: id => { void stopOneTest(id); },
     stop: () => { void stopAllTests(); },
   };
@@ -710,7 +755,7 @@ export function createDesktopState(
     toast, updater, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
     remoteSsh, advanced: gateway.advanced, diagnoseTakeover, invalidate, refreshTick,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, pricing, limits, initializeCa, caRequired,
+    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setChannelEnabled, setModelEnabled, pricing, limits, initializeCa, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
   };
 }
@@ -718,7 +763,7 @@ export function createDesktopState(
 export function Desktop(props: { state: ReturnType<typeof createDesktopState> }) {
   const {
     toast, snapshot, writing, testRunning, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setDefault, setDefaultContextWindow,
+    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setChannelEnabled, setModelEnabled, setDefault, setDefaultContextWindow,
     setCursorEnabled, testing, range, callView, cursorBusy, caRequired, initializeCa,
   } = props.state;
   const page = signal<Page>(pages[0]);
@@ -773,7 +818,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
             <If when={page().id === "overview" ? snapshot() : undefined}>
               {data => (
                 <>
-                  <If when={data().models.length === 0}>
+                  <If when={!data().models.some(row => isModelActive(row, data().channels))}>
                     <Button testID="overview-add-model" onPress={showModels} class="h-7 justify-center rounded-lg px-2 hover:bg-accent focus-visible:ring-2 focus-visible:ring-primary">
                       <Text class="text-xs font-medium text-primary">{t("nav.models")}</Text>
                     </Button>
@@ -818,7 +863,8 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
                       testing={testing} pricing={props.state.pricing} limits={props.state.limits}
                       onTestDetails={testDetails.set}
                       channelApiKeys={channelApiKeys} discoverChannel={discoverChannel} saveChannel={saveChannel}
-                      deleteChannel={deleteChannel} deleteModel={deleteModel} setDefault={setDefault} />
+                      deleteChannel={deleteChannel} deleteModel={deleteModel}
+                      setChannelEnabled={setChannelEnabled} setModelEnabled={setModelEnabled} setDefault={setDefault} />
                   </If>
                   <If when={page().id === "calls" && props.state.visible()}>
                     <Calls snapshot={data} query={props.state.callPage} queryAttempts={props.state.callAttempts} exporting={props.state.exporting} view={callView} />

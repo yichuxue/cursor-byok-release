@@ -71,6 +71,8 @@ export interface ChannelModel {
 export interface ChannelRow {
   id: string;
   revision: string;
+  enabled?: boolean;
+  readOnly?: boolean;
   hasEnabledGrant: boolean;
   keys?: ChannelKeySummary[];
   name: string;
@@ -89,6 +91,7 @@ export interface ModelContextHint {
 export interface ModelRow {
   id: string;
   channelId: string;
+  enabled?: boolean;
   name: string;
   model: string;
   protocol: string;
@@ -407,6 +410,8 @@ export interface DesktopGateway {
   ): Promise<void>;
   deleteChannel(id: string, revision: string): Promise<void>;
   deleteModel(id: string, revision?: string | null): Promise<void>;
+  setChannelEnabled(id: string, revision: string, enabled: boolean): Promise<void>;
+  setModelEnabled(id: string, revision: string | null | undefined, enabled: boolean): Promise<void>;
   modelPricing(id: string): Promise<ModelPricingSnapshot>;
   setModelPricing(id: string, value: ModelPricing): Promise<void>;
   modelLimits(id: string, version: string): Promise<ModelLimits>;
