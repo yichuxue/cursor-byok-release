@@ -87,3 +87,56 @@ test("non-writable install opens manual download URL and check failures surface 
   const ops = JSON.parse(app.storage()["fixture.updaterOps"] ?? "[]") as string[];
   expect(ops).toContain("openUrl:https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/2.0.5/cursor-byok-2.0.5-macos-aarch64.app.tar.gz");
 });
+
+test("release notes dialog renders Markdown cleanly for the active locale without raw markers", async () => {
+  const bilingualNotes = [
+    "# Cursor BYOK v3.0.2",
+    "",
+    "<!-- lang:zh-CN -->",
+    "> 聚焦模型即时同步与日常管理体验。",
+    "",
+    "## 新增",
+    "",
+    "- **渠道与模型行内启停开关**：支持即时屏蔽，详见 `providers.json`。",
+    "<!-- /lang:zh-CN -->",
+    "",
+    "---",
+    "",
+    "<!-- lang:en-US -->",
+    "> Focused on live model sync and daily management.",
+    "",
+    "## Added",
+    "",
+    "- **Inline enable switches**: hide models immediately via `providers.json`.",
+    "<!-- /lang:en-US -->",
+  ].join("\n");
+
+  for (const [locale, expected, excluded] of [
+    ["zh-CN", ["聚焦模型即时同步与日常管理体验。", "新增", "渠道与模型行内启停开关", "providers.json"], ["Focused on live model sync", "Inline enable switches"]],
+    ["en-US", ["Focused on live model sync and daily management.", "Added", "Inline enable switches", "providers.json"], ["聚焦模型即时同步", "渠道与模型行内启停开关"]],
+  ] as const) {
+    const app = await openApp({
+      locale,
+      storage: {
+        "fixture.updater": JSON.stringify({
+          installed: true,
+          version: "3.0.1",
+          update: {
+            version: "3.0.2",
+            notes: bilingualNotes,
+            url: "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/3.0.2/cursor-byok-3.0.2-macos-aarch64.app.tar.gz",
+            canInstall: true,
+          },
+        }),
+      },
+    });
+    await app.press("status-version");
+    expect(app.shows("updater-dialog-notes")).toBe(true);
+    const rendered = app.texts().join(" ");
+    for (const phrase of expected) expect(rendered).toContain(phrase);
+    for (const phrase of excluded) expect(rendered).not.toContain(phrase);
+    for (const raw of ["<!-- lang:", "<!-- /lang:", "## ", "**"]) {
+      expect(rendered).not.toContain(raw);
+    }
+  }
+});

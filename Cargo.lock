@@ -2171,7 +2171,7 @@ dependencies = [
 
 [[package]]
 name = "nsh-app-cursor-byok"
-version = "3.0.3"
+version = "3.0.4"
 dependencies = [
  "async-stream",
  "aws-lc-rs",

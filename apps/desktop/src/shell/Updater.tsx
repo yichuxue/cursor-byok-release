@@ -1,5 +1,5 @@
 import { appInfo, cleanup, Image, locale, openUrl, Scroll, signal, Text, token, View } from "nsh";
-import { Button, Dialog } from "nsh/base";
+import { Button, Dialog, TextView, type TextViewClasses } from "nsh/base";
 import { t } from "nsh/i18n";
 import { checkForUpdate, downloadUpdate, installAndRestart, type AppUpdate, type UpdateProgress } from "nsh/updater";
 import closeIcon from "../../assets/mdi/close.svg";
@@ -8,6 +8,48 @@ import { isInstalledBuild } from "./Build";
 
 const INITIAL_CHECK_DELAY_MS = 3_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
+const LANG_SECTION_RE = /<!--\s*lang:([A-Za-z0-9-]+)\s*-->([\s\S]*?)<!--\s*\/lang:\1\s*-->/gi;
+const LANG_MARKER_RE = /<!--\s*\/?lang:[A-Za-z0-9-]+\s*-->/gi;
+
+const notesClasses: TextViewClasses = {
+  root: "gap-2 text-xs leading-relaxed text-foreground",
+  heading: "font-semibold text-foreground",
+  heading1: "pt-0.5 text-sm leading-snug",
+  heading2: "pt-1 text-[13px] leading-snug",
+  heading3: "pt-0.5 text-xs leading-snug",
+  paragraph: "text-xs leading-relaxed text-foreground/90",
+  blockquote: "border-l-2 border-primary/50 py-0.5 pl-2.5 text-muted-foreground",
+  list: "gap-1.5",
+  listItem: "gap-1.5",
+  listMarker: "text-xs text-muted-foreground",
+  listItemContent: "gap-1",
+  strong: "font-semibold text-foreground",
+  code: "rounded bg-muted px-1 py-0.5 font-mono text-[11px] text-foreground",
+  codeBlock: "rounded-md border border-border bg-background/80 p-2",
+  codeBlockCode: "font-mono text-[11px] leading-relaxed text-foreground",
+  link: "text-primary underline",
+  rule: "my-1 border-t border-border/70",
+};
+
+export function localizeReleaseNotes(raw: string | null | undefined, activeLocale: string): string {
+  const text = raw?.trim() ?? "";
+  if (!text) return "";
+  const sections: { tag: string; body: string }[] = [];
+  for (const match of text.matchAll(LANG_SECTION_RE)) {
+    const tag = match[1]?.trim();
+    const body = match[2]?.trim();
+    if (tag && body) sections.push({ tag, body });
+  }
+  if (sections.length > 0) {
+    const target = activeLocale.trim().toLowerCase();
+    const primary = target.split("-")[0] ?? "";
+    const chosen = sections.find(section => section.tag.toLowerCase() === target)
+      ?? sections.find(section => section.tag.toLowerCase().split("-")[0] === primary)
+      ?? sections[0];
+    return chosen.body;
+  }
+  return text.replace(LANG_MARKER_RE, "").trim();
+}
 
 export type UpdatePhase =
   | "idle"
@@ -175,6 +217,11 @@ export function createUpdater(toast: ToastController, driver: UpdaterDriver = na
     dialogOpen.set(false);
   }
 
+  function openLink(url: string) {
+    if (!/^https?:\/\//i.test(url)) return;
+    void driver.openUrl(url).catch(() => {});
+  }
+
   let initialTimer: number | undefined;
   let periodicTimer: number | undefined;
   if (driver.isInstalled()) {
@@ -206,6 +253,7 @@ export function createUpdater(toast: ToastController, driver: UpdaterDriver = na
     cancelDownload,
     openDialog,
     closeDialog,
+    openLink,
   };
 }
 
@@ -305,6 +353,7 @@ export function UpdateDialog(props: { updater: UpdaterController }) {
         const installing = () => updater.phase() === "installing";
         const percent = () => progressPercent(updater.progress());
         const title = () => t("updater.available", { version: update().version });
+        const notesMarkdown = () => localizeReleaseNotes(update().notes, locale()) || t("updater.noNotes");
         return (
           <Dialog
             testID="updater-dialog"
@@ -316,7 +365,7 @@ export function UpdateDialog(props: { updater: UpdaterController }) {
             closeOnEscape={!installing()}
             closeOnSwipe={false}
             onOpenChange={() => updater.closeDialog()}
-            class="m-auto w-[90%] max-w-[520px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl"
+            class="m-auto w-[90%] max-w-[560px] overflow-hidden rounded-[14px] border border-border bg-card shadow-xl"
           >
             <View class="flex-row items-center justify-between gap-3 border-b border-border bg-muted/50 px-[18px] py-3">
               <View selectable class="min-w-0 flex-1">
@@ -334,10 +383,14 @@ export function UpdateDialog(props: { updater: UpdaterController }) {
             </View>
             <View selectable class="gap-3 px-[18px] py-3.5">
               <Text class="text-xs font-medium text-muted-foreground">{t("updater.notes")}</Text>
-              <Scroll class="max-h-[220px] rounded-lg border border-border bg-muted/40" contentClass="p-3">
-                <Text testID="updater-dialog-notes" class="text-xs leading-relaxed text-foreground">
-                  {update().notes?.trim() || t("updater.noNotes")}
-                </Text>
+              <Scroll class="max-h-[280px] rounded-lg border border-border bg-muted/40" contentClass="p-3.5">
+                <TextView
+                  testID="updater-dialog-notes"
+                  markdown={notesMarkdown()}
+                  options={{ math: false, images: false }}
+                  classes={notesClasses}
+                  onLinkPress={({ url }) => updater.openLink(url)}
+                />
               </Scroll>
               <If when={!update().canInstall}>
                 <Text testID="updater-dialog-manual-hint" class="text-xs text-muted-foreground">{t("updater.cannotAutoInstall")}</Text>
