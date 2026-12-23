@@ -1,0 +1,64 @@
+---
+title: Call Auditing & Source Verification
+description: Audit Overview metrics, full-pipeline Calls and send attempts, manage local storage and encrypted backups, and verify builds from source.
+icon: Wrench
+---
+
+This guide covers auditing usage and send attempts in the desktop app, managing local storage and encrypted backups, and running the repository's build and verification checks from source.
+
+## Auditing Overview & Request log
+
+### Overview metrics & accounting markers
+
+**Overview** aggregates **Tokens**, **Cache hit rate**, **LLM calls**, **Estimated cost**, the area trend chart, and the **365-day activity heatmap** in a consistent read-only snapshot (official `cursor_official` traffic and model tests are excluded from BYOK overview metrics):
+
+- **Total tokens**: Prefers a non-negative recorded total (provider-reported or gateway-summed) and falls back to summing known uncached input, cache read, cache write, and output parts. `—` means usage is completely unknown, `*` marks a partial subtotal, and `0` means no calls or explicit zero usage.
+- **Cache hit rate**: Includes only calls with both uncached input and cache read known, weighted by tokens as `cache_read / (cache_read + uncached_input)`.
+- **Estimated cost**: Calculated from local per-model rate snapshots frozen when each call is recorded (calls missing rates or required usage are excluded and noted). Always reconcile against your provider invoice.
+
+Clicking any metric card or status count opens **Request log** pre-filtered to the same time window and model scope.
+
+### Exact lookup, session history & send attempts
+
+**Request log** logs custom model inference (`cursor_inference`), official Cursor pass-through (`cursor_official`), model tests (`model_test`), Git commit generation, and Auto-Review requests. Click any row's status pill to open the detail modal with **Details**, **Usage**, **Send attempts**, and **Identifiers**:
+
+- **Exact ID & session lookup**: Search supports **All fields**, **Exact Call ID**, and **Exact Session ID**. Click **View session** under **Identifiers** to list every call sharing that conversation across routes.
+- **Send-attempt timeline**: Every upstream attempt is recorded individually. **Failed before send** or **Cancelled before send** means the provider was never contacted; once **Send started** is reached, the provider may have received and billed the request. Expand an attempt to inspect millisecond timestamps (created, sent, response, first event, first text, finished), HTTP status, and finish reason.
+
+### Redacted call metadata export
+
+Click **Export JSON** in **Request log** to export every page matching your active filters inside a single read-only transaction:
+
+- **Privacy boundary**: Exports timestamps, statuses, routes, destination hosts, models, parameters, and usage (`null` when unknown), while **strictly excluding** request/response bodies, attachments, API keys, request headers, and raw upstream errors.
+- **Safety limits**: Capped at `100,000` calls, `100` attempts per call, `256 KiB` per record, and `64 MiB` total. Truncation preserves valid JSON and records reasons in the summary.
+
+## Local storage, cleanup & backups
+
+- **Data directory**: Installed builds store data in `~/.cursor-byok/` (development builds use `~/.cursor-byok-dev/`; overridable via `CURSOR_BYOK_DATA_DIR`), containing encrypted `providers.json`, master key `credential.key`, local root CA `ca/`, SQLite `calls.db`, and desktop preferences.
+- **Call storage**: Under **System settings → Data & Backup → Call storage**, toggle **Record call details** (stores subsequent redacted request bodies and response chunks) and run **Clear details** (retains call summaries) or **Clear all**.
+- **Configuration backup**: Single-file JSON export/import supporting redacted templates or password-encrypted archives (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`).
+
+## Building & verifying from source
+
+The repository is a single Cargo workspace (`Cargo.toml`) whose desktop crate lives at `apps/desktop` (`nsh-app-cursor-byok`). With Rust stable, Node.js 22+, and the pinned [NSH CLI 0.9.0](https://github.com/longbridge/nsh/releases/tag/v0.9.0) installed, run from the repository root:
+
+```bash
+# Run full repository verification (release config, JS/Python tests, Rust fmt &
+# dual-feature Clippy, workspace & desktop tests, 4-target locked dependency trees,
+# build evidence, and NSH check/test/build)
+make check
+
+# Run desktop NSH type-check, headless UI tests, and build only
+make check-nsh
+
+# Verify the static documentation site (Next.js typegen, tsc, ESLint, and export)
+npm --prefix apps/docs run check
+```
+
+### Launching the isolated development app
+
+```bash
+make dev-desktop
+```
+
+Development builds display a **Dev · Separate DB** badge in the status bar and use `~/.cursor-byok-dev/` (`providers.json`, `credential.key`, `ca/`, and `calls.db`), completely isolated from installed production data.

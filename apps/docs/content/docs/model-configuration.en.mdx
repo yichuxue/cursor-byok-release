@@ -1,0 +1,67 @@
+---
+title: Channels & Models
+description: Configure four built-in protocols, multi-API-key rotation, inline channel/model switches, per-channel batch testing, default model, limits, and custom pricing.
+icon: Settings2
+---
+
+In **Models**, models are grouped by provider **channel**. You can configure multiple rotating API keys per channel, mute or restore channels and individual models with inline switches, run single-model or per-channel/global batch tests, and customize display names, limits, and pricing.
+
+![Edit channel and multi-API-key configuration](/images/docs/model-edit-en.webp)
+
+## Four built-in protocols & Local Magpie
+
+Choose the protocol matching the API format exposed by your upstream endpoint:
+
+| Protocol | Standard upstream path | Cursor native Agent | Reasoning / Tools / Images | Single & batch tests |
+| --- | --- | --- | --- | --- |
+| **OpenAI Chat** | `/v1/chat/completions` | Supported | Supported | Supported |
+| **OpenAI Responses** | `/v1/responses` | Supported | Supported | Supported |
+| **Anthropic Messages** | `/v1/messages` | Supported | Supported | Supported |
+| **Google Gemini** | `:generateContent` / `:streamGenerateContent` | Supported | Supported | Supported |
+
+- **Compatible providers**: DeepSeek, Zhipu GLM, Kimi, Qwen, MiniMax, OpenRouter, Ollama, and other OpenAI/Anthropic-compatible services work directly with the corresponding protocol.
+- **Local Magpie sync**: If you run [Magpie](https://github.com/yetone/magpie) locally, Cursor BYOK syncs its models automatically as a read-only channel and invalidates Cursor/Molten model caches whenever its catalog changes.
+
+## Adding and editing channels
+
+1. **Base URL**: Enter the provider base URL (HTTP or HTTPS, without credentials, query parameters, or full inference endpoint paths); the gateway appends protocol paths automatically. Channel name is optional and defaults to the host name.
+2. **Multi-API-key round-robin**: Click **+ Add key** to add multiple keys to a channel. Each key can be named, enabled/disabled, or removed independently, and channel rows display an `N Keys` badge.
+   - **Concurrent discovery & model affinity**: Clicking **Fetch models** queries the model list concurrently across all enabled keys (without sending chat traffic), tracks which models each key supports, and rotates across matching enabled keys on subsequent requests.
+   - **Preserving keys on edit**: Keeping the base URL and protocol unchanged preserves existing keys when inputs are left blank; changing the base URL or protocol requires re-entering keys so secrets are never sent to a different endpoint accidentally.
+3. **Declared specs & manual model IDs**: When discovery returns metadata (context window, max input/output, image support), click **Specs** to inspect it; saving automatically applies declared context windows to models without explicit limits. If a provider does not expose a catalog endpoint, click **Enter ID manually**, enter the model ID, and press `Enter` or click **Add**.
+
+<Callout type="info" title="Immediate model refresh in Cursor & Agents windows">
+Whenever you save a channel, add/delete models, or toggle inline switches, Cursor BYOK updates its catalog revision fingerprint (propagated on Cursor's and Molten's 30s Statsig poll without extra upstream traffic) and invalidates Molten's on-disk `model-catalog.json` cache. If a change has not appeared yet, click Refresh in Cursor's Models settings or restart Cursor.
+</Callout>
+
+## Encrypted local credential storage
+
+All channel API keys are encrypted at rest inside `~/.cursor-byok/providers.json` using **AES-256-GCM** (`enc:v1:...`) backed by a locally generated 32-byte master key (`~/.cursor-byok/credential.key`):
+
+- **macOS / Linux**: `credential.key` is created and validated with strict `0600` permissions and never follows symlinks.
+- **Windows**: `credential.key` is sealed for the current user via **Windows DPAPI**.
+- Development mode (`make dev-desktop`) uses an isolated `~/.cursor-byok-dev/` directory completely separate from installed data.
+
+## Inline switches & default model
+
+- **Channel & model inline switches**: Every channel and model row includes a switch to mute or restore visibility in Cursor without deleting configuration:
+  - Muting a channel marks its models **Channel muted** while preserving each model's individual switch state for when the channel is re-enabled.
+  - Muting the current default model or its channel automatically falls back to another active model.
+  - Muted channels and models can still be tested directly.
+- **Set as default**: Click **Set as default** on any active model row; the status bar displays the active default model name.
+
+![Default model and inline switches](/images/docs/default-model-en.webp)
+
+## Model settings (display name, limits & pricing)
+
+Click the gear icon (**Model settings**) on any model row to configure:
+
+- **Display name**: Optional friendly name shown in Cursor's model picker without breaking existing conversations.
+- **Limits & defaults**: Configure **Context window (tokens)**, **Max output (tokens)**, **Default context preset**, and **Default reasoning effort** (leave blank to follow global settings; explicit client parameters take precedence).
+- **Pricing**: Choose **Not priced** or **Custom** rates (input, output, cache read, cache write in `USD / 1M tokens`, `0` for free tiers). Each call snapshots active rates when recorded, so price edits never rewrite historical estimates.
+
+## Single-model & batch connectivity tests
+
+- **Single-model test**: Click **Test** on a model row to run a streaming text probe against the upstream endpoint (provider billing may apply), with a live **Stop** button while running. Completed rows show a latency badge (for example `420ms`); click the badge to open **Model test details** with time-to-first-event and average throughput.
+- **Per-channel & global batch test**: Click **Test all** on a channel header to test only that channel's models, or click **Test all** in the top bar to test every configured model sequentially with live progress and cancellation.
+- **Full call logging**: Every model test is recorded in **Request log** under the **Model test** (`model_test`) source so HTTP status codes, errors, and latencies can be audited alongside real Cursor traffic.

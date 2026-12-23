@@ -1,0 +1,64 @@
+---
+title: Frequently Asked Questions
+description: Answers on local CA trust, Takeover Self-Check, model refresh, Remote SSH, Agents windows, official coexistence, and backups.
+icon: Wrench
+---
+
+## Q: Takeover is on, but Cursor still fails or Request log shows no traffic—what should I check?
+
+**A:** Open **System settings → Proxy & SSH → Cursor integration** and click **Run self-check** to inspect all six core checks in one place:
+
+1. **Local CA trust**: Must show **CA trusted**; otherwise copy and run the terminal trust command shown on the card.
+2. **Cursor proxy settings**: Must show **Cursor settings applied**; if you just enabled takeover, quit and relaunch Cursor completely and start a new conversation.
+3. **Proxy HTTPS round-trip & Local inference backend**: Verify the local listener and loopback probe both report **OK**.
+4. **Live Cursor traffic**: If it shows **Pending (No traffic yet)**, running Cursor windows or Remote-SSH sessions have not reconnected to the proxy yet—quit and restart Cursor or reconnect your SSH host.
+5. **Agents window hook**: If you use Cursor's **Agents window** or mix official and custom models, click the action button in the dialog to enable or update the **Agents window (`daemon.cjs`)** hook under **System settings → Models & CLI**.
+
+## Q: I added or edited a model, but Cursor's picker hasn't updated yet—why?
+
+**A:** Saving channels, adding/deleting models, or toggling inline switches automatically bumps the local catalog revision fingerprint (picked up on Cursor's and Molten's 30s Statsig poll) and removes Molten's on-disk `model-catalog.json` cache. If the new model still doesn't show:
+
+- Confirm both the channel and model **inline switches** are enabled and at least one channel API key is enabled;
+- Click **Refresh** in Cursor's Models settings or restart Cursor / the Agents window;
+- Run **Takeover Self-Check** to confirm live Cursor traffic is flowing through the local proxy.
+
+## Q: What is the local CA certificate, and how do I fix "CA untrusted"?
+
+**A:** The local root CA is generated and stored solely on your machine (`~/.cursor-byok/ca/`) so the `127.0.0.1` managed HTTPS proxy can inspect allowlisted `*.cursor.sh` requests. Private keys never leave your device, and non-Cursor hosts are tunnelled untouched.
+
+Under **System settings → Proxy & SSH → Cursor integration**:
+
+1. Click **Initialize certificate** if the status is **CA missing** or **CA invalid**.
+2. If **CA untrusted**, click **Select command**, press `⌘C` (macOS) or `Ctrl+C` (Windows/Linux), run it in your terminal, approve system trust, and click Refresh to verify **CA trusted**.
+
+## Q: Do I need a Cursor account? Do official models, MCP, Skills, codebase indexing, and Tab completion still work?
+
+**A:** Everything coexists seamlessly. Signing into your Cursor account keeps official models (Auto, Composer), codebase indexing, MCP, Skills, extensions, and Tab completion routing directly to Cursor upstream, while your selected custom models route to your configured providers. Official traffic also appears in **Request log** tagged as **Cursor** (`cursor_official`) without counting toward BYOK usage or cost metrics.
+
+## Q: Why does selecting Auto report an official quota error?
+
+**A:** **Auto** is always routed to Cursor's official upstream and never switches automatically to your custom models. Pick one of your enabled custom models explicitly in the model picker (or enable **Hide official models** under **System settings → Models & CLI**).
+
+## Q: How does Remote SSH work, and can multiple developers share one Linux server account?
+
+**A:** Under **System settings → Proxy & SSH → Remote SSH proxy**, click **Configure** next to any Linux host from `~/.ssh/config`:
+
+- Cursor BYOK derives a per-developer reverse-tunnel port and `LC_CURSOR_BYOK` marker from your local CA, updates `~/.ssh/config`, uploads your client CA certificate, and installs conditional login routing;
+- **Shared Linux accounts (e.g., `root`)**: Multiple teammates using separate local Cursor BYOK instances and separate Cursor accounts stay isolated per SSH session, with reference-counted cleanup on removal;
+- If configuration reports rejected `LC_*` variables, enable `AcceptEnv LANG LC_*` in the remote server's `/etc/ssh/sshd_config` and reload `sshd`.
+
+## Q: Why do Cursor Agent chats fail even though the model test passed?
+
+**A:** Model tests check basic streaming text connectivity rather than long-context multi-turn tool use. Check:
+
+- Whether the upstream model supports tool/function calling;
+- Whether the channel's protocol (OpenAI Chat / Responses / Anthropic / Gemini) matches the upstream endpoint format;
+- Whether **Model settings** context/output limits exceed what the upstream model accepts;
+- Open **Request log**, click the failed entry, and inspect the **Send attempts** tab for HTTP status codes, error categories, and destination host.
+
+## Q: How do I back up or migrate channels and settings to another machine?
+
+**A:** Go to **System settings → Data & Backup → Configuration backup** and click **Export backup…**:
+
+- Turn **Include API keys** off to export a redacted JSON template safe for sharing;
+- Turn **Include API keys** on and set a strong password (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`) when migrating between your own machines, then use **Import backup…** to decrypt, preview, and merge or replace. Never share raw `~/.cursor-byok/providers.json`, `credential.key`, or `ca/` files.

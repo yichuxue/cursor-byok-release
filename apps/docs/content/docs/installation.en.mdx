@@ -1,0 +1,101 @@
+---
+title: Installation & System Settings
+description: Install Cursor BYOK, trust the local CA and run Takeover Self-Check, and configure Remote SSH, Agents windows, web/image tools, and encrypted backups.
+icon: Download
+---
+
+## Download & automatic updates
+
+Download the installer for your system from the [download page](https://agent.yichuxue.com/cursor-byok/#download):
+
+- **macOS**: Supports macOS 14+, with native **Apple Silicon (ARM64)** and **Intel (x64)** DMG installers. Official DMGs are signed with an Apple Developer ID certificate and notarized by Apple.
+- **Windows**: Supports 64-bit Windows 10 (1809+) and later via an NSIS installer (`windows-x64-setup.exe`). If SmartScreen prompts on first launch, choose **More info → Run anyway**.
+- **Linux**: Build from source following [Call Auditing & Source Verification](./development.en.mdx) (requires GTK 4.14+ and glibc 2.39+).
+
+Installed builds include **in-app automatic updates** backed by Ed25519-signed manifests (`latest.json`). Open **System settings → General → Software update** or choose **Check for updates…** from the system tray to read release notes, download, and restart into the new version.
+
+## First launch & Cursor integration
+
+<Steps>
+
+<Step>
+
+### Initialize and trust the local CA certificate
+
+Open **System settings → Proxy & SSH** and locate the **Cursor integration** card. The root CA is generated and stored locally under `~/.cursor-byok/ca/` to inspect allowlisted `*.cursor.sh` traffic on `127.0.0.1`:
+
+- If the status reads **CA missing** or **CA invalid**, click **Initialize certificate**.
+- When the status reads **CA untrusted**, click **Select command**, copy the platform command (`⌘C` on macOS, `Ctrl+C` on Windows/Linux), run it in your terminal, and approve system trust.
+- Click the top-right refresh button to confirm the status reads **CA trusted**.
+
+</Step>
+
+<Step>
+
+### Add a channel and enable models
+
+Open **Models**, click **Add channel**, configure your protocol, base URL, and API key(s), select or add at least one model, and save. See [Channels & Models](./model-configuration.en.mdx).
+
+</Step>
+
+<Step>
+
+### Enable takeover and run Takeover Self-Check
+
+Turn on the **Cursor takeover** switch in the bottom status bar:
+
+- If the local CA is not trusted yet, the app navigates to **System settings → Proxy & SSH** to prompt you first.
+- Once active, the **Cursor integration** card shows `Local proxy http://127.0.0.1:<port>`, **Cursor settings applied**, and live observed traffic count. The status bar indicator changes from **Pending** to **Connected** once real Cursor traffic arrives.
+- Click **Run self-check** to open the modal diagnostic report verifying CA trust, Cursor settings, proxy listener, HTTPS round-trip latency, local backend attachment, live traffic, and Agents window hook state.
+- Turning takeover off or quitting restores Cursor's managed proxy settings and `daemon.cjs` hook before stopping the local proxy.
+
+![Proxy and SSH settings page](/images/docs/settings-remote-en.webp)
+
+</Step>
+
+<Step>
+
+### Restart Cursor completely and start a new conversation
+
+Quit Cursor completely and relaunch it, open a new conversation, and select your enabled custom model in the picker.
+
+</Step>
+
+</Steps>
+
+## System settings reference
+
+**System settings** is organized into five categories on the left sidebar:
+
+### 1. General
+
+- **Language & Appearance**: Switch between System, Simplified Chinese, English, and Light/Dark themes with immediate effect.
+- **Startup behavior & Launch at login**: Defaults to **Show window**; switch to **Run in background** to start minimized in the system tray. Installed builds can enable **Launch at login**. Closing the window keeps the proxy running; choose **Quit** from the tray menu to stop the gateway cleanly and restore Cursor settings.
+- **Software update**: Check for updates manually, view bilingual release notes, and install signed updates in-app.
+
+### 2. Proxy & SSH
+
+- **Cursor integration & Takeover Self-Check**: Manage local CA trust, inspect live proxy status and traffic count, and launch the self-check diagnostic modal.
+- **Proxy port**: Leave blank to reuse the previous port, enter `0` for auto-assignment, or pin a port in `1024–65535` (applied on next takeover start).
+- **Remote SSH proxy**: Scans `~/.ssh/config` for remote Linux hosts (prioritizing Cursor-connected hosts) and automates `RemoteForward` reverse tunnels, per-client CA upload, and conditional `LC_CURSOR_BYOK` login routing. Supports multiple developers sharing one Linux account (such as `root`) with separate Cursor accounts without interfering with teammates, with reference-counted cleanup on removal.
+
+### 3. Models & CLI
+
+- **Default context**: Global default context window preset (`200K` / `356K` / `500K` / `800K` / `1M`) for models without an explicit limit.
+- **Model behavior**:
+  - **Hide official models**: Shows only your enabled custom models in Cursor's model picker.
+  - **Subagent execution mode**: Choose **Sync** or **Async** execution for local Task subagents.
+  - **Auto-Review classifier model** & **Commit Message model**: Route each feature to any enabled local model, or leave off to forward to Cursor upstream.
+- **Agents window (`daemon.cjs`)**: Patches Cursor's background `agent-host` daemon (creating a SHA-256-verified backup first) so **Agents windows** and mixed official/BYOK models route cleanly through the local proxy. Provides a terminal fallback or macOS App Management shortcut when filesystem permissions restrict direct writes.
+- **Grok CLI (`grokk`)**: Optionally installs a managed `grokk` wrapper that routes the native `grok` CLI through the local proxy without altering `grok`.
+
+### 4. Tools
+
+- **Web Search**: Choose **Forward to upstream** or **Handle locally** using DuckDuckGo (no key), BYOK model, Exa, Tavily, Brave, Grok, Andi, Jina, or Firecrawl, with parallel query and max results (`1–25`) controls.
+- **Web Fetch**: Choose **Forward to upstream** or **Handle locally** (Built-in keyless fetcher, Andi, Jina, or Firecrawl).
+- **Image Generation**: Choose **Forward to upstream** or configure a custom image API (OpenAI Images or Gemini).
+
+### 5. Data & Backup
+
+- **Call storage**: Toggle **Record call details** (persists subsequent request bodies and response chunks with auth headers redacted), inspect counts, and run **Clear details** (keeps call summaries/metrics) or **Clear all**.
+- **Configuration backup & restore**: Single-file JSON export/import covering channels, models, web/image tools, and proxy settings (excluding local CA keys and call logs). Export redacted templates without API keys or encrypt with a password (`PBKDF2-HMAC-SHA256` + `AES-256-GCM`); preview decrypted contents before importing in **All / Channels only** scope and **Merge / Replace** mode.

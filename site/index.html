@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Cursor BYOK：在 Cursor 中使用你自己的模型 API</title>
+  <meta name="description" content="Cursor BYOK 是一个开源的本地 Cursor 模型网关与原生桌面应用。接入你自己的 OpenAI、Anthropic 或 Google Gemini API，工具调用、Skills、MCP、Agents 窗口与 Remote SSH 均照常可用。">
+  <meta name="color-scheme" content="light dark">
+  <meta name="theme-color" content="#fafafa" media="(prefers-color-scheme: light)">
+  <meta name="theme-color" content="#0f1110" media="(prefers-color-scheme: dark)">
+  <link rel="canonical" href="https://agent.yichuxue.com/cursor-byok/">
+  <meta property="og:type" content="website">
+  <meta property="og:locale" content="zh_CN">
+  <meta property="og:url" content="https://agent.yichuxue.com/cursor-byok/">
+  <meta property="og:title" content="Cursor BYOK：在 Cursor 中使用你自己的模型 API">
+  <meta property="og:description" content="开源的本地 Cursor 模型网关与原生桌面应用。接入你自己的模型 API，原生 Agent、Remote SSH 与多密钥轮询照常可用。">
+  <meta property="og:image" content="https://agent.yichuxue.com/cursor-byok/assets/og.jpg">
+  <meta property="og:image:width" content="1200">
+  <meta property="og:image:height" content="630">
+  <meta name="twitter:card" content="summary_large_image">
+  <link rel="icon" href="assets/icon-256.png" type="image/png" sizes="256x256">
+  <link rel="apple-touch-icon" href="assets/apple-touch-icon.png">
+  <link rel="preload" href="assets/fonts/Geist-Variable.woff2" as="font" type="font/woff2" crossorigin>
+  <link rel="stylesheet" href="styles.css">
+  <script>document.documentElement.classList.add("js");</script>
+</head>
+<body>
+  <!-- 图标来自 assets/icons.svg：Tabler icons（MIT）、Simple Icons（CC0）和智谱 logo。
+       icon-64.png 和 icon-256.png 是应用图标缩放出来的。 -->
+  <a class="skip" href="#main">跳到正文</a>
+
+  <header class="site-header">
+    <nav class="nav container" aria-label="页面导航">
+      <a class="brand" href="#top">
+        <img src="assets/icon-64.png" width="28" height="28" alt="">
+        Cursor BYOK
+      </a>
+      <ul class="nav__links">
+        <li><a href="#how-it-works">工作原理</a></li>
+        <li><a href="#features">功能</a></li>
+        <li><a href="docs/">使用教程</a></li>
+        <li><a href="#faq">常见问题</a></li>
+      </ul>
+      <a class="btn btn--primary btn--sm nav__cta" href="#download">
+        <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+        下载
+      </a>
+    </nav>
+  </header>
+
+  <main id="main">
+    <section class="hero container" id="top">
+      <h1>在 Cursor 中使用<span class="accent">你自己的模型 API</span>。</h1>
+      <p class="lead">开源的本地 Cursor 模型网关与原生桌面应用。接入你自己的 OpenAI、Anthropic 或 Google Gemini API，在保留 Cursor 原生 Agent 循环、工具调用、Skills、MCP 与官方账号并存的同时，支持 Remote SSH、Agents 窗口与多密钥轮询。</p>
+      <div class="hero__actions">
+        <a class="btn btn--primary" href="#download">
+          <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+          下载
+        </a>
+        <a class="btn btn--ghost" href="#how-it-works">工作原理</a>
+      </div>
+      <figure class="frame hero__shot">
+        <picture>
+          <source media="(prefers-color-scheme: dark)" srcset="assets/overview-dark.webp">
+          <img src="assets/overview-light.webp" width="1120" height="680" fetchpriority="high" decoding="async"
+            alt="Cursor BYOK v3.0.2 数据概览页：顶部为四视图分段导航，展示 Token 消耗、缓存命中率、LLM 调用、费用估算、面积趋势图、Token 构成条与 365 天活跃热力图，底部为 Cursor 接管开关与实时连接状态栏。">
+        </picture>
+      </figure>
+    </section>
+
+    <section class="section section--band" id="how-it-works">
+      <div class="container">
+        <h2>请求怎么走</h2>
+        <p class="section__lead">Cursor 客户端在本地驱动原生 Agent 循环，Cursor BYOK 通过受信任本地根证书与 127.0.0.1 受管 HTTPS 代理，仅接管自定义模型推理并完整记录调用。</p>
+
+        <ol class="flow__steps">
+          <li class="flow__step reveal">
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-client"></use></svg></span>
+            <h3>Cursor 客户端</h3>
+            <p>驱动原生 Agent、Agents 窗口与 Remote SSH</p>
+          </li>
+          <li class="flow__step flow__step--home reveal" style="--i: 1">
+            <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-relay"></use></svg></span>
+            <h3>Cursor BYOK 本地网关</h3>
+            <p>本地 CA 代理、协议适配、多 Key 轮询与调用记录</p>
+          </li>
+          <li class="flow__step reveal" style="--i: 2">
+            <span class="flow__link" aria-hidden="true"><span class="flow__track"><span class="flow__dash"></span></span></span>
+            <span class="flow__icon"><svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-api"></use></svg></span>
+            <h3>你配置的模型 API</h3>
+            <p>直连 OpenAI / Anthropic / Gemini 上游服务</p>
+          </li>
+        </ol>
+
+        <div class="providers reveal">
+          <p>内置 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Google Gemini 四种协议（均支持 Cursor Agent），也支持本机 Local Magpie 只读同步。</p>
+          <ul class="providers__logos" aria-label="可以接入的服务商">
+            <li><svg role="img" aria-label="OpenAI"><use href="assets/icons.svg#logo-openai"></use></svg></li>
+            <li><svg role="img" aria-label="Anthropic"><use href="assets/icons.svg#logo-anthropic"></use></svg></li>
+            <li><svg role="img" aria-label="Google Gemini"><use href="assets/icons.svg#logo-googlegemini"></use></svg></li>
+            <li><svg role="img" aria-label="DeepSeek"><use href="assets/icons.svg#logo-deepseek"></use></svg></li>
+            <li><svg role="img" aria-label="Qwen"><use href="assets/icons.svg#logo-qwen"></use></svg></li>
+            <li><svg role="img" aria-label="Kimi"><use href="assets/icons.svg#logo-kimi"></use></svg></li>
+            <li><svg role="img" aria-label="智谱 GLM"><use href="assets/icons.svg#logo-zhipu"></use></svg></li>
+            <li><svg role="img" aria-label="MiniMax"><use href="assets/icons.svg#logo-minimax"></use></svg></li>
+            <li><svg role="img" aria-label="Mistral"><use href="assets/icons.svg#logo-mistralai"></use></svg></li>
+            <li><svg role="img" aria-label="Ollama"><use href="assets/icons.svg#logo-ollama"></use></svg></li>
+            <li><svg role="img" aria-label="xAI"><use href="assets/icons.svg#logo-x"></use></svg></li>
+            <li><svg role="img" aria-label="OpenRouter"><use href="assets/icons.svg#logo-openrouter"></use></svg></li>
+          </ul>
+        </div>
+      </div>
+    </section>
+
+    <section class="section" id="features">
+      <div class="container">
+        <h2>能做什么</h2>
+
+        <div class="bento">
+          <article class="bento__cell bento__cell--wide reveal">
+            <picture class="bento__media">
+              <source media="(prefers-color-scheme: dark)" srcset="assets/models-dark.webp">
+              <img src="assets/models-light.webp" width="1120" height="592" loading="lazy" decoding="async"
+                alt="Cursor 模型配置页：按渠道分组展示多密钥标识、行内启停开关、单渠道与全局批量测试、上下文标签、默认模型标记及测试耗时徽章。">
+            </picture>
+            <div class="bento__text">
+              <h3>渠道分组、多密钥轮询与一键批量测试</h3>
+              <p>每个渠道支持配置多个 API Key 自动轮询，提供渠道与单模型行内启停开关、单渠道/全局一键批量测试与模型修改即时刷新，屏蔽状态下也能随时验证连通性。</p>
+            </div>
+          </article>
+
+          <article class="bento__cell bento__cell--tinted reveal" style="--i: 1">
+            <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-lock"></use></svg>
+            <h3>AES-256-GCM 本地加密保存</h3>
+            <p>所有 API Key 使用本机随机主密钥以 AES-256-GCM 加密存储（macOS/Linux <code>0600</code> 权限，Windows DPAPI 密封），绝不明文落盘；支持脱敏分享或密码加密的配置备份与恢复。</p>
+          </article>
+
+          <article class="bento__cell bento__cell--plain reveal">
+            <svg class="icon cell-icon" aria-hidden="true"><use href="assets/icons.svg#i-tool"></use></svg>
+            <h3>原生 Agent、Remote SSH 与一键自检</h3>
+            <p>工具调用、Skills、MCP、Agents 窗口及 Remote SSH 远程开发均可稳定接管；内置「接管自检」诊断弹窗与本地联网搜索 / 网页抓取 / 生图工具，排障一步到位。</p>
+          </article>
+
+          <article class="bento__cell bento__cell--wide reveal" style="--i: 1">
+            <picture class="bento__media">
+              <source media="(prefers-color-scheme: dark)" srcset="assets/history-dark.webp">
+              <img src="assets/history-light.webp" width="1120" height="592" loading="lazy" decoding="async"
+                alt="调用明细与详情弹窗：记录每次 BYOK、官方直连与模型测试请求，支持查看发送状态、HTTP 状态码、首字耗时、请求参数、用量明细、发送尝试时间线与脱敏 JSON 导出。">
+            </picture>
+            <div class="bento__text">
+              <h3>全链路调用明细与用量估算</h3>
+              <p>完整记录自定义模型推理、官方直连与模型测试调用；点开任意记录即可核对首字耗时、缓存读写、发送尝试时间线与单价快照，也支持脱敏导出与按需清理。</p>
+            </div>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--band default-model">
+      <div class="container default-model__grid">
+        <div class="reveal">
+          <h2>默认模型与灵活行内开关</h2>
+          <p>在模型行一键点击「设为默认」，或用行内开关随时对 Cursor 屏蔽单个模型或整个渠道；屏蔽当前默认模型时会自动回退到其他可用模型，恢复渠道时保留子模型原有开关状态。</p>
+        </div>
+        <figure class="frame default-model__shot reveal" style="--i: 1">
+          <picture>
+            <source media="(prefers-color-scheme: dark)" srcset="assets/default-cards-dark.webp">
+            <img src="assets/default-cards-light.webp" width="1120" height="322" loading="lazy" decoding="async"
+              alt="Cursor 模型表格首屏：Anthropic Direct（2 Keys）与 OpenAI 渠道分组，Claude Sonnet 4.5 标有默认模型与 420ms 测试通过徽章，每行均带行内启停开关与设为默认操作。">
+          </picture>
+        </figure>
+      </div>
+    </section>
+
+    <section class="section" id="download">
+      <div class="container">
+        <h2>下载安装</h2>
+        <p class="section__lead" data-release-version>当前版本 3.0.2。</p>
+
+        <div class="platforms reveal">
+          <article class="platform" data-platform="macos">
+            <div class="platform__head">
+              <svg class="platform__logo" aria-hidden="true"><use href="assets/icons.svg#logo-apple"></use></svg>
+              <h3>macOS</h3>
+              <span class="platform__chip">当前系统</span>
+            </div>
+            <a class="btn btn--primary platform__btn" data-release="macos" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/3.0.2/cursor-byok-3.0.2-macos-arm64.dmg">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+              下载 Apple Silicon 版
+            </a>
+            <dl class="platform__facts">
+              <dt>系统要求</dt><dd>macOS 14 及以上（Apple Silicon / Intel）</dd>
+              <dt>Intel 芯片</dt><dd><a data-release="macos-x64" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/3.0.2/cursor-byok-3.0.2-macos-x64.dmg">下载 macOS x64 DMG</a></dd>
+            </dl>
+            <p class="platform__note">Apple Silicon 与 Intel 镜像均经 Developer ID 证书签名并通过 Apple 公证，下载后可直接打开，支持应用内自动更新。</p>
+          </article>
+
+          <article class="platform" data-platform="windows">
+            <div class="platform__head">
+              <svg class="platform__logo" aria-hidden="true"><use href="assets/icons.svg#logo-windows"></use></svg>
+              <h3>Windows</h3>
+              <span class="platform__chip">当前系统</span>
+            </div>
+            <a class="btn btn--primary platform__btn" data-release="windows" href="https://cursor-byok.oss-cn-guangzhou.aliyuncs.com/3.0.2/cursor-byok-3.0.2-windows-x64-setup.exe">
+              <svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-download"></use></svg>
+              下载 Windows 版
+            </a>
+            <dl class="platform__facts">
+              <dt>系统要求</dt><dd>Windows 10（1809+）及以上，64 位</dd>
+              <dt>安装包</dt><dd>NSIS 安装程序（x64），支持应用内更新</dd>
+            </dl>
+            <p class="platform__note">安装包暂无代码签名，首次运行时 SmartScreen 若弹出提示，点击「更多信息 → 仍要运行」即可。</p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section class="section section--band faq" id="faq">
+      <div class="container">
+        <h2>常见问题</h2>
+        <div class="faq__list">
+          <details>
+            <summary>API Key 会被上传吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>不会。API Key 仅保留在本机数据目录（<code>~/.cursor-byok/</code>）中，使用本机主密钥 <code>credential.key</code> 以 AES-256-GCM 加密落盘（macOS/Linux 为 <code>0600</code> 权限，Windows 由 DPAPI 密封），绝不明文存储。推理请求由本地网关直接发往你配置的服务商。</p>
+          </details>
+          <details>
+            <summary>支持哪些服务商和模型？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>内置 OpenAI Chat、OpenAI Responses、Anthropic Messages 与 Google Gemini 四种协议，全部支持 Cursor Agent 对话与工具调用；填服务基础地址和 API Key 即可拉取模型列表或手动添加模型 ID（DeepSeek、智谱 GLM、Kimi、Qwen、OpenRouter、Ollama 等兼容接口均可接入）。也支持同步本机 Local Magpie。</p>
+          </details>
+          <details>
+            <summary>怎么更新到新版本？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>应用已内置签名自动更新：在「系统设置 → 常规 → 软件更新」或系统托盘菜单点击「检查更新」，发现新版本后可直接在应用内下载并重启完成升级（基于 Ed25519 签名校验）；也可以直接在本页下载最新安装包覆盖安装，配置与调用记录会自动保留。</p>
+          </details>
+          <details>
+            <summary>支持 Remote SSH 远程开发和 Agents 窗口吗？<svg class="icon" aria-hidden="true"><use href="assets/icons.svg#i-chevron"></use></svg></summary>
+            <p>支持。在「系统设置 → 代理与远程」可一键为 <code>~/.ssh/config</code> 中的远程 Linux 主机配置反向隧道、独立 CA 证书与多人隔离环境（支持多人共用同一 Linux 账号）；在「系统设置 → 模型与集成」开启 Agents 窗口 Hook（<code>daemon.cjs</code>）即可支持 Agents 窗口及官方/自定义模型混用。</p>
+          </details>
+        </div>
+      </div>
+    </section>
+  </main>
+
+  <footer class="footer">
+    <div class="container footer__row">
+      <p class="footer__brand">
+        <img src="assets/icon-64.png" width="24" height="24" alt="">
+        Cursor BYOK
+      </p>
+      <a class="footer__link" href="docs/">使用教程</a>
+    </div>
+  </footer>
+
+  <script src="main.js" defer></script>
+</body>
+</html>

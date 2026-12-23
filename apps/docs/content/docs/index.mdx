@@ -1,0 +1,90 @@
+---
+title: 快速开始
+description: 安装 Cursor BYOK，通过本地根证书与受管 HTTPS 代理在 Cursor、Agents 窗口与 Remote SSH 中使用你自己的模型 API。
+icon: Rocket
+---
+
+Cursor BYOK 是运行在本机的开源 Cursor 模型网关与原生桌面应用。它通过本地受信任根证书与 `127.0.0.1` 受管 HTTPS 代理接管自定义模型请求，让你在保留 Cursor 原生 Agent 循环、工具调用、Skills、MCP 与官方账号并存的同时，自由接入 OpenAI、Anthropic 与 Google Gemini 等渠道，并支持 **Remote SSH 远程开发**与 **Agents 窗口**。
+
+应用顶部包含四个主视图：**数据概览**、**调用明细**、**Cursor 模型**和**系统设置**；底部状态栏提供 **Cursor 接管**开关、编辑器实时连接状态、默认模型标识、内置离线**使用教程**、外观切换以及应用内更新提醒。
+
+<Callout type="warn" title="使用前须知">
+Cursor BYOK 是独立开源项目，与 Cursor 及其开发者没有关联。软件本身免费，但模型服务商可能按实际调用计费。所有 API Key 均以 AES-256-GCM 加密保存在本机数据目录（`~/.cursor-byok/`）中，不会上传到任何第三方服务器。
+</Callout>
+
+<Callout type="warn" title="首次配置或升级 Cursor 后请完全重启 Cursor，并新建对话">
+首次开启接管或升级 Cursor 后，请完全退出并重新启动一次 Cursor，然后新建一个对话再选择模型。已有旧对话不会重新加载代理与目录连接；如果修改了模型列表但 Cursor 未立即显示，可在 Cursor 的 Models 设置点击刷新或重启生效。
+</Callout>
+
+## 四步完成接入
+
+<Steps>
+
+<Step>
+
+### 下载并启动 Cursor BYOK
+
+保持官方 [Cursor](https://cursor.com) 为最新版本，从[下载页](https://agent.yichuxue.com/cursor-byok/#download)下载对应系统的 Cursor BYOK 安装包（macOS Apple Silicon / Intel 或 Windows 64 位）并启动。
+
+</Step>
+
+<Step>
+
+### 添加渠道并测试模型
+
+打开顶部 **Cursor 模型**，点击 **添加渠道**，选择上游协议（OpenAI Chat、OpenAI Responses、Anthropic Messages 或 Google Gemini），填写服务基础地址与一个或多个 API Key，点击 **获取模型** 勾选模型或手动输入模型 ID 后保存。
+
+![Cursor 模型配置页](/images/docs/cursor-config-zh.webp)
+
+点击模型旁的 **测试**、渠道行的 **批量测试** 或顶栏 **批量测试**，即可验证服务商连接与首字耗时。详细配置见[渠道与模型配置](./model-configuration.mdx)。
+
+</Step>
+
+<Step>
+
+### 信任本地根证书并开启 Cursor 接管
+
+前往 **系统设置 → 代理与远程 → Cursor 接入**，点击 **初始化证书** 生成本地根证书，点击 **全选命令** 复制终端信任命令并在终端执行。状态变为 **证书已受信任** 后，打开底栏的 **Cursor 接管** 开关，并可点击 **接管自检** 一键校验整条链路是否就绪。
+
+![接管自检诊断弹窗](/images/docs/takeover-diag-zh.webp)
+
+</Step>
+
+<Step>
+
+### 重启 Cursor 并在新建对话中选择模型
+
+完全退出并重新启动一次 Cursor，新建对话后即可在模型选择器中直接选用已启用的自定义模型（测试自定义模型时请明确选中该模型，不要选 **Auto**）。随后可在 **数据概览** 与 **调用明细** 查看每次调用（包含 BYOK、官方直连与模型测试）、Token 用量与费用估算。
+
+</Step>
+
+</Steps>
+
+## 与官方账号和服务并存
+
+Cursor BYOK 与 Cursor 官方服务无缝并存，无需退登或切换账号：
+
+- **分流转发**：代理仅在回环地址上按白名单分流 `*.cursor.sh` 的推理与目录请求；选择官方模型（如 Auto、Composer 等）时原样直通 Cursor 官方上游，选择你在 Cursor BYOK 中启用的模型时发往你配置的服务商渠道。
+- **保留原生工具链**：登录任意 Cursor 账号即可继续使用官方代码库索引、MCP、Skills、插件与 Tab 补全。
+- **Auto 不是本地默认模型**：Auto 始终走官方模型通道，受官方额度控制。
+
+## 接下来阅读
+
+<Cards>
+  <Card title="安装与系统设置" description="本地证书信任、接管自检、Remote SSH、Agents 窗口 Hook、联网/生图工具与加密备份。" href="/zh/docs/installation" />
+  <Card title="渠道与模型配置" description="四种内置协议、多 API Key 轮询、行内启停开关、单渠道批量测试、上限与定价。" href="/zh/docs/model-configuration" />
+  <Card title="常见问题" description="证书信任、接管自检排障、Remote SSH、Agents 窗口与模型刷新答疑。" href="/zh/docs/faq" />
+  <Card title="调用核对与源码验证" description="全链路调用明细核对、脱敏导出、存储清理与单工作区源码构建检查。" href="/zh/docs/development" />
+</Cards>
+
+## 数据如何流转
+
+```text
+Cursor 客户端 / Agents 窗口 / Remote SSH
+    │  127.0.0.1 受管 HTTPS 代理（本地根证书，仅白名单分流 *.cursor.sh）
+    ▼
+Cursor BYOK 本地网关（多 Key 轮询 · 协议适配 · 联网/生图工具 · 调用入库）
+    │  OpenAI Chat / OpenAI Responses / Anthropic Messages / Google Gemini
+    ▼
+你配置的模型服务商 API
+```
