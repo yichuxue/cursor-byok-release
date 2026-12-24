@@ -1664,7 +1664,11 @@ pub(crate) fn catalog_revision(providers: &ProviderStore, settings: &CatalogSett
         hash_str(&mut hasher, &model.display_name);
         hash_opt_str(&mut hasher, model.description.as_deref());
         hash_str(&mut hasher, &model.provider_type);
-        hasher.update([u8::from(model.images), u8::from(model.fast)]);
+        hasher.update([
+            u8::from(model.images),
+            u8::from(model.fast),
+            u8::from(model.fast && model.default_fast),
+        ]);
         match model.context_window {
             Some(tokens) => {
                 hasher.update([1_u8]);
@@ -1898,6 +1902,8 @@ struct VariantLabels<'a> {
     default_context_tokens: u64,
     /// The effort marked default (`"default"` or a per-model default effort preset).
     default_effort: &'a str,
+    /// Whether the default variant enables the Fast tier (only true when `model.fast` is also true).
+    default_fast: bool,
 }
 
 /// The two axes a variant selects on: reasoning effort and the Fast tier.
@@ -1971,6 +1977,17 @@ fn resolve_default_effort<'a>(model: &CatalogModel, efforts: &[(&'a str, &'a str
     }
 }
 
+fn resolve_default_fast(model: &CatalogModel) -> bool {
+    if model.default_fast && !model.fast {
+        tracing::warn!(
+            model_id = %model.id,
+            "model defaultFast preset is enabled while fast capability is disabled; falling back to false"
+        );
+        return false;
+    }
+    model.fast && model.default_fast
+}
+
 fn model_variants(
     model: &CatalogModel,
     tooltip: &TooltipData,
@@ -1980,6 +1997,7 @@ fn model_variants(
     let efforts = allowed_efforts(model);
     let default_context_tokens = resolve_default_context_tokens(model, &contexts, default_context);
     let default_effort = resolve_default_effort(model, &efforts);
+    let default_fast = resolve_default_fast(model);
     let fast_modes: Vec<FastMode> = if model.fast {
         FastMode::ALL.to_vec()
     } else {
@@ -1993,6 +2011,7 @@ fn model_variants(
             context,
             default_context_tokens,
             default_effort,
+            default_fast,
         };
         for effort in &efforts {
             for fast in &fast_modes {
@@ -2021,6 +2040,7 @@ fn model_variant(
         context,
         default_context_tokens,
         default_effort,
+        default_fast,
     } = *labels;
     let VariantSelection { effort, fast } = selection;
     let (effort, effort_name) = effort;
@@ -2045,7 +2065,9 @@ fn model_variant(
             "{display_name} <span style=\"color: var(--cursor-text-tertiary);\">{suffix}</span>"
         )
     };
-    let is_default = preset.tokens() == default_context_tokens && !fast && effort == default_effort;
+    let is_default = preset.tokens() == default_context_tokens
+        && fast == default_fast
+        && effort == default_effort;
     let parameter_values = vec![
         ModelParameterValue {
             id: "context".into(),

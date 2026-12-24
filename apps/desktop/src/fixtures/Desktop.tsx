@@ -8,6 +8,7 @@ import type {
   BackupInspectResult,
   CallStorageInfo,
   CaState,
+  CaTrustInstallOutcome,
   ContextPreset,
   GrokCliSettings,
   HarnessState,
@@ -20,6 +21,7 @@ import type {
   WebToolsState,
 } from "cursor-byok/native";
 import { fontScale, host, OffscreenCanvas, Storage } from "nsh";
+import { setLocale } from "nsh/i18n";
 import { trimCallSearch } from "../screens/CallFormat";
 import { startDesktop } from "../shell/Application";
 import type {
@@ -138,6 +140,8 @@ const savedLimits = new Map<string, ModelLimits>();
 const savedDisplayNames = new Map<string, string>();
 const savedDefaultContexts = new Map<string, string>();
 const savedDefaultEfforts = new Map<string, string>();
+const savedFast = new Map<string, boolean>();
+const savedDefaultFast = new Map<string, boolean>();
 const declaredLimits = new Map<string, string>();
 const limitsReads: { id: string; version: string }[] = [];
 const limitsWrites: { id: string; version: string }[] = [];
@@ -171,7 +175,7 @@ const history: FixtureCall[] = [
     createdMs: recent - 20_000, durationMs: -1, inputTokens: -1, outputTokens: -1, estimatedCostUsd: -1,
   },
 ];
-const defaultCaCommand = 'sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain "/Users/fixture/cursor-byok-ca.crt"';
+const defaultCaCommand = "sudo security add-trusted-cert -d -r trustRoot -k /Library/Keychains/System.keychain '/Users/fixture/cursor-byok-ca.crt'";
 const initialCursor = {
   cursorEnabled: false,
   editorInferenceObserved: false,
@@ -179,10 +183,20 @@ const initialCursor = {
 };
 let cursor = { ...initialCursor };
 let defaultContextWindow = "200k";
-let caState = "ready";
+let caState: string | null = "ready";
 let caInstallCommand: string | null = null;
+let caInstallOutcome: CaTrustInstallOutcome = "trusted";
+let caInstallSlowMs = 0;
 let proxyUrl = "http://127.0.0.1:49152";
 let caInits = 0;
+let fixtureAgentsWindowState: AgentsWindowPatchState = "disabled";
+let agentsWindowPermissionMode: "none" | "macos" | "terminal" = "none";
+let agentsWindowSlowMs = 0;
+let advancedSnapshotSlowMs = 0;
+let agentsWindowRunStaysPending = false;
+let agentsWindowStaleCaBeforeDelay = false;
+let harnessCaOverride: string | null = null;
+let externalAgentsWindowOverride: Partial<HarnessState["agentsWindow"]> | null = null;
 let remoteSshHostsList: RemoteSshHost[] = [];
 let remoteSshListReads = 0;
 let nextRemoteSshListError: string | null = null;
@@ -422,9 +436,11 @@ function effectiveLimits(id: string): ModelLimits {
   const displayName = savedDisplayNames.get(id) ?? "";
   const defaultContext = savedDefaultContexts.get(id) ?? "";
   const defaultEffort = savedDefaultEfforts.get(id) ?? "";
+  const fast = savedFast.get(id) ?? true;
+  const defaultFast = fast && (savedDefaultFast.get(id) ?? false);
   const manual = savedLimits.get(id);
-  if (manual) return { ...manual, displayName, defaultContext, defaultEffort };
-  return { displayName, contextWindowTokens: declaredLimits.get(id) ?? "", maxOutputTokens: "", defaultContext, defaultEffort };
+  if (manual) return { ...manual, displayName, defaultContext, defaultEffort, fast, defaultFast };
+  return { displayName, contextWindowTokens: declaredLimits.get(id) ?? "", maxOutputTokens: "", defaultContext, defaultEffort, fast, defaultFast };
 }
 
 host.on("changeChannel", ({ id, silent }: { id: string; silent?: boolean }) => {
@@ -439,10 +455,47 @@ host.on("cursorAppChanged", (state: string) => {
   listeners.forEach(subscription => subscription.cursorState?.(state));
 });
 
-host.on("setCaState", ({ state, command, silent }: { state: string; command?: string | null; silent?: boolean }) => {
+host.on("setCaState", ({ state, command, silent, harnessCa }: { state: string | null; command?: string | null; silent?: boolean; harnessCa?: string | null }) => {
   caState = state;
+  if (harnessCa !== undefined) harnessCaOverride = harnessCa;
   caInstallCommand = command !== undefined ? command : state === "untrusted" ? defaultCaCommand : null;
   if (!silent) notify();
+});
+
+host.on("setLocale", (locale: string | null) => {
+  setLocale(locale);
+});
+
+host.on("setCaInstallOutcome", ({ outcome, slowMs }: { outcome: CaTrustInstallOutcome; slowMs?: number }) => {
+  caInstallOutcome = outcome;
+  if (slowMs !== undefined) caInstallSlowMs = slowMs;
+});
+
+host.on("setAgentsWindowPermissionMode", ({ mode, slowMs, runStaysPending, staleCaBeforeDelay }: { mode: "none" | "macos" | "terminal"; slowMs?: number; runStaysPending?: boolean; staleCaBeforeDelay?: boolean }) => {
+  agentsWindowPermissionMode = mode;
+  if (slowMs !== undefined) agentsWindowSlowMs = slowMs;
+  if (runStaysPending !== undefined) agentsWindowRunStaysPending = runStaysPending;
+  if (staleCaBeforeDelay !== undefined) agentsWindowStaleCaBeforeDelay = staleCaBeforeDelay;
+});
+
+host.on("setAdvancedSnapshotDelay", ({ slowMs }: { slowMs: number }) => {
+  advancedSnapshotSlowMs = slowMs;
+});
+
+host.on("setAgentsWindowError", ({ target, reason }: { target: "enable" | "run"; reason?: string | null }) => {
+  const key = target === "enable" ? "fixture.advancedAgentsWindowError" : "fixture.advancedAgentsWindowRunError";
+  if (reason) void Storage.setItem(key, reason);
+  else void Storage.removeItem(key);
+});
+
+host.on("setAgentsWindowExternalState", (patch: Partial<HarnessState["agentsWindow"]>) => {
+  externalAgentsWindowOverride = { ...patch };
+  if (patch.state) fixtureAgentsWindowState = patch.state;
+});
+
+host.on("setCaInstallError", (reason?: string | null) => {
+  if (reason) void Storage.setItem("fixture.caInitError", reason);
+  else void Storage.removeItem("fixture.caInitError");
 });
 
 host.on("setRemoteSshHosts", ({ hosts, listError }: { hosts?: RemoteSshHost[]; listError?: string | null }) => {
@@ -522,7 +575,7 @@ function limitTokens(text: string) {
 function currentCursorProxy(): CursorProxyState {
   const active = cursor.cursorEnabled && caState === "ready";
   return {
-    caState,
+    caState: caState as string,
     settingsApplied: active,
     proxyUrl: active ? proxyUrl : null,
     caInstallCommand: caState === "ready" ? null : caInstallCommand,
@@ -535,6 +588,7 @@ function currentCursorProxy(): CursorProxyState {
 interface AdvancedFixtureConfig {
   preferredProxyPort?: number | null;
   agentsWindow?: Partial<HarnessState["agentsWindow"]>;
+  agentsWindowPermissionMode?: "none" | "macos" | "terminal";
   grokCli?: Partial<HarnessState["grokCli"]>;
   models?: Partial<ModelsState>;
   webTools?: Partial<WebToolsState>;
@@ -563,14 +617,18 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
 
   let preferredProxyPort: number | null = config.preferredProxyPort ?? null;
   let agentsWindowState: HarnessState["agentsWindow"] = {
-    state: "disabled",
+    state: fixtureAgentsWindowState,
     targetPaths: ["/Applications/Cursor.app/Contents/Resources/app/out/daemon.cjs"],
     pendingAction: null,
     manualCommand: null,
-    canRunInTerminal: true,
+    canRunInTerminal: false,
     canOpenAppManagement: true,
     ...config.agentsWindow,
   };
+  fixtureAgentsWindowState = agentsWindowState.state;
+  if (config.agentsWindowPermissionMode) {
+    agentsWindowPermissionMode = config.agentsWindowPermissionMode;
+  }
   let grokCliState: HarnessState["grokCli"] = {
     supported: true,
     installed: false,
@@ -643,10 +701,15 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
   };
 
   function currentHarness(): HarnessState {
+    if (externalAgentsWindowOverride) {
+      agentsWindowState = { ...agentsWindowState, ...externalAgentsWindowOverride };
+      externalAgentsWindowOverride = null;
+      fixtureAgentsWindowState = agentsWindowState.state;
+    }
     const active = cursor.cursorEnabled && caState === "ready";
     return {
       platform: "macos",
-      ca: caState as CaState,
+      ca: (harnessCaOverride ?? caState ?? "missing") as CaState,
       integration: cursor.cursorEnabled ? (caState === "ready" ? "enabled" : "degraded") : "disabled",
       settingsApplied: active,
       proxyUrl: active ? proxyUrl : null,
@@ -684,8 +747,12 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
 
   return {
     async snapshot(): Promise<AdvancedSnapshot> {
+      const captured = currentSnapshot();
+      if (advancedSnapshotSlowMs > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, advancedSnapshotSlowMs));
+      }
       await failOnce("advancedSnapshot");
-      return currentSnapshot();
+      return captured;
     },
     async setPreferredPort(port: number | null): Promise<HarnessState> {
       await recordOp(`setPreferredPort:${port ?? "null"}`);
@@ -695,24 +762,68 @@ function createMockAdvancedGateway(config: AdvancedFixtureConfig = {}): Advanced
     },
     async setAgentsWindowEnabled(enabled: boolean): Promise<HarnessState> {
       await recordOp(`setAgentsWindowEnabled:${enabled}`);
+      const capturedCa = caState;
+      if (agentsWindowSlowMs > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, agentsWindowSlowMs));
+      }
       await failOnce("advancedAgentsWindow");
+      const effectiveCa = agentsWindowStaleCaBeforeDelay ? capturedCa : caState;
+      if (enabled && effectiveCa !== "ready") {
+        throw new Error("trust the local CA before enabling Agents Window takeover");
+      }
+      if (enabled && agentsWindowPermissionMode === "macos") {
+        agentsWindowState = {
+          ...agentsWindowState,
+          pendingAction: "apply",
+          manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+          canRunInTerminal: false,
+          canOpenAppManagement: true,
+        };
+        const result = currentHarness();
+        return agentsWindowStaleCaBeforeDelay ? { ...result, ca: capturedCa as CaState } : result;
+      }
+      if (enabled && agentsWindowPermissionMode === "terminal") {
+        agentsWindowState = {
+          ...agentsWindowState,
+          pendingAction: "apply",
+          manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+          canRunInTerminal: true,
+          canOpenAppManagement: false,
+        };
+        const result = currentHarness();
+        return agentsWindowStaleCaBeforeDelay ? { ...result, ca: capturedCa as CaState } : result;
+      }
       agentsWindowState = {
         ...agentsWindowState,
         state: enabled ? "enabled" : "disabled",
         pendingAction: null,
         manualCommand: null,
       };
+      fixtureAgentsWindowState = agentsWindowState.state;
       return currentHarness();
     },
     async runAgentsWindowCommand(): Promise<HarnessState> {
       await recordOp("runAgentsWindowCommand");
+      const capturedCa = caState;
+      if (agentsWindowSlowMs > 0) {
+        await new Promise<void>(resolve => setTimeout(resolve, agentsWindowSlowMs));
+      }
       await failOnce("advancedAgentsWindowRun");
+      const effectiveCa = agentsWindowStaleCaBeforeDelay ? capturedCa : caState;
+      if (agentsWindowState.pendingAction === "apply" && effectiveCa !== "ready") {
+        throw new Error("trust the local CA before enabling Agents Window takeover");
+      }
+      if (agentsWindowRunStaysPending) {
+        const result = currentHarness();
+        return agentsWindowStaleCaBeforeDelay ? { ...result, ca: capturedCa as CaState } : result;
+      }
       agentsWindowState = {
         ...agentsWindowState,
         state: agentsWindowState.pendingAction === "restore" ? "disabled" : "enabled",
         pendingAction: null,
         manualCommand: null,
       };
+      fixtureAgentsWindowState = agentsWindowState.state;
       return currentHarness();
     },
     async openAppManagementSettings(): Promise<void> {
@@ -980,12 +1091,23 @@ const gateway: DesktopGateway = {
     }
     return data;
   },
-  async initializeCa() {
+  async installCaTrust(): Promise<CaTrustInstallOutcome> {
     await Storage.setItem("fixture.caInits", String(++caInits));
+    if (caInstallSlowMs > 0) {
+      await new Promise<void>(resolve => setTimeout(resolve, caInstallSlowMs));
+    }
     await failOnce("caInit");
-    caState = "untrusted";
-    caInstallCommand = defaultCaCommand;
+    if (caInstallOutcome === "trusted") {
+      caState = "ready";
+      caInstallCommand = null;
+    } else {
+      if (caState === "missing" || caState === "invalid") {
+        caState = "untrusted";
+      }
+      caInstallCommand = caState === "untrusted" ? defaultCaCommand : null;
+    }
     notify();
+    return caInstallOutcome;
   },
   async diagnoseTakeover(): Promise<TakeoverDiagnostic> {
     const slowRaw = diagnoseOverride?.slowMs !== undefined
@@ -997,21 +1119,13 @@ const gateway: DesktopGateway = {
     await failOnce("diagnoseTakeover");
     const active = cursor.cursorEnabled && caState === "ready";
     const backendAttached = await Storage.getItem("fixture.diagnoseBackendAttached") !== "no";
-    const configuredAgentsState = await Storage.getItem("fixture.diagnoseAgentsWindowState");
-    const agentsWindowState: AgentsWindowPatchState =
-      configuredAgentsState === "notFound"
-      || configuredAgentsState === "disabled"
-      || configuredAgentsState === "enabled"
-      || configuredAgentsState === "outdated"
-      || configuredAgentsState === "unreadable"
-        ? configuredAgentsState
-        : "disabled";
+    const agentsWindowState: AgentsWindowPatchState = fixtureAgentsWindowState;
     const roundtripOk = active && backendAttached;
     const base: TakeoverDiagnostic = {
       proxyRunning: active,
       proxyUrl: active ? proxyUrl : null,
       settingsApplied: active,
-      caState,
+      caState: caState ?? "missing",
       backendAttached,
       proxyRoundtripOk: roundtripOk,
       proxyRoundtripMs: roundtripOk ? 4 : null,
@@ -1451,6 +1565,12 @@ const gateway: DesktopGateway = {
     const nextDefaultEffort = limits.defaultEffort !== undefined
       ? limits.defaultEffort.trim().toLowerCase()
       : previousDefaultEffort;
+    const previousFast = previous.fast !== false;
+    const nextFast = limits.fast !== undefined ? limits.fast : previousFast;
+    const previousDefaultFast = previousFast && previous.defaultFast === true;
+    const nextDefaultFast = nextFast
+      ? (limits.defaultFast !== undefined ? limits.defaultFast : previousDefaultFast)
+      : false;
     savedLimits.set(id, { contextWindowTokens, maxOutputTokens });
     if (nextDisplayName) savedDisplayNames.set(id, nextDisplayName);
     else savedDisplayNames.delete(id);
@@ -1458,12 +1578,18 @@ const gateway: DesktopGateway = {
     else savedDefaultContexts.delete(id);
     if (nextDefaultEffort) savedDefaultEfforts.set(id, nextDefaultEffort);
     else savedDefaultEfforts.delete(id);
+    if (!nextFast) savedFast.set(id, false);
+    else savedFast.delete(id);
+    if (nextDefaultFast) savedDefaultFast.set(id, true);
+    else savedDefaultFast.delete(id);
     if (
       previousDisplayName !== nextDisplayName
       || previous.contextWindowTokens !== contextWindowTokens
       || previous.maxOutputTokens !== maxOutputTokens
       || previousDefaultContext !== nextDefaultContext
       || previousDefaultEffort !== nextDefaultEffort
+      || previousFast !== nextFast
+      || previousDefaultFast !== nextDefaultFast
     ) {
       advanceRevision(row.channelId);
       notify();
@@ -1475,6 +1601,8 @@ const gateway: DesktopGateway = {
       maxOutputTokens,
       ...(nextDefaultContext ? { defaultContext: nextDefaultContext } : {}),
       ...(nextDefaultEffort ? { defaultEffort: nextDefaultEffort } : {}),
+      ...(nextFast === false ? { fast: false } : {}),
+      ...(nextDefaultFast ? { defaultFast: true } : {}),
     }));
   },
   async setCursorEnabled(enabled: boolean) {
@@ -1643,15 +1771,41 @@ void Promise.all([
   Storage.getItem("fixture.missingKey"), Storage.getItem("fixture.alphaHistory"), Storage.getItem("fixture.metricSamples"),
   Storage.getItem("fixture.metricPartial"), Storage.getItem("fixture.calls"),
   Storage.getItem("fixture.caState"),
+  Storage.getItem("fixture.caInstallOutcome"),
+  Storage.getItem("fixture.diagnoseAgentsWindowState"),
   Storage.getItem("fixture.remoteSshHosts"),
   Storage.getItem("fixture.updater"),
   Storage.getItem("fixture.advanced"),
   Storage.getItem("fixture.readOnlyChannel"),
   Storage.getItem("fixture.emptyChannel"),
-]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialRemoteSshHosts, initialUpdater, initialAdvanced, readOnlyChannel, emptyChannel]) => {
+]).then(([unset, observed, windows, changes, unsupported, appState, empty, failed, historySize, failedLog, missing, prices, unassigned, official, identifiers, orderCatalog, orderChanged, parameters, selectionReason, gitCommits, missingKey, alphaHistory, metricSamples, metricPartial, calls, initialCaState, initialCaInstallOutcome, initialDiagnoseAgentsState, initialRemoteSshHosts, initialUpdater, initialAdvanced, readOnlyChannel, emptyChannel]) => {
   if (initialCaState) {
-    caState = initialCaState;
-    caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
+    if (initialCaState === "__null__") {
+      caState = null;
+      harnessCaOverride = "ready";
+      caInstallCommand = null;
+    } else {
+      caState = initialCaState;
+      caInstallCommand = initialCaState === "untrusted" ? defaultCaCommand : null;
+    }
+  }
+  if (
+    initialCaInstallOutcome === "trusted"
+    || initialCaInstallOutcome === "cancelled"
+    || initialCaInstallOutcome === "unavailable"
+    || initialCaInstallOutcome === "failed"
+  ) {
+    caInstallOutcome = initialCaInstallOutcome;
+  }
+  if (
+    initialDiagnoseAgentsState === "notFound"
+    || initialDiagnoseAgentsState === "disabled"
+    || initialDiagnoseAgentsState === "enabled"
+    || initialDiagnoseAgentsState === "outdated"
+    || initialDiagnoseAgentsState === "overwritten"
+    || initialDiagnoseAgentsState === "unreadable"
+  ) {
+    fixtureAgentsWindowState = initialDiagnoseAgentsState;
   }
   if (initialRemoteSshHosts) remoteSshHostsList = JSON.parse(initialRemoteSshHosts);
   if (metricSamples === "yes" || metricPartial === "yes") prepareMetricSamples(metricPartial === "yes");

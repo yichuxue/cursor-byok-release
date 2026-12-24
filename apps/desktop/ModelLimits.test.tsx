@@ -21,9 +21,9 @@ function localOnly(app: App) {
 }
 
 test("model limits fit the minimum window in every language and exclude unassigned models", async () => {
-  for (const [locale, title, context, output] of [
-    ["zh-CN", "模型设置", "上下文窗口（Token）", "输出上限（Token）"],
-    ["en-US", "Model settings", "Context window (tokens)", "Maximum output (tokens)"],
+  for (const [locale, title, context, output, fast, defaultFast] of [
+    ["zh-CN", "模型设置", "上下文窗口（Token）", "输出上限（Token）", "支持 Fast 模式", "默认 Fast"],
+    ["en-US", "Model settings", "Context window (tokens)", "Maximum output (tokens)", "Fast mode", "Default Fast"],
   ]) {
     const app = await models({ "fixture.unassigned": "yes" }, locale);
     expect(app.shows("models-row-legacy")).toBe(true);
@@ -41,10 +41,12 @@ test("model limits fit the minimum window in every language and exclude unassign
     expect(app.storage()["fixture.priceReads"]).toBeUndefined();
     expect(app.accessibility("limits-context")?.name).toBe(context);
     expect(app.accessibility("limits-output")?.name).toBe(output);
+    expect(app.accessibility("limits-fast")?.name).toBe(fast);
+    expect(app.accessibility("limits-default-fast")?.name).toBe(defaultFast);
     for (const selector of ["model-settings-title", "model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
       expect(app.layout(selector)).toMatchObject({ hidden: false, clipped: false });
     }
-    for (const field of ["display-name", "display-name-hint", "context", "output", "default-context", "default-effort", "hint", "scope", "cancel", "save"]) {
+    for (const field of ["display-name", "display-name-hint", "context", "output", "default-context", "default-effort", "fast", "default-fast", "hint", "scope", "cancel", "save"]) {
       expect(app.layout(`limits-${field}`)).toMatchObject({ hidden: false, clipped: false });
     }
     expect(app.texts().join(" ")).not.toContain("%{");
@@ -170,7 +172,7 @@ test("a cancelled load cannot overwrite a different draft and pending saves bloc
   await app.wait(800);
   expect(draft(app)).toEqual(["", "256"]);
   await app.press("limits-save");
-  for (const field of ["context", "output", "default-context", "default-effort", "cancel", "save"]) expect(app.enabled(`limits-${field}`)).toBe(false);
+  for (const field of ["context", "output", "default-context", "default-effort", "fast", "default-fast", "cancel", "save"]) expect(app.enabled(`limits-${field}`)).toBe(false);
   for (const control of ["model-settings-tab-limits", "model-settings-tab-pricing", "model-settings-close"]) {
     expect(app.enabled(control)).toBe(false);
   }
@@ -327,5 +329,65 @@ test("model default context and effort presets round trip, support custom window
     contextWindowTokens: "128000",
     maxOutputTokens: "",
   });
+  localOnly(app);
+});
+
+test("model default fast preset round trips and resets when fast capability is disabled", async () => {
+  const app = await models();
+  await app.press("models-settings-alpha");
+  expect(app.enabled("limits-fast")).toBe(true);
+  expect(app.accessibility("limits-fast")?.checked).toBe("true");
+  expect(app.enabled("limits-default-fast")).toBe(true);
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("false");
+
+  // Enabling defaultFast saves and reads back.
+  await app.press("limits-default-fast");
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("true");
+  await app.press("limits-save");
+  expect(app.shows("limits-save")).toBe(false);
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+    defaultFast: true,
+  });
+
+  await app.press("models-settings-alpha");
+  expect(app.accessibility("limits-fast")?.checked).toBe("true");
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("true");
+
+  // Disabling fast capability immediately resets and disables defaultFast.
+  await app.press("limits-fast");
+  expect(app.accessibility("limits-fast")?.checked).toBe("false");
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("false");
+  expect(app.enabled("limits-default-fast")).toBe(false);
+  await app.press("limits-save");
+  expect(app.shows("limits-save")).toBe(false);
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+    fast: false,
+  });
+
+  // Readback keeps both disabled; re-enabling fast capability leaves defaultFast off until chosen.
+  await app.press("models-settings-alpha");
+  expect(app.accessibility("limits-fast")?.checked).toBe("false");
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("false");
+  expect(app.enabled("limits-default-fast")).toBe(false);
+  await app.press("limits-fast");
+  expect(app.accessibility("limits-fast")?.checked).toBe("true");
+  expect(app.enabled("limits-default-fast")).toBe(true);
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("false");
+  await app.press("limits-save");
+  expect(JSON.parse(app.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+  });
+
+  await app.press("models-settings-alpha");
+  expect(app.accessibility("limits-fast")?.checked).toBe("true");
+  expect(app.accessibility("limits-default-fast")?.checked).toBe("false");
   localOnly(app);
 });

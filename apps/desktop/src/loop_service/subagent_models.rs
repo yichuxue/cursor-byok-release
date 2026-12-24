@@ -320,6 +320,7 @@ mod tests {
             default_context: None,
             default_effort: None,
             fast: false,
+            default_fast: false,
         }
     }
 

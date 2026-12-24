@@ -1,6 +1,6 @@
 import type { DesktopGateway, ModelLimits } from "../shell/GatewayTypes";
 import { cleanup, computed, effect, Image, resource, type Resource, signal, type Signal, Text, token, View, type InputRef } from "nsh";
-import { Button, Input, Select } from "nsh/base";
+import { Button, Input, Select, Switch } from "nsh/base";
 import { t } from "nsh/i18n";
 import downIcon from "../../assets/mdi/chevron-down.svg";
 import { DEFAULT_TOAST_TIMEOUT, useToast } from "../ui/Toast";
@@ -42,6 +42,9 @@ type LimitsStringField = "displayName" | "contextWindowTokens" | "maxOutputToken
 const buttonClass = "h-8 shrink-0 cursor-pointer items-center justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
 const selectPopupClass = "max-h-64 rounded-lg border border-border bg-card p-1 shadow-md";
 const selectItemClass = "h-7 justify-center rounded-md px-2 text-xs text-foreground focus:bg-muted selected:bg-accent selected:focus:bg-accent selected:text-primary";
+const switchClass = "rounded-full disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary";
+const switchTrackClass = "h-5 w-9 rounded-full bg-muted-foreground p-0.5 checked:bg-action";
+const switchThumbClass = "size-4 rounded-full bg-white checked:translate-x-4";
 
 function parseWindowTokens(raw: string): number | undefined {
   if (!raw || /[^0-9]/.test(raw)) return undefined;
@@ -221,6 +224,23 @@ export function LimitsPanel(props: {
     draft.set({ ...value, [key]: text });
   }
 
+  const fastEnabled = () => current()?.fast !== false;
+  const defaultFastEnabled = () => fastEnabled() && current()?.defaultFast === true;
+
+  function changeFast(enabled: boolean) {
+    const value = current();
+    if (!active || !value || locked()) return;
+    saveError.set(undefined);
+    draft.set({ ...value, fast: enabled, defaultFast: enabled ? defaultFastEnabled() : false });
+  }
+
+  function changeDefaultFast(enabled: boolean) {
+    const value = current();
+    if (!active || !value || locked() || !fastEnabled()) return;
+    saveError.set(undefined);
+    draft.set({ ...value, fast: true, defaultFast: enabled });
+  }
+
   const contextItems = computed(() => contextPresetItems(current()));
   const selectedContextValue = () => current()?.defaultContext?.trim().toLowerCase() || GLOBAL_CONTEXT_SENTINEL;
   const contextLabel = () => contextItems().find(item => item.value === selectedContextValue())?.title ?? t("limits.followGlobal");
@@ -355,6 +375,36 @@ export function LimitsPanel(props: {
                     <Image src={downIcon} class="size-3.5 shrink-0" style={{ tintColor: token("muted-foreground") }} />
                   </View>
                 }
+              />
+            </View>
+          </View>
+          <View class="flex-row gap-2.5">
+            <View class={`h-8 min-w-0 flex-1 flex-row items-center justify-between gap-2 rounded-lg border border-input px-2.5 ${locked() ? "bg-muted" : "bg-background"}`}>
+              <Text class="min-w-0 flex-1 truncate text-xs font-medium text-foreground">{t("limits.fast")}</Text>
+              <Switch
+                testID="limits-fast"
+                checked={fastEnabled()}
+                disabled={locked()}
+                accessibilityLabel={t("limits.fast")}
+                onChange={({ checked }) => changeFast(checked)}
+                hitSlop={5}
+                class={switchClass}
+                trackClass={switchTrackClass}
+                thumbClass={switchThumbClass}
+              />
+            </View>
+            <View class={`h-8 min-w-0 flex-1 flex-row items-center justify-between gap-2 rounded-lg border border-input px-2.5 ${locked() || !fastEnabled() ? "bg-muted" : "bg-background"}`}>
+              <Text class={`min-w-0 flex-1 truncate text-xs font-medium ${fastEnabled() ? "text-foreground" : "text-muted-foreground"}`}>{t("limits.defaultFast")}</Text>
+              <Switch
+                testID="limits-default-fast"
+                checked={defaultFastEnabled()}
+                disabled={locked() || !fastEnabled()}
+                accessibilityLabel={t("limits.defaultFast")}
+                onChange={({ checked }) => changeDefaultFast(checked)}
+                hitSlop={5}
+                class={switchClass}
+                trackClass={switchTrackClass}
+                thumbClass={switchThumbClass}
               />
             </View>
           </View>

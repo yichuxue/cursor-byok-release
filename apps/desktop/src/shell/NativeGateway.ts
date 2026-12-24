@@ -166,6 +166,8 @@ function providerRevision(provider: CustomProviderView): string {
       model.maxOutputTokens ?? null,
       model.defaultContext ?? null,
       model.defaultEffort ?? null,
+      model.fast,
+      model.defaultFast,
       model.price ?? null,
     ]),
   }));
@@ -186,6 +188,8 @@ function providerTestVersion(provider: CustomProviderView): string {
       model.maxOutputTokens ?? null,
       model.defaultContext ?? null,
       model.defaultEffort ?? null,
+      model.fast,
+      model.defaultFast,
       model.price ?? null,
     ]),
   }));
@@ -537,9 +541,15 @@ function buildModelUpdatePayload(
     maxOutputTokens: number | null;
     defaultContext: string | null;
     defaultEffort: string | null;
+    fast: boolean;
+    defaultFast: boolean;
     price: ModelPriceView | null;
   }>,
 ) {
+  const fast = overrides.fast !== undefined ? overrides.fast : model.fast;
+  const defaultFast = fast
+    ? (overrides.defaultFast !== undefined ? overrides.defaultFast : model.defaultFast)
+    : false;
   return {
     id: model.id,
     displayName: overrides.displayName !== undefined ? overrides.displayName : model.displayName,
@@ -551,7 +561,8 @@ function buildModelUpdatePayload(
     efforts: model.efforts ?? null,
     defaultContext: overrides.defaultContext !== undefined ? overrides.defaultContext : (model.defaultContext ?? null),
     defaultEffort: overrides.defaultEffort !== undefined ? overrides.defaultEffort : (model.defaultEffort ?? null),
-    fast: model.fast,
+    fast,
+    defaultFast,
     callIdPolicy: model.callIdPolicy,
     systemPrompt: model.systemPrompt ?? null,
     headers: model.headers,
@@ -1019,9 +1030,12 @@ export function createNativeGateway(): DesktopGateway {
       }
     },
 
-    async initializeCa() {
-      await getHarness().initializeCa();
+    async installCaTrust() {
+      const result = await getHarness().installCaTrust();
+      recordHarnessPollState(result.harness);
+      lastHarnessSignature = harnessSignature(result.harness);
       notifyChange();
+      return result.outcome;
     },
 
     async diagnoseTakeover() {
@@ -1382,6 +1396,8 @@ export function createNativeGateway(): DesktopGateway {
         defaultContext: model.defaultContext ?? "",
         defaultEffort: model.defaultEffort ?? "",
         supportedEfforts: model.efforts ?? null,
+        fast: model.fast,
+        defaultFast: model.fast && model.defaultFast,
       };
     },
 
@@ -1412,12 +1428,19 @@ export function createNativeGateway(): DesktopGateway {
       const defaultEffort = value.defaultEffort !== undefined
         ? (value.defaultEffort.trim() || null)
         : undefined;
+      const fast = value.fast !== undefined ? value.fast : undefined;
+      const effectiveFast = fast ?? model.fast;
+      const defaultFast = effectiveFast
+        ? (value.defaultFast !== undefined ? value.defaultFast : undefined)
+        : false;
       const update = buildModelUpdatePayload(model, {
         ...(displayNameOverride !== undefined ? { displayName: displayNameOverride } : {}),
         contextWindow,
         maxOutputTokens,
         ...(defaultContext !== undefined ? { defaultContext } : {}),
         ...(defaultEffort !== undefined ? { defaultEffort } : {}),
+        ...(fast !== undefined ? { fast } : {}),
+        ...(defaultFast !== undefined ? { defaultFast } : {}),
       });
       await providers.updateModels(providerId, JSON.stringify([update]));
       notifyChange();

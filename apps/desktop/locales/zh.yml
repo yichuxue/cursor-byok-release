@@ -309,6 +309,8 @@ limits:
   output: 输出上限（Token）
   defaultContext: 默认上下文预设
   defaultEffort: 默认思考强度
+  fast: 支持 Fast 模式
+  defaultFast: 默认 Fast
   followGlobal: 跟随全局设置
   modelDefault: 模型默认
   effortOff: 关闭 (Off)
@@ -413,7 +415,7 @@ guide:
   title: 使用教程
   connection: 通过本机 127.0.0.1 HTTPS 代理与受信任的本地根证书接管 Cursor 自定义模型请求，关闭开关时自动还原设置。
   model: 在「%{page}」添加渠道，保存并启用模型。点击模型旁的「测试」或顶栏「批量测试」即可直接检查供应商连接，可能计费。
-  proxy: 前往「%{page}」生成本地根证书并在系统钥匙串或证书库中完成信任，然后打开底栏的「%{toggle}」开关。
+  proxy: 前往「%{page}」一键安装并信任本地根证书，然后打开底栏的「%{toggle}」开关。
   useInCursor: 在 Cursor 中选择模型并核对调用
   history: 在 Cursor 的模型选择器中选用已启用的模型开始对话，在「%{page}」查看每次发送尝试、Token 用量和估算费用。
   close: 关闭
@@ -441,13 +443,21 @@ cursorProxy:
   caUntrusted: 证书未受信任
   caMissing: 未生成证书
   caInvalid: 证书无效
-  initializeCa: 初始化证书
-  missingHint: 生成本地根证书并在系统中信任后，即可开启底栏开关接管 Cursor 请求。
-  invalidHint: 本地根证书已损坏或无效，请重新初始化并在系统中完成信任。
-  untrustedHint: 证书已生成但尚未受系统信任。请在终端运行下方命令完成信任，然后刷新状态。
+  installTrustCa: 一键安装并信任根证书
+  installingCa: 正在授权安装…
+  recheckCa: 重新检测
+  showManualCommand: 手动终端命令
+  hideManualCommand: 收起手动命令
+  caInstallTrusted: 本地根证书已安装并受系统信任，现在可开启底栏开关接管 Cursor。
+  caInstallCancelled: 已取消系统授权。可重新点击一键安装，或在终端运行下方手动命令。
+  caInstallUnavailable: 当前系统不支持自动提权（例如未安装 pkexec），请运行下方手动终端命令完成信任。
+  caInstallFailed: 未能自动完成根证书信任，请检查系统提示后重试，或运行下方手动终端命令。
+  missingHint: 点击一键安装并信任本地根证书，完成后即可开启底栏开关接管 Cursor 请求。
+  invalidHint: 本地根证书已损坏或无效，点击一键安装将重新生成并引导系统完成信任。
+  untrustedHint: 证书已生成但尚未受系统信任。点击一键安装完成信任，或展开下方手动命令在终端执行后重新检测。
   readyOffHint: 本地根证书已受信任。开启底栏开关即可启动本地代理并写入 Cursor 设置。
   readyOnHint: 本地代理运行中，可在 Cursor 模型选择器中直接使用已启用的模型。
-  requireTrust: 请先初始化并信任本地根证书
+  requireTrust: 请先安装并信任本地根证书
   selectCommand: 全选命令
   commandShortcut: "按 %{shortcut} 复制命令"
   proxyUrl: 本地代理
@@ -465,14 +475,28 @@ cursorProxy:
   diagSummaryOkHint: 从根证书到本地推理链路均已就绪，可正常代理 Cursor 请求。
   diagSummaryWarn: 待确认
   diagSummaryWarnHint: 本地代理链路正常，但尚未确认 Cursor 接管流量或配置生效。
+  diagSummaryAgentsOverwritten: Agents 补丁已失效
+  diagSummaryAgentsOverwrittenHint: 核心链路正常，但 Cursor 更新覆盖了 daemon.cjs，请在下方重新启用 Agents 窗口补丁。
+  diagSummaryWarnAndAgentsOverwrittenHint: Cursor 更新覆盖了 daemon.cjs，请在下方重新启用 Agents 窗口补丁；同时仍有待确认的核心链路项。
   diagSummaryFailOne: 发现 1 项异常
   diagSummaryFail: "发现 %{count} 项异常"
   diagSummaryFailHint: 核心链路存在异常，请优先处理标红项。
   diagCheckedAt: "检测于 %{time}"
   diagRecheck: 重新检测
   diagClose: 关闭
-  diagAgentsEnableAction: 前往开启
-  diagAgentsUpdateAction: 前往更新
+  diagAgentsEnableAction: 开启
+  diagAgentsUpdateAction: 更新
+  diagAgentsReenableAction: 前往重新启用
+  diagAgentsEnabling: 开启中…
+  diagAgentsUpdating: 更新中…
+  diagAgentsRetryAction: 重试开启
+  diagAgentsRetryUpdateAction: 重试更新
+  diagAgentsAdvancedAction: 前往高级设置
+  diagAgentsCaRequired: 请先在代理与远程设置中安装并信任本地根证书，再开启 Agents 窗口 Hook。
+  diagAgentsRestartHint: Agents 窗口 Hook 已就绪，请重启 Cursor（及 Agents 窗口）后生效。
+  diagAgentsMacosGuidance: "直接写入 Cursor.app 受 macOS App Management 权限拦截。请先在系统设置中授权本应用后点击「%{action}」，或在已授权终端运行下方命令。"
+  diagAgentsTerminalGuidance: "直接写入受系统权限限制。可点击「在终端运行」提权执行，或手动复制下方命令运行后点击「%{action}」。"
+  diagAgentsEnableFailed: Agents 窗口 Hook 操作失败，请检查权限后重试。
   diagCa: 本地根证书信任
   diagProxy: 本地代理监听
   diagSettings: Cursor 代理设置
@@ -488,7 +512,8 @@ cursorProxy:
   diagTrafficCount: "已收到 %{count} 次"
   diagTrafficEmpty: 尚未收到流量，请重启 Cursor 或重新配置远程 SSH
   diagAgentsHookPending: 未开启（使用官方模型或 Agents 窗口时建议开启）
-  diagAgentsHookOutdated: Hook 版本已过旧（请在模型设置中更新以支持官方模型和 Agents 窗口）
+  diagAgentsHookOutdated: Hook 版本已过旧（可直接原地更新以支持官方模型和 Agents 窗口）
+  diagAgentsHookOverwritten: Cursor 更新覆盖了 daemon.cjs，此前启用的补丁已失效，请前往模型设置重新启用。
 
 remoteSsh:
   title: 远程 SSH 代理
@@ -643,11 +668,16 @@ advanced:
   agentsWindowEnabled: 已启用
   agentsWindowDisabled: 未启用
   agentsWindowOutdated: 需更新
+  agentsWindowOverwritten: 已被更新覆盖
   agentsWindowNotFound: 未检测到
   agentsWindowUnreadable: 无法读取
   agentsWindowUpdate: 更新
+  agentsWindowOverwrittenNotice: 检测到 Cursor 更新覆盖了 daemon.cjs，此前启用的补丁已失效。请手动重新启用，或选择不再启用以关闭提示。
+  agentsWindowReenable: 重新启用
+  agentsWindowDismiss: 不再启用
   agentsWindowPendingApply: 直接写入受系统权限限制，请运行下方命令完成启用。
   agentsWindowPendingRestore: 直接还原受系统权限限制，请运行下方命令完成关闭。
+  agentsWindowRestartHint: Agents 窗口 Hook 已应用，请重启 Cursor（及 Agents 窗口）使改动生效。
   runInTerminal: 在终端运行
   openAppManagement: 打开 App Management
   actionFailed: 操作失败，请检查权限后重试。

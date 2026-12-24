@@ -52,8 +52,9 @@ pub use self::desktop::{AppAppearance, WindowPresence};
 pub use self::fonts::InterfaceFont;
 use self::harness::{
     AgentsWindowAction as HarnessAgentsWindowAction, AgentsWindowState as HarnessAgentsWindowState,
-    AgentsWindowStatus, CaState as HarnessCa, CursorHarness, Error as HarnessError, GrokCliStatus,
-    HarnessPaths, HarnessStatus, IntegrationState as HarnessIntegration,
+    AgentsWindowStatus, CaState as HarnessCa,
+    CaTrustInstallOutcome as HarnessCaTrustInstallOutcome, CursorHarness, Error as HarnessError,
+    GrokCliStatus, HarnessPaths, HarnessStatus, IntegrationState as HarnessIntegration,
     TakeoverDiagnostic as HarnessTakeoverDiagnostic,
 };
 pub use self::harness::{
@@ -751,6 +752,38 @@ impl From<HarnessCa> for CaState {
     }
 }
 
+/// Outcome of an explicit user-triggered CA trust installation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
+pub enum CaTrustInstallOutcome {
+    /// The CA is confirmed trusted in the system store.
+    Trusted,
+    /// The user canceled the OS authorization or trust confirmation prompt.
+    Cancelled,
+    /// Automatic elevation is unavailable on this OS/environment.
+    Unavailable,
+    /// Installation failed or did not result in a trusted CA.
+    Failed,
+}
+
+impl From<HarnessCaTrustInstallOutcome> for CaTrustInstallOutcome {
+    fn from(value: HarnessCaTrustInstallOutcome) -> Self {
+        match value {
+            HarnessCaTrustInstallOutcome::Trusted => Self::Trusted,
+            HarnessCaTrustInstallOutcome::Cancelled => Self::Cancelled,
+            HarnessCaTrustInstallOutcome::Unavailable => Self::Unavailable,
+            HarnessCaTrustInstallOutcome::Failed => Self::Failed,
+        }
+    }
+}
+
+/// Result of `harness.installCaTrust()`, carrying both the classified outcome
+/// and the freshly probed harness state.
+#[derive(Debug, Clone, PartialEq, JsObject)]
+pub struct CaTrustInstallResult {
+    pub outcome: CaTrustInstallOutcome,
+    pub harness: HarnessState,
+}
+
 /// How much of takeover is working right now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PropEnum)]
 pub enum IntegrationState {
@@ -781,6 +814,9 @@ pub enum AgentsWindowPatchState {
     Enabled,
     /// At least one target carries an older block or targets disagree.
     Outdated,
+    /// The user previously enabled Agents Window, but `daemon.cjs` is now clean
+    /// (for example after a Cursor update overwrote it).
+    Overwritten,
     /// At least one target could not be read or inspected.
     Unreadable,
 }
@@ -792,6 +828,7 @@ impl From<HarnessAgentsWindowState> for AgentsWindowPatchState {
             HarnessAgentsWindowState::Disabled => Self::Disabled,
             HarnessAgentsWindowState::Enabled => Self::Enabled,
             HarnessAgentsWindowState::Outdated => Self::Outdated,
+            HarnessAgentsWindowState::Overwritten => Self::Overwritten,
             HarnessAgentsWindowState::Unreadable => Self::Unreadable,
         }
     }
@@ -918,7 +955,8 @@ pub struct HarnessState {
     pub preferred_proxy_port: Option<u16>,
     /// Where this app keeps its own files (`harness.json`, `ca/`, plugins).
     pub data_dir: String,
-    /// The command that trusts the CA; the app cannot run it (it needs sudo).
+    /// Transparent manual terminal command that trusts the CA as fallback when
+    /// one-click OS authorization is unavailable or canceled.
     pub ca_install_command: Option<String>,
     /// Independent Agents Window (`daemon.cjs`) hook state and staged fallback command.
     pub agents_window: AgentsWindowState,
@@ -1069,17 +1107,24 @@ impl Harness {
             .await
     }
 
-    /// Generates the CA when it is missing. Trusting it is the user's step:
-    /// copy `caInstallCommand` into a terminal.
-    pub async fn initialize_ca(this: Instance<Self>) -> Result<HarnessState, HarnessError> {
+    /// Initializes the local CA when missing or invalid, triggers the platform
+    /// trust authorization dialog, and returns the classified outcome together
+    /// with the freshly probed harness state. Only called on an explicit user click.
+    pub async fn install_ca_trust(
+        this: Instance<Self>,
+    ) -> Result<CaTrustInstallResult, HarnessError> {
         let harness = this.with(|harness| Arc::clone(&harness.inner));
         let worker = Arc::clone(&harness);
-        blocking(move || worker.initialize_ca())
+        let outcome = blocking(move || worker.install_ca_trust())
             .await
             .map_err(|error| {
-                HarnessError::Process(format!("CA initialization task failed: {error}"))
+                HarnessError::Process(format!("CA trust installation task failed: {error}"))
             })??;
-        Ok(harness.status().await.into())
+        let status = harness.status().await;
+        Ok(CaTrustInstallResult {
+            outcome: outcome.into(),
+            harness: status.into(),
+        })
     }
 
     /// Remembers the port takeover should bind; `0` lets the OS pick and `null`

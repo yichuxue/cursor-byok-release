@@ -309,6 +309,8 @@ limits:
   output: Maximum output (tokens)
   defaultContext: Default context preset
   defaultEffort: Default reasoning effort
+  fast: Fast mode
+  defaultFast: Default Fast
   followGlobal: Follow global setting
   modelDefault: Model default
   effortOff: "Off"
@@ -413,7 +415,7 @@ guide:
   title: User guide
   connection: Routes custom model requests from Cursor through a local 127.0.0.1 HTTPS proxy with a trusted local CA certificate, and restores Cursor settings when turned off.
   model: In %{page}, add a channel, then save and enable a model. Click Test next to a model or Test all to check the provider connection directly. Tests may incur charges.
-  proxy: In %{page}, initialize the local CA certificate and trust it in your system keychain or trust store, then turn on “%{toggle}” in the status bar.
+  proxy: In %{page}, install and trust the local root CA in one click, then turn on “%{toggle}” in the status bar.
   useInCursor: Pick your model in Cursor and inspect calls
   history: Pick an enabled model in Cursor’s model picker to chat or run Agent tasks, then inspect send attempts, token usage and estimated cost in %{page}.
   close: Close
@@ -441,13 +443,21 @@ cursorProxy:
   caUntrusted: CA untrusted
   caMissing: CA missing
   caInvalid: CA invalid
-  initializeCa: Initialize certificate
-  missingHint: Initialize and trust the local CA certificate to enable Cursor proxy takeover from the status bar.
-  invalidHint: The local CA certificate is invalid. Re-initialize it and trust it in your system.
-  untrustedHint: Certificate generated, but not yet trusted by the system. Run the command below in a terminal, then refresh.
+  installTrustCa: Install & trust root CA
+  installingCa: Installing…
+  recheckCa: Recheck
+  showManualCommand: Manual command
+  hideManualCommand: Hide manual command
+  caInstallTrusted: Local root CA installed and trusted. You can now turn on Cursor takeover in the status bar.
+  caInstallCancelled: System authorization was canceled. Retry one-click install or run the manual command below.
+  caInstallUnavailable: Automatic elevation is unavailable on this system (for example, pkexec is missing). Run the manual command below instead.
+  caInstallFailed: Could not install and trust the root CA automatically. Retry or run the manual command below.
+  missingHint: Install and trust the local root CA in one click, then enable Cursor proxy takeover from the status bar.
+  invalidHint: The local CA certificate is invalid. Use one-click install to regenerate and trust it in your system.
+  untrustedHint: Certificate generated, but not yet trusted by the system. Install and trust it below, or run the manual command in a terminal and recheck.
   readyOffHint: Local CA certificate is trusted. Turn on the status bar switch to start the local proxy and apply Cursor settings.
   readyOnHint: Local proxy is active. Pick your enabled models directly in Cursor’s model picker.
-  requireTrust: Initialize and trust the local CA first.
+  requireTrust: Install and trust the local root CA first.
   selectCommand: Select command
   commandShortcut: "Press %{shortcut} to copy the command"
   proxyUrl: Local proxy
@@ -465,14 +475,28 @@ cursorProxy:
   diagSummaryOkHint: Everything from local CA trust to inference routing is ready.
   diagSummaryWarn: Action needed
   diagSummaryWarnHint: Local proxy is healthy, but live Cursor traffic or settings are still pending.
+  diagSummaryAgentsOverwritten: Agents hook overwritten
+  diagSummaryAgentsOverwrittenHint: Core checks passed, but Cursor’s update overwrote daemon.cjs. Re-enable the Agents window hook below.
+  diagSummaryWarnAndAgentsOverwrittenHint: Cursor’s update overwrote daemon.cjs; re-enable the Agents window hook below. Live Cursor traffic or settings are also still pending.
   diagSummaryFailOne: 1 issue found
   diagSummaryFail: "%{count} issues found"
   diagSummaryFailHint: Fix the highlighted core checks below to restore takeover.
   diagCheckedAt: "Checked at %{time}"
   diagRecheck: Run again
   diagClose: Close
-  diagAgentsEnableAction: Open settings
-  diagAgentsUpdateAction: Go to update
+  diagAgentsEnableAction: Enable
+  diagAgentsUpdateAction: Update
+  diagAgentsReenableAction: Go to re-enable
+  diagAgentsEnabling: Enabling…
+  diagAgentsUpdating: Updating…
+  diagAgentsRetryAction: Retry enable
+  diagAgentsRetryUpdateAction: Retry update
+  diagAgentsAdvancedAction: Advanced settings
+  diagAgentsCaRequired: Install and trust the local root CA in Proxy & SSH settings before enabling the Agents window hook.
+  diagAgentsRestartHint: Agents window hook is ready. Restart Cursor (and any Agents window) for changes to take effect.
+  diagAgentsMacosGuidance: "Direct writes to Cursor.app are blocked by macOS App Management. Grant access in System Settings and click %{action}, or run the command below in an authorized terminal."
+  diagAgentsTerminalGuidance: "Direct write requires elevated permission. Click Run in Terminal, or run the command below manually and click %{action}."
+  diagAgentsEnableFailed: Could not update the Agents window hook. Check permissions and try again.
   diagCa: Local CA trust
   diagProxy: Local proxy listener
   diagSettings: Cursor proxy settings
@@ -488,7 +512,8 @@ cursorProxy:
   diagTrafficCount: "%{count} requests"
   diagTrafficEmpty: No traffic yet — restart Cursor or reconfigure Remote SSH
   diagAgentsHookPending: Not enabled (recommended for official models & Agents window)
-  diagAgentsHookOutdated: Hook is outdated (update in Models settings for official models & Agents window)
+  diagAgentsHookOutdated: Hook is outdated (update in place for official models & Agents window)
+  diagAgentsHookOverwritten: Cursor’s update overwrote daemon.cjs and cleared your previously enabled hook. Re-enable it in Models settings.
 
 remoteSsh:
   title: Remote SSH proxy
@@ -643,11 +668,16 @@ advanced:
   agentsWindowEnabled: Enabled
   agentsWindowDisabled: Disabled
   agentsWindowOutdated: Update needed
+  agentsWindowOverwritten: Overwritten by update
   agentsWindowNotFound: Not found
   agentsWindowUnreadable: Unreadable
   agentsWindowUpdate: Update
+  agentsWindowOverwrittenNotice: Cursor’s update overwrote daemon.cjs and cleared the previously enabled hook. Re-enable it manually, or turn it off if you no longer need it.
+  agentsWindowReenable: Re-enable
+  agentsWindowDismiss: Turn off
   agentsWindowPendingApply: Direct write requires system permission. Run the staged command below to apply.
   agentsWindowPendingRestore: Direct restore requires system permission. Run the staged command below to remove.
+  agentsWindowRestartHint: Agents window hook applied. Restart Cursor (and any Agents window) for changes to take effect.
   runInTerminal: Run in Terminal
   openAppManagement: Open App Management
   actionFailed: Operation failed. Check permissions and try again.

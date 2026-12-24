@@ -1,8 +1,14 @@
 //! Projects client-owned model calls into the provider-independent request.
 
-use std::{collections::HashSet, fmt::Write as _};
+use std::{borrow::Cow, collections::HashSet, fmt::Write as _};
 
-use base64::{Engine, engine::general_purpose::STANDARD};
+use base64::{
+    Engine, alphabet,
+    engine::{
+        DecodePaddingMode,
+        general_purpose::{GeneralPurpose, GeneralPurposeConfig, STANDARD},
+    },
+};
 use serde_json::{Map, Value};
 
 use super::{
@@ -305,7 +311,14 @@ impl Instructions {
                     consumed,
                 });
             }
-            segments.push(joined_text(&parts(message.content.as_ref())?));
+            segments.push(joined_text(&parts(
+                message.content.as_ref(),
+                PartContext {
+                    message_index: consumed,
+                    tool_result_index: None,
+                    source: ContentSource::System,
+                },
+            )?));
         }
         Ok(Self {
             text: segments.join("\n\n"),
@@ -331,7 +344,14 @@ fn project_history(
             history.extend(tool_results(index, &content.parts)?);
             continue;
         }
-        let parts = parts(message.content.as_ref())?;
+        let parts = parts(
+            message.content.as_ref(),
+            PartContext {
+                message_index: index,
+                tool_result_index: None,
+                source: ContentSource::from_role(&role),
+            },
+        )?;
         let content = if role == Role::Assistant {
             assistant_content(message, &parts, target_model_id)
         } else {
@@ -363,11 +383,18 @@ fn tool_results(
     parts: &[pb::InferenceToolResultPart],
 ) -> Result<Vec<ProjectedMessage>> {
     let mut results = Vec::with_capacity(parts.len());
-    for (part_index, part) in parts.iter().enumerate() {
-        let provider_parts = parts_from_wire(&part.experimental_content)?;
+    for (tool_result_index, part) in parts.iter().enumerate() {
+        let provider_parts = parts_from_wire(
+            &part.experimental_content,
+            PartContext {
+                message_index: index,
+                tool_result_index: Some(tool_result_index),
+                source: ContentSource::ToolResult,
+            },
+        )?;
         let content = part.result.as_ref().map_or(Value::Null, prost_json);
         results.push(ProjectedMessage {
-            message_id: format!("cursor:{index}:tool:{part_index}"),
+            message_id: format!("cursor:{index}:tool:{tool_result_index}"),
             role: Role::Tool,
             content: ProjectedContent::ToolResult(ToolResultContent {
                 call_id: part.tool_call_id.clone(),
@@ -578,26 +605,114 @@ pub(crate) fn requested_context_window(
         .transpose()
 }
 
-fn parts(content: Option<&pb::inference_core_message::Content>) -> Result<Vec<ContentPart>> {
+const IMAGE_BASE64_STANDARD: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::STANDARD,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+const IMAGE_BASE64_URL_SAFE: GeneralPurpose = GeneralPurpose::new(
+    &alphabet::URL_SAFE,
+    GeneralPurposeConfig::new().with_decode_padding_mode(DecodePaddingMode::Indifferent),
+);
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ContentSource {
+    User,
+    Assistant,
+    System,
+    ToolResult,
+}
+
+impl ContentSource {
+    const fn from_role(role: &Role) -> Self {
+        match role {
+            Role::User => Self::User,
+            Role::Assistant => Self::Assistant,
+            Role::System => Self::System,
+            Role::Tool => Self::ToolResult,
+        }
+    }
+
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::User => "user",
+            Self::Assistant => "assistant",
+            Self::System => "system",
+            Self::ToolResult => "tool_result",
+        }
+    }
+}
+
+const MAX_MEDIA_TYPE_LEN: usize = 128;
+
+#[derive(Clone, Copy, Debug)]
+struct PartContext {
+    message_index: usize,
+    tool_result_index: Option<usize>,
+    source: ContentSource,
+}
+
+#[derive(Clone, Copy, Debug)]
+struct ImageLocation {
+    message_index: usize,
+    tool_result_index: Option<usize>,
+    part_index: usize,
+    source: ContentSource,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ImageEncoding {
+    DataUrl,
+    RawBase64,
+    Empty,
+}
+
+impl ImageEncoding {
+    const fn as_str(self) -> &'static str {
+        match self {
+            Self::DataUrl => "data_url",
+            Self::RawBase64 => "raw_base64",
+            Self::Empty => "empty",
+        }
+    }
+}
+
+fn parts(
+    content: Option<&pb::inference_core_message::Content>,
+    origin: PartContext,
+) -> Result<Vec<ContentPart>> {
     match content {
         Some(pb::inference_core_message::Content::Text(text)) => {
             Ok(vec![ContentPart::Text { text: text.clone() }])
         }
-        Some(pb::inference_core_message::Content::Parts(parts)) => parts_from_wire(&parts.parts),
+        Some(pb::inference_core_message::Content::Parts(parts)) => {
+            parts_from_wire(&parts.parts, origin)
+        }
         Some(pb::inference_core_message::Content::ToolContent(_)) | None => Ok(Vec::new()),
     }
 }
 
-fn parts_from_wire(parts: &[pb::InferenceContentPart]) -> Result<Vec<ContentPart>> {
+fn parts_from_wire(
+    parts: &[pb::InferenceContentPart],
+    origin: PartContext,
+) -> Result<Vec<ContentPart>> {
     parts
         .iter()
-        .map(|part| match part.part.as_ref() {
+        .enumerate()
+        .map(|(part_index, part)| match part.part.as_ref() {
             Some(pb::inference_content_part::Part::Text(text)) => Ok(ContentPart::Text {
                 text: text.text.clone(),
             }),
             Some(pb::inference_content_part::Part::Image(image)) => {
-                let MediaData { mime_type, data } =
-                    image_data(&image.data, image.mime_type.as_deref())?;
+                let MediaData { mime_type, data } = image_data(
+                    &image.data,
+                    image.mime_type.as_deref(),
+                    ImageLocation {
+                        message_index: origin.message_index,
+                        tool_result_index: origin.tool_result_index,
+                        part_index,
+                        source: origin.source,
+                    },
+                )?;
                 Ok(ContentPart::Image { mime_type, data })
             }
             Some(pb::inference_content_part::Part::File(file)) => {
@@ -619,55 +734,275 @@ struct MediaData {
     data: Vec<u8>,
 }
 
-/// One `data:` URI, or the bare base64 payload with its fallback media type.
-struct MediaUri<'a> {
-    mime_type: &'a str,
-    encoded: &'a str,
+/// Validated, lowercased `type/subtype` media type, or an empty/invalid marker
+/// so untrusted input is never echoed into errors or logs.
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ParsedMime {
+    Valid(String),
+    Empty,
+    Invalid,
 }
 
-/// Splits `data:<mime>;base64,<payload>` or keeps `value` as a bare payload.
-fn split_media_uri<'a>(value: &'a str, fallback_mime: &'a str) -> MediaUri<'a> {
-    match value
-        .strip_prefix("data:")
-        .and_then(|value| value.split_once(','))
-    {
-        Some((metadata, data)) => MediaUri {
-            mime_type: metadata.trim_end_matches(";base64"),
-            encoded: data,
-        },
-        None => MediaUri {
-            mime_type: fallback_mime,
-            encoded: value,
+impl ParsedMime {
+    fn diagnostic_label(&self) -> &str {
+        match self {
+            Self::Valid(mime) => mime.as_str(),
+            Self::Empty => "<empty>",
+            Self::Invalid => "<invalid>",
+        }
+    }
+}
+
+enum MediaPayload<'a> {
+    Base64(&'a str),
+    MalformedDataUrl(&'static str),
+}
+
+/// One `data:` URI, or the bare base64 payload with its fallback media type.
+struct MediaUri<'a> {
+    mime_type: ParsedMime,
+    payload: MediaPayload<'a>,
+    encoding: ImageEncoding,
+}
+
+fn is_media_type_token(segment: &str) -> bool {
+    !segment.is_empty()
+        && segment.bytes().all(|byte| {
+            byte.is_ascii_alphanumeric()
+                || matches!(
+                    byte,
+                    b'!' | b'#' | b'$' | b'&' | b'+' | b'-' | b'.' | b'^' | b'_'
+                )
+        })
+}
+
+fn parse_media_type(value: &str) -> ParsedMime {
+    let head = value.split(';').next().unwrap_or("").trim_ascii();
+    if head.is_empty() {
+        return ParsedMime::Empty;
+    }
+    if head.len() > MAX_MEDIA_TYPE_LEN {
+        return ParsedMime::Invalid;
+    }
+    let Some((kind, subtype)) = head.split_once('/') else {
+        return ParsedMime::Invalid;
+    };
+    if is_media_type_token(kind) && is_media_type_token(subtype) {
+        ParsedMime::Valid(head.to_ascii_lowercase())
+    } else {
+        ParsedMime::Invalid
+    }
+}
+
+fn merge_media_types(primary: ParsedMime, fallback: ParsedMime) -> ParsedMime {
+    match primary {
+        ParsedMime::Valid(_) => primary,
+        ParsedMime::Empty => fallback,
+        ParsedMime::Invalid => match fallback {
+            ParsedMime::Valid(_) => fallback,
+            ParsedMime::Empty | ParsedMime::Invalid => ParsedMime::Invalid,
         },
     }
 }
 
-fn image_data(value: &str, fallback_mime: Option<&str>) -> Result<MediaData> {
-    let MediaUri { mime_type, encoded } =
-        split_media_uri(value, fallback_mime.unwrap_or("image/png"));
-    let data = STANDARD
-        .decode(encoded)
-        .map_err(|error| Error::Protocol(format!("invalid RunInference image: {error}")))?;
+fn strip_data_scheme(value: &str) -> Option<&str> {
+    value
+        .get(..5)
+        .filter(|prefix| prefix.eq_ignore_ascii_case("data:"))
+        .map(|_| &value[5..])
+}
+
+/// Splits `data:[<mime>][;<params>];base64,<payload>` or keeps `value` as a bare
+/// base64 payload. Non-base64 or comma-less `data:` URIs are rejected explicitly.
+fn split_media_uri<'a>(value: &'a str, fallback_mime: &'a str) -> MediaUri<'a> {
+    let fallback = parse_media_type(fallback_mime);
+    let trimmed = value.trim_ascii();
+    if trimmed.is_empty() {
+        return MediaUri {
+            mime_type: fallback,
+            payload: MediaPayload::Base64(""),
+            encoding: ImageEncoding::Empty,
+        };
+    }
+    if let Some(after_scheme) = strip_data_scheme(trimmed) {
+        let Some((metadata, data)) = after_scheme.split_once(',') else {
+            return MediaUri {
+                mime_type: fallback,
+                payload: MediaPayload::MalformedDataUrl(
+                    "malformed data URL: missing ',' separator",
+                ),
+                encoding: ImageEncoding::DataUrl,
+            };
+        };
+        let Some((before_base64, last_param)) = metadata.rsplit_once(';') else {
+            return MediaUri {
+                mime_type: parse_media_type(metadata),
+                payload: MediaPayload::MalformedDataUrl("data URL must use ;base64 encoding"),
+                encoding: ImageEncoding::DataUrl,
+            };
+        };
+        if !last_param.trim_ascii().eq_ignore_ascii_case("base64") {
+            return MediaUri {
+                mime_type: parse_media_type(metadata),
+                payload: MediaPayload::MalformedDataUrl("data URL must use ;base64 encoding"),
+                encoding: ImageEncoding::DataUrl,
+            };
+        }
+        return MediaUri {
+            mime_type: merge_media_types(parse_media_type(before_base64), fallback),
+            payload: MediaPayload::Base64(data),
+            encoding: ImageEncoding::DataUrl,
+        };
+    }
+    MediaUri {
+        mime_type: fallback,
+        payload: MediaPayload::Base64(trimmed),
+        encoding: ImageEncoding::RawBase64,
+    }
+}
+
+fn strip_ascii_whitespace(encoded: &str) -> Cow<'_, [u8]> {
+    let bytes = encoded.as_bytes();
+    if bytes.iter().any(u8::is_ascii_whitespace) {
+        Cow::Owned(
+            bytes
+                .iter()
+                .copied()
+                .filter(|byte| !byte.is_ascii_whitespace())
+                .collect(),
+        )
+    } else {
+        Cow::Borrowed(bytes)
+    }
+}
+
+fn decode_image_base64(encoded: &str) -> std::result::Result<Vec<u8>, String> {
+    let cleaned = strip_ascii_whitespace(encoded);
+    if cleaned.is_empty() {
+        return Err("empty payload".into());
+    }
+    let engine = if cleaned.iter().any(|&byte| byte == b'-' || byte == b'_') {
+        &IMAGE_BASE64_URL_SAFE
+    } else {
+        &IMAGE_BASE64_STANDARD
+    };
+    let data = engine
+        .decode(cleaned.as_ref())
+        .map_err(|error| error.to_string())?;
+    if data.is_empty() {
+        return Err("empty payload".into());
+    }
+    Ok(data)
+}
+
+fn sniff_image_mime(bytes: &[u8]) -> &'static str {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return "image/png";
+    }
+    if bytes.starts_with(&[0xFF, 0xD8, 0xFF]) {
+        return "image/jpeg";
+    }
+    if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        return "image/gif";
+    }
+    if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        return "image/webp";
+    }
+    "image/png"
+}
+
+fn image_decode_error(
+    location: ImageLocation,
+    mime_type: &ParsedMime,
+    encoding: ImageEncoding,
+    data_len: usize,
+    reason: &str,
+) -> Error {
+    let mime_label = mime_type.diagnostic_label();
+    tracing::warn!(
+        message_index = location.message_index,
+        tool_result_index = location.tool_result_index,
+        part_index = location.part_index,
+        source = location.source.as_str(),
+        mime_type = mime_label,
+        encoding = encoding.as_str(),
+        data_len,
+        reason,
+        "failed to decode RunInference image"
+    );
+    let mut details = format!(
+        "source={}, message_index={}",
+        location.source.as_str(),
+        location.message_index
+    );
+    if let Some(tool_result_index) = location.tool_result_index {
+        let _ = write!(details, ", tool_result_index={tool_result_index}");
+    }
+    let _ = write!(
+        details,
+        ", part_index={}, mime_type={mime_label}, encoding={}, data_len={data_len}",
+        location.part_index,
+        encoding.as_str()
+    );
+    Error::Protocol(format!("invalid RunInference image ({details}): {reason}"))
+}
+
+fn image_data(
+    value: &str,
+    fallback_mime: Option<&str>,
+    location: ImageLocation,
+) -> Result<MediaData> {
+    let MediaUri {
+        mime_type,
+        payload,
+        encoding,
+    } = split_media_uri(value, fallback_mime.unwrap_or(""));
+    let encoded = match payload {
+        MediaPayload::Base64(encoded) => encoded,
+        MediaPayload::MalformedDataUrl(reason) => {
+            return Err(image_decode_error(
+                location,
+                &mime_type,
+                encoding,
+                value.len(),
+                reason,
+            ));
+        }
+    };
+    let data = decode_image_base64(encoded).map_err(|reason| {
+        image_decode_error(location, &mime_type, encoding, value.len(), &reason)
+    })?;
+    let resolved_mime = match mime_type {
+        ParsedMime::Valid(mime) => mime,
+        ParsedMime::Empty | ParsedMime::Invalid => sniff_image_mime(&data).to_owned(),
+    };
     Ok(MediaData {
-        mime_type: mime_type.into(),
+        mime_type: resolved_mime,
         data,
     })
 }
 
 fn file_data(value: &str, fallback_mime: &str) -> Result<MediaData> {
-    let MediaUri { mime_type, encoded } = split_media_uri(value, fallback_mime);
-    if mime_type.is_empty() {
+    let MediaUri {
+        mime_type, payload, ..
+    } = split_media_uri(value, fallback_mime);
+    let ParsedMime::Valid(mime_type) = mime_type else {
         return Err(Error::Protocol(
             "RunInference file content requires a media type".into(),
         ));
-    }
+    };
+    let encoded = match payload {
+        MediaPayload::Base64(encoded) => encoded,
+        MediaPayload::MalformedDataUrl(reason) => {
+            return Err(Error::Protocol(format!(
+                "invalid RunInference file: {reason}"
+            )));
+        }
+    };
     let data = STANDARD
         .decode(encoded)
         .map_err(|error| Error::Protocol(format!("invalid RunInference file: {error}")))?;
-    Ok(MediaData {
-        mime_type: mime_type.into(),
-        data,
-    })
+    Ok(MediaData { mime_type, data })
 }
 
 #[cfg(test)]
@@ -1149,6 +1484,7 @@ mod tests {
                 default_context: None,
                 default_effort: None,
                 fast: true,
+                default_fast: false,
             },
             CatalogModel {
                 id: "custom:p/free".into(),
@@ -1163,6 +1499,7 @@ mod tests {
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
             },
         ];
         let run_requested = pb::InferenceRequestedModel {
@@ -1292,6 +1629,7 @@ mod tests {
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
             },
             CatalogModel {
                 id: "custom:p/suggest".into(),
@@ -1306,6 +1644,7 @@ mod tests {
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
             },
         ];
         let overrides = GrokSideCallModels {
@@ -1616,6 +1955,705 @@ mod tests {
             role,
             content: Some(pb::inference_core_message::Content::Text(content.into())),
             ..Default::default()
+        }
+    }
+
+    fn image_part(data: impl Into<String>, mime_type: Option<&str>) -> pb::InferenceContentPart {
+        pb::InferenceContentPart {
+            part: Some(pb::inference_content_part::Part::Image(
+                pb::InferenceImagePart {
+                    data: data.into(),
+                    mime_type: mime_type.map(str::to_owned),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn text_part(content: &str) -> pb::InferenceContentPart {
+        pb::InferenceContentPart {
+            part: Some(pb::inference_content_part::Part::Text(
+                pb::InferenceTextPart {
+                    text: content.into(),
+                    ..Default::default()
+                },
+            )),
+        }
+    }
+
+    fn user_parts_message(parts: Vec<pb::InferenceContentPart>) -> pb::InferenceCoreMessage {
+        pb::InferenceCoreMessage {
+            role: ROLE_USER,
+            content: Some(pb::inference_core_message::Content::Parts(
+                pb::InferenceContentParts { parts },
+            )),
+            ..Default::default()
+        }
+    }
+
+    fn tool_result_message(
+        experimental_content: Vec<pb::InferenceContentPart>,
+    ) -> pb::InferenceCoreMessage {
+        pb::InferenceCoreMessage {
+            role: ROLE_TOOL,
+            content: Some(pb::inference_core_message::Content::ToolContent(
+                pb::InferenceToolResultContent {
+                    parts: vec![pb::InferenceToolResultPart {
+                        tool_call_id: "call-1".into(),
+                        tool_name: "read_image".into(),
+                        result: Some(ProtoValue {
+                            kind: Some(Kind::StringValue("ok".into())),
+                        }),
+                        is_error: false,
+                        experimental_content,
+                        ..Default::default()
+                    }],
+                },
+            )),
+            ..Default::default()
+        }
+    }
+
+    #[derive(Debug, Default)]
+    struct CapturedEvent {
+        level: String,
+        fields: Vec<(String, String)>,
+    }
+
+    impl CapturedEvent {
+        fn field(&self, name: &str) -> Option<&str> {
+            self.fields
+                .iter()
+                .find(|(key, _)| key == name)
+                .map(|(_, value)| value.as_str())
+        }
+
+        fn contains_text(&self, needle: &str) -> bool {
+            self.fields.iter().any(|(_, value)| value.contains(needle))
+        }
+    }
+
+    #[derive(Clone, Default)]
+    struct EventCapture {
+        events: std::sync::Arc<parking_lot::Mutex<Vec<CapturedEvent>>>,
+    }
+
+    impl EventCapture {
+        fn take(&self) -> Vec<CapturedEvent> {
+            std::mem::take(&mut *self.events.lock())
+        }
+    }
+
+    struct FieldCollector {
+        fields: Vec<(String, String)>,
+    }
+
+    impl tracing::field::Visit for FieldCollector {
+        fn record_str(&mut self, field: &tracing::field::Field, value: &str) {
+            self.fields
+                .push((field.name().to_owned(), value.to_owned()));
+        }
+
+        fn record_u64(&mut self, field: &tracing::field::Field, value: u64) {
+            self.fields
+                .push((field.name().to_owned(), value.to_string()));
+        }
+
+        fn record_debug(&mut self, field: &tracing::field::Field, value: &dyn std::fmt::Debug) {
+            self.fields
+                .push((field.name().to_owned(), format!("{value:?}")));
+        }
+    }
+
+    impl tracing::Subscriber for EventCapture {
+        fn enabled(&self, _metadata: &tracing::Metadata<'_>) -> bool {
+            true
+        }
+
+        fn new_span(&self, _span: &tracing::span::Attributes<'_>) -> tracing::span::Id {
+            tracing::span::Id::from_u64(1)
+        }
+
+        fn record(&self, _span: &tracing::span::Id, _values: &tracing::span::Record<'_>) {}
+
+        fn record_follows_from(&self, _span: &tracing::span::Id, _follows: &tracing::span::Id) {}
+
+        fn event(&self, event: &tracing::Event<'_>) {
+            let mut collector = FieldCollector { fields: Vec::new() };
+            event.record(&mut collector);
+            self.events.lock().push(CapturedEvent {
+                level: event.metadata().level().as_str().to_owned(),
+                fields: collector.fields,
+            });
+        }
+
+        fn enter(&self, _span: &tracing::span::Id) {}
+
+        fn exit(&self, _span: &tracing::span::Id) {}
+    }
+
+    #[test]
+    fn user_image_decodes_whitespace_unpadded_and_url_safe_base64() {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD};
+
+        let jpeg_one_pad = b"\xFF\xD8\xFF\xFB\xEF";
+        let jpeg_two_pad = b"\xFF\xD8\xFF\xFE";
+        let std_padded = STANDARD.encode(jpeg_one_pad);
+        let with_whitespace = format!("  {}\r\n\t{}  \n", &std_padded[..4], &std_padded[4..]);
+        let std_unpadded_one = STANDARD_NO_PAD.encode(jpeg_one_pad);
+        let std_unpadded_two = STANDARD_NO_PAD.encode(jpeg_two_pad);
+        let url_padded = URL_SAFE.encode(jpeg_one_pad);
+        let url_unpadded_one = URL_SAFE_NO_PAD.encode(jpeg_one_pad);
+        let url_unpadded_two = URL_SAFE_NO_PAD.encode(jpeg_two_pad);
+        assert!(url_unpadded_one.contains('-') && url_unpadded_one.contains('_'));
+        assert!(url_unpadded_two.contains('_'));
+
+        let input = pb::InferenceStreamRequest {
+            messages: vec![user_parts_message(vec![
+                image_part(with_whitespace, Some("image/jpeg")),
+                image_part(std_unpadded_one, Some("image/jpeg")),
+                image_part(std_unpadded_two, Some("image/jpeg")),
+                image_part(url_padded, Some("image/jpeg")),
+                image_part(url_unpadded_one, Some("image/jpeg")),
+                image_part(url_unpadded_two, Some("image/jpeg")),
+            ])],
+            ..Default::default()
+        };
+
+        let request =
+            project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync).unwrap();
+        assert_eq!(
+            request.history[0].content,
+            ProjectedContent::Parts(vec![
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_one_pad.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_one_pad.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_two_pad.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_one_pad.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_one_pad.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg_two_pad.to_vec(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn user_image_strips_data_url_parameters_and_sniffs_blank_mime_types() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00";
+        let jpeg = b"\xFF\xD8\xFF\xE0\x00";
+        let gif87 = b"GIF87a\x01\x00";
+        let gif89 = b"GIF89a\x01\x00";
+        let webp = b"RIFF\x04\x00\x00\x00WEBP";
+        let unknown = b"opaque-image-bytes";
+
+        let input = pb::InferenceStreamRequest {
+            messages: vec![user_parts_message(vec![
+                image_part(
+                    format!(
+                        "data:image/jpeg;charset=utf-8;base64,{}",
+                        STANDARD.encode(jpeg)
+                    ),
+                    None,
+                ),
+                image_part(
+                    format!(
+                        "data: image/webp ; charset=utf-8 ; base64,{}",
+                        STANDARD.encode(webp)
+                    ),
+                    Some("image/png"),
+                ),
+                image_part(STANDARD.encode(png), Some("")),
+                image_part(STANDARD.encode(jpeg), Some("   \t ")),
+                image_part(format!("data:;base64,{}", STANDARD.encode(gif87)), None),
+                image_part(
+                    format!("data:  ;base64,{}", STANDARD.encode(gif89)),
+                    Some(""),
+                ),
+                image_part(STANDARD.encode(webp), None),
+                image_part(STANDARD.encode(unknown), Some("  ")),
+            ])],
+            ..Default::default()
+        };
+
+        let request =
+            project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync).unwrap();
+        let ProjectedContent::Parts(parts) = &request.history[0].content else {
+            panic!("expected user parts");
+        };
+        let mimes: Vec<&str> = parts
+            .iter()
+            .map(|part| match part {
+                ContentPart::Image { mime_type, .. } => mime_type.as_str(),
+                other => panic!("expected image part, got {other:?}"),
+            })
+            .collect();
+        assert_eq!(
+            mimes,
+            vec![
+                "image/jpeg",
+                "image/webp",
+                "image/png",
+                "image/jpeg",
+                "image/gif",
+                "image/gif",
+                "image/webp",
+                "image/png",
+            ]
+        );
+    }
+
+    #[test]
+    fn tool_result_experimental_content_images_support_lenient_base64_and_mime_normalization() {
+        use base64::engine::general_purpose::{STANDARD_NO_PAD, URL_SAFE_NO_PAD};
+
+        let jpeg = b"\xFF\xD8\xFF\xFB\xEF";
+        let webp = b"RIFF\x04\x00\x00\x00WEBP\xFB\xEF";
+        let gif = b"GIF89a\x01\x00";
+        let unknown = b"raw-tool-image";
+
+        let jpeg_b64 = STANDARD.encode(jpeg);
+        let input = pb::InferenceStreamRequest {
+            messages: vec![tool_result_message(vec![
+                image_part(
+                    format!(
+                        "data:image/jpeg;charset=utf-8;base64,{}\n{}",
+                        &jpeg_b64[..4],
+                        &jpeg_b64[4..]
+                    ),
+                    None,
+                ),
+                image_part(URL_SAFE_NO_PAD.encode(webp), Some("  ")),
+                image_part(format!("data:;base64,{}", STANDARD.encode(gif)), Some("")),
+                image_part(STANDARD_NO_PAD.encode(unknown), None),
+            ])],
+            ..Default::default()
+        };
+
+        let request =
+            project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync).unwrap();
+        let ProjectedContent::ToolResult(tool_result) = &request.history[0].content else {
+            panic!("expected tool result");
+        };
+        assert_eq!(
+            tool_result.provider_parts,
+            vec![
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/webp".into(),
+                    data: webp.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/gif".into(),
+                    data: gif.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: unknown.to_vec(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn invalid_user_images_return_protocol_error_and_warn_without_payload() {
+        let capture = EventCapture::default();
+
+        // Invalid raw base64: message_index = 1 (after leading system message), part_index = 1.
+        let secret_user_payload = "SECRET_USER_PAYLOAD_NOT_VALID!!!";
+        let user_invalid = pb::InferenceStreamRequest {
+            messages: vec![
+                text(ROLE_SYSTEM_MESSAGE, "sys"),
+                user_parts_message(vec![
+                    text_part("check image"),
+                    image_part(secret_user_payload, Some("image/jpeg")),
+                ]),
+            ],
+            ..Default::default()
+        };
+        let err = tracing::subscriber::with_default(capture.clone(), || {
+            project_with_run_model(&user_invalid, "test-model", None, &[], SubagentMode::Sync)
+                .unwrap_err()
+        });
+        let Error::Protocol(message) = err else {
+            panic!("expected protocol error, got {err:?}");
+        };
+        assert!(message.contains("source=user"), "message={message}");
+        assert!(message.contains("message_index=1"), "message={message}");
+        assert!(message.contains("part_index=1"), "message={message}");
+        assert!(
+            message.contains("mime_type=image/jpeg"),
+            "message={message}"
+        );
+        assert!(message.contains("encoding=raw_base64"), "message={message}");
+        assert!(
+            message.contains(&format!("data_len={}", secret_user_payload.len())),
+            "message={message}"
+        );
+        assert!(
+            !message.contains("SECRET_USER_PAYLOAD"),
+            "error must not leak payload: {message}"
+        );
+
+        let events = capture.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, "WARN");
+        assert_eq!(events[0].field("source"), Some("user"));
+        assert_eq!(events[0].field("message_index"), Some("1"));
+        assert_eq!(events[0].field("part_index"), Some("1"));
+        assert_eq!(events[0].field("mime_type"), Some("image/jpeg"));
+        assert_eq!(events[0].field("encoding"), Some("raw_base64"));
+        assert_eq!(
+            events[0].field("data_len"),
+            Some(secret_user_payload.len().to_string().as_str())
+        );
+        assert!(!events[0].contains_text("SECRET_USER_PAYLOAD"));
+
+        // Whitespace-only empty payload.
+        let user_empty = pb::InferenceStreamRequest {
+            messages: vec![user_parts_message(vec![image_part(" \r\n\t ", None)])],
+            ..Default::default()
+        };
+        let err = tracing::subscriber::with_default(capture.clone(), || {
+            project_with_run_model(&user_empty, "test-model", None, &[], SubagentMode::Sync)
+                .unwrap_err()
+        });
+        let Error::Protocol(message) = err else {
+            panic!("expected protocol error for empty image, got {err:?}");
+        };
+        assert!(message.contains("source=user"), "message={message}");
+        assert!(message.contains("encoding=empty"), "message={message}");
+        assert!(message.contains("data_len=5"), "message={message}");
+        let events = capture.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, "WARN");
+        assert_eq!(events[0].field("source"), Some("user"));
+        assert_eq!(events[0].field("encoding"), Some("empty"));
+        assert_eq!(events[0].field("data_len"), Some("5"));
+
+        // Malformed data URL without comma must not leak payload.
+        let no_comma = "data:image/png;base64SECRET_NO_COMMA";
+        let malformed_data_url = pb::InferenceStreamRequest {
+            messages: vec![user_parts_message(vec![image_part(
+                no_comma,
+                Some("image/png"),
+            )])],
+            ..Default::default()
+        };
+        let err = tracing::subscriber::with_default(capture.clone(), || {
+            project_with_run_model(
+                &malformed_data_url,
+                "test-model",
+                None,
+                &[],
+                SubagentMode::Sync,
+            )
+            .unwrap_err()
+        });
+        let Error::Protocol(message) = err else {
+            panic!("expected protocol error for malformed data URL, got {err:?}");
+        };
+        assert!(message.contains("encoding=data_url"), "message={message}");
+        assert!(!message.contains("SECRET_NO_COMMA"), "message={message}");
+        let events = capture.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("encoding"), Some("data_url"));
+        assert!(!events[0].contains_text("SECRET_NO_COMMA"));
+    }
+
+    #[test]
+    fn invalid_tool_result_images_return_protocol_error_and_warn_without_payload() {
+        let capture = EventCapture::default();
+
+        // Tool result experimental_content with invalid data URL payload.
+        let secret_tool_data = "data:image/png;charset=utf-8;base64,SECRET_TOOL_PAYLOAD!!!";
+        let tool_invalid = pb::InferenceStreamRequest {
+            messages: vec![
+                text(ROLE_SYSTEM_MESSAGE, "sys"),
+                text(ROLE_USER, "hi"),
+                tool_result_message(vec![
+                    text_part("caption"),
+                    image_part(secret_tool_data, None),
+                ]),
+            ],
+            ..Default::default()
+        };
+        let err = tracing::subscriber::with_default(capture.clone(), || {
+            project_with_run_model(&tool_invalid, "test-model", None, &[], SubagentMode::Sync)
+                .unwrap_err()
+        });
+        let Error::Protocol(message) = err else {
+            panic!("expected protocol error for tool image, got {err:?}");
+        };
+        assert!(message.contains("source=tool_result"), "message={message}");
+        assert!(message.contains("message_index=2"), "message={message}");
+        assert!(message.contains("part_index=1"), "message={message}");
+        assert!(message.contains("mime_type=image/png"), "message={message}");
+        assert!(message.contains("encoding=data_url"), "message={message}");
+        assert!(
+            message.contains(&format!("data_len={}", secret_tool_data.len())),
+            "message={message}"
+        );
+        assert!(
+            !message.contains("SECRET_TOOL_PAYLOAD"),
+            "error must not leak payload: {message}"
+        );
+
+        let events = capture.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].level, "WARN");
+        assert_eq!(events[0].field("source"), Some("tool_result"));
+        assert_eq!(events[0].field("message_index"), Some("2"));
+        assert_eq!(events[0].field("part_index"), Some("1"));
+        assert_eq!(events[0].field("mime_type"), Some("image/png"));
+        assert_eq!(events[0].field("encoding"), Some("data_url"));
+        assert_eq!(
+            events[0].field("data_len"),
+            Some(secret_tool_data.len().to_string().as_str())
+        );
+        assert!(!events[0].contains_text("SECRET_TOOL_PAYLOAD"));
+    }
+
+    #[test]
+    fn empty_tool_result_data_url_reports_tool_result_and_part_indices() {
+        let capture = EventCapture::default();
+        let empty_data_url = "data:image/webp;base64,  \n ";
+        let tool_empty_data_url = pb::InferenceStreamRequest {
+            messages: vec![pb::InferenceCoreMessage {
+                role: ROLE_TOOL,
+                content: Some(pb::inference_core_message::Content::ToolContent(
+                    pb::InferenceToolResultContent {
+                        parts: vec![
+                            pb::InferenceToolResultPart {
+                                tool_call_id: "call-0".into(),
+                                tool_name: "noop".into(),
+                                result: Some(ProtoValue {
+                                    kind: Some(Kind::StringValue("ok".into())),
+                                }),
+                                ..Default::default()
+                            },
+                            pb::InferenceToolResultPart {
+                                tool_call_id: "call-1".into(),
+                                tool_name: "read_image".into(),
+                                result: Some(ProtoValue {
+                                    kind: Some(Kind::StringValue("ok".into())),
+                                }),
+                                experimental_content: vec![
+                                    text_part("prefix"),
+                                    image_part(empty_data_url, None),
+                                ],
+                                ..Default::default()
+                            },
+                        ],
+                    },
+                )),
+                ..Default::default()
+            }],
+            ..Default::default()
+        };
+        let err = tracing::subscriber::with_default(capture.clone(), || {
+            project_with_run_model(
+                &tool_empty_data_url,
+                "test-model",
+                None,
+                &[],
+                SubagentMode::Sync,
+            )
+            .unwrap_err()
+        });
+        let Error::Protocol(message) = err else {
+            panic!("expected protocol error for empty data URL, got {err:?}");
+        };
+        assert!(message.contains("source=tool_result"), "message={message}");
+        assert!(message.contains("tool_result_index=1"), "message={message}");
+        assert!(message.contains("part_index=1"), "message={message}");
+        assert!(
+            message.contains("mime_type=image/webp"),
+            "message={message}"
+        );
+        assert!(message.contains("encoding=data_url"), "message={message}");
+        assert!(
+            message.contains(&format!("data_len={}", empty_data_url.len())),
+            "message={message}"
+        );
+        let events = capture.take();
+        assert_eq!(events.len(), 1);
+        assert_eq!(events[0].field("source"), Some("tool_result"));
+        assert_eq!(events[0].field("tool_result_index"), Some("1"));
+        assert_eq!(events[0].field("part_index"), Some("1"));
+        assert_eq!(events[0].field("encoding"), Some("data_url"));
+    }
+
+    #[test]
+    fn user_image_normalizes_uppercase_data_url_param_only_and_non_webp_riff() {
+        let png = b"\x89PNG\r\n\x1a\n\x00\x00";
+        let jpeg = b"\xFF\xD8\xFF\xE0\x00";
+        let short_riff = b"RIFF\x04\x00";
+        let wave_riff = b"RIFF\x04\x00\x00\x00WAVE";
+        let unknown = b"param-only-bytes";
+
+        let input = pb::InferenceStreamRequest {
+            messages: vec![user_parts_message(vec![
+                image_part(
+                    format!("DATA:IMAGE/PNG;BASE64,{}", STANDARD.encode(png)),
+                    None,
+                ),
+                image_part(
+                    format!(
+                        "DATA:IMAGE/JPEG;CHARSET=UTF-8;BASE64,{}",
+                        STANDARD.encode(jpeg)
+                    ),
+                    None,
+                ),
+                image_part(
+                    format!("data:charset=utf-8;base64,{}", STANDARD.encode(jpeg)),
+                    None,
+                ),
+                image_part(
+                    format!("data:charset=utf-8;base64,{}", STANDARD.encode(unknown)),
+                    None,
+                ),
+                image_part(STANDARD.encode(short_riff), None),
+                image_part(STANDARD.encode(wave_riff), Some("")),
+            ])],
+            ..Default::default()
+        };
+
+        let request =
+            project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync).unwrap();
+        assert_eq!(
+            request.history[0].content,
+            ProjectedContent::Parts(vec![
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: png.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/jpeg".into(),
+                    data: jpeg.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: unknown.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: short_riff.to_vec(),
+                },
+                ContentPart::Image {
+                    mime_type: "image/png".into(),
+                    data: wave_riff.to_vec(),
+                },
+            ])
+        );
+    }
+
+    #[test]
+    fn rejects_non_base64_and_sensitive_malformed_data_urls_without_leaking() {
+        let capture = EventCapture::default();
+
+        for (raw_data, fallback_mime, expected_mime) in [
+            ("data:image/png,abcd", None, "image/png"),
+            ("data:image/png;charset=utf-8,abcd", None, "image/png"),
+            ("data:base64,iVBORw0KGgo=", None, "<invalid>"),
+            ("data:SENSITIVE_FRAGMENT,bad", None, "<invalid>"),
+            ("data:SENSITIVE_FRAGMENT;base64,bad", None, "<invalid>"),
+            (
+                "not-valid-base64!!!",
+                Some("SENSITIVE_FALLBACK"),
+                "<invalid>",
+            ),
+        ] {
+            let input = pb::InferenceStreamRequest {
+                messages: vec![user_parts_message(vec![image_part(
+                    raw_data,
+                    fallback_mime,
+                )])],
+                ..Default::default()
+            };
+            let err = tracing::subscriber::with_default(capture.clone(), || {
+                project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync)
+                    .unwrap_err()
+            });
+            let Error::Protocol(message) = err else {
+                panic!("expected protocol error for {raw_data:?}, got {err:?}");
+            };
+            assert!(
+                message.contains(&format!("mime_type={expected_mime}")),
+                "raw={raw_data:?} message={message}"
+            );
+            assert!(
+                !message.contains("SENSITIVE_FRAGMENT") && !message.contains("SENSITIVE_FALLBACK"),
+                "error leaked sensitive header: {message}"
+            );
+
+            let events = capture.take();
+            assert_eq!(events.len(), 1, "raw={raw_data:?}");
+            assert_eq!(events[0].level, "WARN");
+            assert_eq!(events[0].field("mime_type"), Some(expected_mime));
+            assert!(!events[0].contains_text("SENSITIVE_FRAGMENT"));
+            assert!(!events[0].contains_text("SENSITIVE_FALLBACK"));
+        }
+    }
+
+    #[test]
+    fn rejects_mixed_alphabet_padding_only_and_non_ascii_whitespace_images() {
+        let capture = EventCapture::default();
+
+        for (label, raw_data) in [
+            ("mixed_alphabet", "+/AB-_CD"),
+            ("padding_only_two", "=="),
+            ("padding_only_four", "===="),
+            ("leading_nbsp", "\u{00A0}iVBORw0KGgo="),
+            ("embedded_nbsp", "iVBO\u{00A0}Rw0KGgo="),
+            (
+                "data_url_ideographic_space",
+                "data:image/png;base64,iVBO\u{3000}Rw0KGgo=",
+            ),
+        ] {
+            let input = pb::InferenceStreamRequest {
+                messages: vec![user_parts_message(vec![image_part(
+                    raw_data,
+                    Some("image/png"),
+                )])],
+                ..Default::default()
+            };
+            let err = tracing::subscriber::with_default(capture.clone(), || {
+                project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync)
+                    .unwrap_err()
+            });
+            let Error::Protocol(message) = err else {
+                panic!("expected protocol error for {label}, got {err:?}");
+            };
+            assert!(
+                message.contains("invalid RunInference image"),
+                "{label}: {message}"
+            );
+            let events = capture.take();
+            assert_eq!(events.len(), 1, "{label}");
+            assert_eq!(events[0].level, "WARN", "{label}");
         }
     }
 }

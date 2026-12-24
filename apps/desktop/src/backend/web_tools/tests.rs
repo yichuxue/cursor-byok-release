@@ -302,6 +302,7 @@ async fn run_web_search_executes_byok_model_with_native_search_and_citations() {
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
                 call_id_policy: CallIdPolicy::default(),
                 system_prompt: None,
                 headers: Vec::new(),

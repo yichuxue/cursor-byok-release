@@ -145,6 +145,10 @@ impl From<super::ModelHeader> for ModelHeaderView {
 
 /// Custom model entry mirrored to TSX.
 #[derive(Debug, Clone, PartialEq, JsObject)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the stored model capability and preset flags directly"
+)]
 pub struct ProviderModelView {
     pub id: String,
     pub display_name: String,
@@ -157,6 +161,7 @@ pub struct ProviderModelView {
     pub default_context: Option<String>,
     pub default_effort: Option<String>,
     pub fast: bool,
+    pub default_fast: bool,
     pub call_id_policy: CallIdPolicy,
     pub system_prompt: Option<String>,
     pub headers: Vec<ModelHeaderView>,
@@ -182,6 +187,7 @@ impl From<ProviderModelSnapshot> for ProviderModelView {
             default_context: value.default_context,
             default_effort: value.default_effort,
             fast: value.fast,
+            default_fast: value.default_fast,
             call_id_policy: value.call_id_policy,
             system_prompt: value.system_prompt,
             headers: value.headers.into_iter().map(Into::into).collect(),

@@ -39,7 +39,7 @@ use crate::storage::{FileLock, LockHolder, LockOutcome, describe_holder};
 use self::{
     account::AccountStore,
     ca::{CaManager, LoadedCa},
-    daemon_patch::CursorDaemonPatcher,
+    daemon_patch::{CursorDaemonPatcher, InspectMode, PatchOutcome, PendingCommandOutcome},
     grok_cli::GrokCliStore,
     proxy::{ProxyRuntime, Routing},
     settings::{ManagedSettings, NoProxyBackup, SettingsStore},
@@ -49,6 +49,7 @@ use self::{
 pub(crate) use self::state::PortChoice;
 
 pub use self::account::request_uses_local_cursor_token;
+pub use self::ca::CaTrustInstallOutcome;
 pub use self::daemon_patch::{AgentsWindowAction, AgentsWindowState, AgentsWindowStatus};
 pub use self::grok_cli::{
     GrokCliSettings, GrokCliStatus, GrokSideCallModels, subscribe_grok_side_call_models,
@@ -462,10 +463,22 @@ impl CursorHarness {
         Ok(cleared)
     }
 
-    /// Generates the CA when missing or invalid. Blocking work: run it from a task.
+    /// Generates the CA when missing or invalid. Test-only helper; production
+    /// callers go through [`Self::install_ca_trust`].
+    #[cfg(test)]
     pub fn initialize_ca(&self) -> Result<()> {
         let _guard = self.ca_initialization.lock();
         self.paths.ca.initialize()
+    }
+
+    /// Generates the CA if missing or invalid, triggers the platform trust
+    /// authorization prompt for `<data_dir>/ca/ca.crt`, and re-checks trust.
+    ///
+    /// Must only be invoked from an explicit user action; never called
+    /// automatically on startup or takeover toggles. Blocking work: run from a task.
+    pub fn install_ca_trust(&self) -> Result<CaTrustInstallOutcome> {
+        let _guard = self.ca_initialization.lock();
+        self.paths.ca.install_trust()
     }
 
     /// Gracefully shuts down an active takeover when the desktop app is exiting:
@@ -598,30 +611,90 @@ impl CursorHarness {
     /// Enabling requires a trusted CA before touching Cursor files. When direct
     /// writes hit OS permission restrictions, a verified helper script is staged
     /// under `<data_dir>/daemon-patch/` and surfaced in `status.agents_window`.
+    /// Contended read-only instances never mutate shared state and reject writes.
     pub async fn set_agents_window(&self, intent: TakeoverIntent) -> Result<HarnessStatus> {
         let _operation = self.operation.lock().await;
-        if intent.is_enabled() && self.ca_state().await != CaState::Ready {
+        if !self.paths.allow_auto_restore {
             return Err(Error::Config(
-                "trust the local CA before enabling Agents Window takeover".into(),
+                "another Cursor BYOK instance owns this data directory; Agents Window settings are read-only in this instance"
+                    .into(),
             ));
         }
-        let paths = Arc::clone(&self.paths);
-        blocking("the Agents Window integration task failed", move || {
-            paths.daemon_patch.set_enabled(intent)
-        })
-        .await?;
+        if intent.is_enabled() {
+            if self.ca_state().await != CaState::Ready {
+                return Err(Error::Config(
+                    "trust the local CA before enabling Agents Window takeover".into(),
+                ));
+            }
+            let paths = Arc::clone(&self.paths);
+            let outcome = blocking("the Agents Window integration task failed", move || {
+                paths.daemon_patch.set_enabled(TakeoverIntent::Enabled)
+            })
+            .await?;
+            if outcome == PatchOutcome::Completed {
+                self.update_intent(|state| state.agents_window_enabled = true)
+                    .await?;
+            }
+        } else {
+            let paths = Arc::clone(&self.paths);
+            let outcome = blocking("the Agents Window integration task failed", move || {
+                paths.daemon_patch.restore_all_defer_cleanup()
+            })
+            .await?;
+            if outcome == PatchOutcome::Completed {
+                if self.intent.read().agents_window_enabled {
+                    self.update_intent(|state| state.agents_window_enabled = false)
+                        .await?;
+                }
+                let paths = Arc::clone(&self.paths);
+                blocking("the Agents Window cleanup task failed", move || {
+                    paths.daemon_patch.finalize_disable();
+                    Ok(())
+                })
+                .await?;
+            }
+        }
         Ok(self.report().await)
     }
 
     /// Launches the staged Agents Window helper script via the platform terminal
     /// or elevation dialog and returns the refreshed harness status.
+    /// Contended read-only instances reject helper launches to uphold the
+    /// single-writer contract over `<data_dir>/daemon-patch/` and `harness.json`.
     pub async fn run_agents_window_command(&self) -> Result<HarnessStatus> {
         let _operation = self.operation.lock().await;
+        if !self.paths.allow_auto_restore {
+            return Err(Error::Config(
+                "another Cursor BYOK instance owns this data directory; Agents Window helper commands cannot run from a read-only instance"
+                    .into(),
+            ));
+        }
+        let ca_state = self.ca_state().await;
         let paths = Arc::clone(&self.paths);
-        blocking("the Agents Window helper launch task failed", move || {
-            paths.daemon_patch.run_pending_command()
+        let outcome = blocking("the Agents Window helper launch task failed", move || {
+            paths.daemon_patch.run_pending_command(ca_state)
         })
         .await?;
+        let completed_action = match outcome {
+            PendingCommandOutcome::AlreadyCompleted(action) => Some(action),
+            PendingCommandOutcome::Launched => {
+                let paths = Arc::clone(&self.paths);
+                blocking("the Agents Window inspection task failed", move || {
+                    Ok(paths
+                        .daemon_patch
+                        .inspect_with_mode(InspectMode::ReadOnly)
+                        .completed_pending)
+                })
+                .await?
+            }
+        };
+        if let Some(action) = completed_action {
+            let desired = matches!(action, AgentsWindowAction::Apply);
+            if self.intent.read().agents_window_enabled != desired {
+                self.update_intent(|intent| intent.agents_window_enabled = desired)
+                    .await?;
+            }
+        }
         Ok(self.report().await)
     }
 
@@ -716,7 +789,10 @@ impl CursorHarness {
     /// to `https://api2.cursor.sh/aiserver.v1.NetworkService/IsConnected`,
     /// real observed Cursor traffic, and the local Agents Window hook.
     pub async fn diagnose(&self) -> TakeoverDiagnostic {
-        let status = self.report().await;
+        let status = {
+            let _operation = self.operation.lock().await;
+            self.report().await
+        };
         let proxy_running = status.proxy_url.is_some();
         let backend_attached = self.routing.has_backend();
         let (proxy_roundtrip_ok, proxy_roundtrip_ms, proxy_roundtrip_error) =
@@ -789,7 +865,9 @@ impl CursorHarness {
             proxy_url,
             preferred_proxy_port: self.intent.read().preferred_port.as_boundary(),
             data_dir: self.paths.data_dir.display().to_string(),
-            ca_install_command: self.paths.ca.install_command(),
+            ca_install_command: matches!(ca, CaState::Untrusted)
+                .then(|| self.paths.ca.install_command())
+                .flatten(),
             agents_window,
             grok_cli,
             observed_requests: traffic.observed_requests,
@@ -1202,25 +1280,117 @@ impl CursorHarness {
     }
 
     async fn agents_window_status(&self) -> AgentsWindowStatus {
+        let allow_reconcile = self.paths.allow_auto_restore;
+        if !allow_reconcile {
+            // Read-only contended instance: sample daemon.cjs + pending/direct-restore
+            // BEFORE reading harness.json so every interleaving with the primary's
+            // writer order (W1 persist harness.json -> W2 delete pending/direct-restore)
+            // never misclassifies an active Restore as Overwritten.
+            let paths = Arc::clone(&self.paths);
+            let (inspection, disk_intent_enabled) =
+                match blocking("the Agents Window inspection task failed", move || {
+                    let inspection = paths.daemon_patch.inspect_with_mode(InspectMode::ReadOnly);
+                    let disk_intent = paths.state.load().agents_window_enabled;
+                    Ok((inspection, disk_intent))
+                })
+                .await
+                {
+                    Ok(result) => result,
+                    Err(error) => {
+                        tracing::warn!(%error, "could not inspect Agents Window daemon hook");
+                        return AgentsWindowStatus {
+                            state: AgentsWindowState::Unreadable,
+                            target_paths: Vec::new(),
+                            pending_action: None,
+                            manual_command: None,
+                            can_run_in_terminal: false,
+                            can_open_app_management: cfg!(target_os = "macos"),
+                        };
+                    }
+                };
+            let mut status = inspection.status;
+            if status.state == AgentsWindowState::Disabled
+                && inspection.completed_pending != Some(AgentsWindowAction::Restore)
+                && disk_intent_enabled
+            {
+                status.state = AgentsWindowState::Overwritten;
+            }
+            return status;
+        }
+
+        // Primary instance:
+        // 1) Observe without consuming pending.json / direct-restore.json.
         let paths = Arc::clone(&self.paths);
-        match blocking("the Agents Window inspection task failed", move || {
-            Ok(paths.daemon_patch.status())
+        let probe = match blocking("the Agents Window inspection task failed", move || {
+            Ok(paths.daemon_patch.inspect_with_mode(InspectMode::ReadOnly))
         })
         .await
         {
-            Ok(status) => status,
+            Ok(inspection) => inspection,
             Err(error) => {
                 tracing::warn!(%error, "could not inspect Agents Window daemon hook");
-                AgentsWindowStatus {
+                return AgentsWindowStatus {
                     state: AgentsWindowState::Unreadable,
                     target_paths: Vec::new(),
                     pending_action: None,
                     manual_command: None,
                     can_run_in_terminal: false,
                     can_open_app_management: cfg!(target_os = "macos"),
-                }
+                };
             }
+        };
+
+        // 2) Persist intent to harness.json BEFORE deleting completion evidence.
+        if probe.completed_pending == Some(AgentsWindowAction::Restore) {
+            if self.intent.read().agents_window_enabled
+                && let Err(error) = self
+                    .update_intent(|intent| intent.agents_window_enabled = false)
+                    .await
+            {
+                tracing::warn!(%error, "could not clear Agents Window intent after staged restore");
+            }
+        } else if (probe.completed_pending == Some(AgentsWindowAction::Apply)
+            || matches!(
+                probe.status.state,
+                AgentsWindowState::Enabled | AgentsWindowState::Outdated
+            ))
+            && probe.status.pending_action != Some(AgentsWindowAction::Restore)
+            && !self.intent.read().agents_window_enabled
+            && let Err(error) = self
+                .update_intent(|intent| intent.agents_window_enabled = true)
+                .await
+        {
+            tracing::warn!(%error, "could not persist observed Agents Window intent");
         }
+
+        // 3) Reconcile disk artifacts, consuming completed pending/direct-restore
+        //    ONLY when the durably persisted intent matches the completed action.
+        let persisted_intent_enabled = self.intent.read().agents_window_enabled;
+        let paths = Arc::clone(&self.paths);
+        let inspection = match blocking("the Agents Window reconcile task failed", move || {
+            Ok(paths
+                .daemon_patch
+                .inspect_with_mode(InspectMode::Reconcile {
+                    persisted_intent_enabled,
+                }))
+        })
+        .await
+        {
+            Ok(inspection) => inspection,
+            Err(error) => {
+                tracing::warn!(%error, "could not reconcile Agents Window daemon hook");
+                probe
+            }
+        };
+
+        let mut status = inspection.status;
+        if status.state == AgentsWindowState::Disabled
+            && inspection.completed_pending != Some(AgentsWindowAction::Restore)
+            && persisted_intent_enabled
+        {
+            status.state = AgentsWindowState::Overwritten;
+        }
+        status
     }
 
     /// Quits a running Cursor so freshly written proxy settings take effect on
@@ -1429,6 +1599,7 @@ mod tests {
             .unwrap();
         *harness.intent.write() = HarnessState {
             enabled: false,
+            agents_window_enabled: false,
             proxy_port: Some(41000),
             preferred_port: PortChoice::Unset,
             saved_no_proxy: Some(backup),
@@ -1478,6 +1649,7 @@ mod tests {
             .state
             .save(&HarnessState {
                 enabled: false,
+                agents_window_enabled: false,
                 proxy_port: Some(41000),
                 preferred_port: PortChoice::Unset,
                 saved_no_proxy: Some(backup),
@@ -1508,6 +1680,7 @@ mod tests {
             .unwrap();
         *harness.intent.write() = HarnessState {
             enabled: false,
+            agents_window_enabled: false,
             proxy_port: Some(41000),
             preferred_port: PortChoice::Unset,
             saved_no_proxy: None,
@@ -1541,6 +1714,7 @@ mod tests {
         let harness = harness(&dir);
         *harness.intent.write() = HarnessState {
             enabled: false,
+            agents_window_enabled: false,
             proxy_port: Some(41000),
             preferred_port: PortChoice::Unset,
             saved_no_proxy: None,
@@ -1624,6 +1798,7 @@ mod tests {
             .state
             .save(&HarnessState {
                 enabled: true,
+                agents_window_enabled: false,
                 proxy_port: Some(41000),
                 preferred_port: PortChoice::Unset,
                 saved_no_proxy: None,
@@ -1647,6 +1822,7 @@ mod tests {
             .state
             .save(&HarnessState {
                 enabled: true,
+                agents_window_enabled: false,
                 proxy_port: Some(41001),
                 preferred_port: PortChoice::Unset,
                 saved_no_proxy: None,
@@ -1711,6 +1887,7 @@ mod tests {
             .unwrap();
         *harness.intent.write() = HarnessState {
             enabled: true,
+            agents_window_enabled: false,
             proxy_port: Some(port),
             preferred_port: PortChoice::Unset,
             saved_no_proxy: None,
@@ -2210,5 +2387,2212 @@ mod tests {
         );
 
         harness.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agents_window_intent_detects_cursor_update_overwrite_and_never_auto_patches() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let make_harness = || {
+            harness_with_options(
+                &dir,
+                dir.path().join("takeover.lock"),
+                AutoRestore::Allowed,
+                vec![daemon.clone()],
+                CaTrust::TrustedForTest,
+            )
+        };
+
+        let harness = make_harness();
+        harness.initialize_ca().unwrap();
+
+        // Initially never enabled -> Disabled.
+        assert_eq!(
+            harness.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert_eq!(
+            harness.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+        assert!(!harness.paths.state.load().agents_window_enabled);
+
+        // 1) Enabling Agents Window persists intent; toggling main takeover,
+        //    shutting down, and reloading do not erase it.
+        let enabled = harness
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(enabled.agents_window.state, AgentsWindowState::Enabled);
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        harness.set_takeover(TakeoverIntent::Enabled).await.unwrap();
+        harness
+            .set_takeover(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert!(harness.paths.state.load().agents_window_enabled);
+        harness.shutdown().await;
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        let reloaded = make_harness();
+        assert!(reloaded.paths.state.load().agents_window_enabled);
+        assert_eq!(
+            reloaded.status().await.agents_window.state,
+            AgentsWindowState::Enabled
+        );
+
+        // 2) Simulate Cursor update overwriting daemon.cjs with a newer clean file.
+        let updated_cursor_daemon = format!("// Cursor 4.0.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &updated_cursor_daemon).unwrap();
+
+        // status(), diagnose(), and enabling main takeover must report Overwritten
+        // and NEVER implicitly modify daemon.cjs.
+        let status_after_update = reloaded.status().await;
+        assert_eq!(
+            status_after_update.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        let diag_after_update = reloaded.diagnose().await;
+        assert_eq!(
+            diag_after_update.agents_window_state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), updated_cursor_daemon);
+
+        let main_on = reloaded
+            .set_takeover(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(main_on.integration, IntegrationState::Enabled);
+        assert_eq!(main_on.agents_window.state, AgentsWindowState::Overwritten);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), updated_cursor_daemon);
+
+        let diag_while_running = reloaded.diagnose().await;
+        assert_eq!(
+            diag_while_running.agents_window_state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), updated_cursor_daemon);
+
+        // 3) Re-enabling explicitly patches the updated daemon.cjs and restores Enabled.
+        let reenabled = reloaded
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(reenabled.agents_window.state, AgentsWindowState::Enabled);
+        assert_eq!(
+            reloaded.diagnose().await.agents_window_state,
+            AgentsWindowState::Enabled
+        );
+        assert_ne!(fs::read_to_string(&daemon).unwrap(), updated_cursor_daemon);
+
+        // 4) Explicitly disabling clears the persisted intent so clean daemon.cjs
+        //    is reported as normal Disabled thereafter.
+        let disabled = reloaded
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(disabled.agents_window.state, AgentsWindowState::Disabled);
+        assert!(!reloaded.paths.state.load().agents_window_enabled);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), updated_cursor_daemon);
+        assert_eq!(
+            reloaded.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+
+        reloaded.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn agents_window_preexisting_patch_syncs_intent_and_dismissing_overwritten_clears_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        // Simulate a user who patched daemon.cjs before `agentsWindowEnabled` existed.
+        let patcher = CursorDaemonPatcher::at(dir.path().to_path_buf(), vec![daemon.clone()]);
+        patcher.set_enabled(TakeoverIntent::Enabled).unwrap();
+        fs::write(
+            dir.path().join("harness.json"),
+            r#"{"enabled": false, "proxyPort": 41000}"#,
+        )
+        .unwrap();
+
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        assert!(!harness.paths.state.load().agents_window_enabled);
+
+        let status = harness.status().await;
+        assert_eq!(status.agents_window.state, AgentsWindowState::Enabled);
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        // Cursor update replaces daemon.cjs -> detected as Overwritten.
+        let clean_update = format!("// Cursor 4.1.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &clean_update).unwrap();
+        assert_eq!(
+            harness.diagnose().await.agents_window_state,
+            AgentsWindowState::Overwritten
+        );
+
+        // Explicitly disabling while Overwritten clears intent without modifying daemon.cjs.
+        let dismissed = harness
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(dismissed.agents_window.state, AgentsWindowState::Disabled);
+        assert!(!harness.paths.state.load().agents_window_enabled);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn agents_window_staged_permission_actions_keep_intent_consistent() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        harness.initialize_ca().unwrap();
+
+        // First-time enable blocked by permissions: stays Disabled (not Overwritten).
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_apply = harness
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_apply.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert_eq!(
+            staged_apply.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+        assert!(!harness.paths.state.load().agents_window_enabled);
+
+        // Running the staged apply script externally then polling status records intent.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let apply_script = dir.path().join("daemon-patch").join("apply.sh");
+        let applied = std::process::Command::new("sh")
+            .arg(&apply_script)
+            .output()
+            .unwrap();
+        assert!(applied.status.success());
+
+        let after_apply = harness.status().await;
+        assert_eq!(after_apply.agents_window.state, AgentsWindowState::Enabled);
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        // Staged disable blocked by permissions keeps intent until restore actually completes.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_restore = harness
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_restore.agents_window.state,
+            AgentsWindowState::Enabled
+        );
+        assert_eq!(
+            staged_restore.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        // Running the staged restore script clears intent so status reports Disabled (not Overwritten).
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let restore_script = dir.path().join("daemon-patch").join("restore.sh");
+        let restored = std::process::Command::new("sh")
+            .arg(&restore_script)
+            .output()
+            .unwrap();
+        assert!(restored.status.success());
+
+        let after_restore = harness.status().await;
+        assert_eq!(
+            after_restore.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert!(!harness.paths.state.load().agents_window_enabled);
+    }
+
+    #[tokio::test]
+    async fn auto_restore_after_crash_preserves_agents_window_intent_without_modifying_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let make_harness = || {
+            harness_with_options(
+                &dir,
+                dir.path().join("takeover.lock"),
+                AutoRestore::Allowed,
+                vec![daemon.clone()],
+                CaTrust::TrustedForTest,
+            )
+        };
+
+        let first = make_harness();
+        first.initialize_ca().unwrap();
+        first.set_preferred_port(Some(0)).await.unwrap();
+        first
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let running = first.set_takeover(TakeoverIntent::Enabled).await.unwrap();
+        assert_eq!(running.integration, IntegrationState::Enabled);
+        assert!(first.paths.state.load().enabled);
+        assert!(first.paths.state.load().agents_window_enabled);
+
+        // Simulate crash/restart without shutdown: stop proxy & release lock while
+        // keeping `enabled = true` and `agents_window_enabled = true` in harness.json.
+        first.proxy.lock().await.stop().await;
+        first.release_takeover_lease().await;
+        drop(first);
+
+        // Cursor updates while app was down, overwriting daemon.cjs with a clean file.
+        let clean_update = format!("// Cursor 4.2.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &clean_update).unwrap();
+
+        // Next launch executes `restore()` inside `status()`.
+        let restarted = make_harness();
+        let restored = restarted.status().await;
+        assert_eq!(restored.integration, IntegrationState::Enabled);
+        assert!(restored.settings_applied);
+        assert!(restored.proxy_port.is_some());
+        assert_eq!(restored.agents_window.state, AgentsWindowState::Overwritten);
+        assert_eq!(
+            restarted.diagnose().await.agents_window_state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+        let persisted = restarted.paths.state.load();
+        assert!(persisted.enabled);
+        assert!(persisted.agents_window_enabled);
+        assert_eq!(persisted.preferred_port, PortChoice::OsAssigned);
+
+        restarted.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn preexisting_outdated_patch_syncs_intent_while_preserving_other_harness_fields() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        let outdated_daemon = format!(
+            "/* >>> cursor-byok daemon-proxy >>> */\n// legacy hook\n/* <<< cursor-byok daemon-proxy <<< */\n{SAMPLE_DAEMON_SCRIPT}"
+        );
+        fs::write(&daemon, &outdated_daemon).unwrap();
+        fs::write(
+            dir.path().join("harness.json"),
+            r#"{"enabled": false, "proxyPort": 41000, "preferredPort": 42000}"#,
+        )
+        .unwrap();
+
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+
+        let status = harness.status().await;
+        assert_eq!(status.agents_window.state, AgentsWindowState::Outdated);
+        let persisted = harness.paths.state.load();
+        assert!(persisted.agents_window_enabled);
+        assert!(!persisted.enabled);
+        assert_eq!(persisted.proxy_port, Some(41000));
+        assert_eq!(
+            persisted.preferred_port,
+            PortChoice::Fixed(std::num::NonZeroU16::new(42000).unwrap())
+        );
+
+        // Subsequent Cursor update replacing daemon.cjs with a clean file reports Overwritten.
+        let clean_update = format!("// Cursor 4.3.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &clean_update).unwrap();
+        assert_eq!(
+            harness.diagnose().await.agents_window_state,
+            AgentsWindowState::Overwritten
+        );
+    }
+
+    #[tokio::test]
+    async fn contended_readonly_instance_never_writes_harness_json_during_status_or_diagnose() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        // Pre-existing patched daemon.cjs while harness.json lacks `agentsWindowEnabled`.
+        let patcher = CursorDaemonPatcher::at(dir.path().to_path_buf(), vec![daemon.clone()]);
+        patcher.set_enabled(TakeoverIntent::Enabled).unwrap();
+        let original_json =
+            "{\n  \"enabled\": true,\n  \"proxyPort\": 41000,\n  \"preferredPort\": 42000\n}\n";
+        let state_path = dir.path().join("harness.json");
+        fs::write(&state_path, original_json).unwrap();
+
+        let contended = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Blocked,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Enabled
+        );
+        assert_eq!(
+            contended.diagnose().await.agents_window_state,
+            AgentsWindowState::Enabled
+        );
+        assert_eq!(fs::read_to_string(&state_path).unwrap(), original_json);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn overwritten_staged_apply_and_run_pending_command_after_manual_completion() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        harness.initialize_ca().unwrap();
+
+        // 1) Enable, then simulate Cursor update overwriting daemon.cjs -> Overwritten.
+        harness
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let clean_update = format!("// Cursor 4.4.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &clean_update).unwrap();
+        assert_eq!(
+            harness.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+
+        // 2) Re-enabling under Overwritten when directory is non-writable stages Apply
+        //    while keeping state Overwritten and preserving intent.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_reenable = harness
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_reenable.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(
+            staged_reenable.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+        assert!(staged_reenable.agents_window.manual_command.is_some());
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        // Run apply.sh manually, then trigger run_agents_window_command(): must succeed
+        // cleanly and report Enabled.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let apply_script = dir.path().join("daemon-patch").join("apply.sh");
+        assert!(
+            std::process::Command::new("sh")
+                .arg(&apply_script)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let after_run_apply = harness.run_agents_window_command().await.unwrap();
+        assert_eq!(
+            after_run_apply.agents_window.state,
+            AgentsWindowState::Enabled
+        );
+        assert_eq!(after_run_apply.agents_window.pending_action, None);
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        // 3) Stage Restore when directory is non-writable, run restore.sh manually, then
+        //    call run_agents_window_command() directly (before any status() poll):
+        //    must clear agents_window_enabled and report Disabled (never Overwritten).
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_restore = harness
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_restore.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(harness.paths.state.load().agents_window_enabled);
+
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let restore_script = dir.path().join("daemon-patch").join("restore.sh");
+        assert!(
+            std::process::Command::new("sh")
+                .arg(&restore_script)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let after_run_restore = harness.run_agents_window_command().await.unwrap();
+        assert_eq!(
+            after_run_restore.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert_eq!(after_run_restore.agents_window.pending_action, None);
+        assert!(!harness.paths.state.load().agents_window_enabled);
+        assert_eq!(
+            harness.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert_eq!(
+            harness.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn ca_install_command_is_only_reported_when_ca_is_untrusted() {
+        let dir = tempfile::tempdir().unwrap();
+        let untrusted = harness(&dir);
+        assert_eq!(untrusted.status().await.ca, CaState::Missing);
+        assert_eq!(
+            untrusted.status().await.ca_install_command,
+            None,
+            "missing CA has no cert file on disk yet"
+        );
+
+        untrusted.initialize_ca().unwrap();
+        let after_init = untrusted.status().await;
+        assert_eq!(after_init.ca, CaState::Untrusted);
+        assert!(
+            after_init.ca_install_command.is_some(),
+            "untrusted valid CA must surface the manual fallback command"
+        );
+
+        std::fs::write(untrusted.paths.ca.cert_path(), "corrupted").unwrap();
+        let invalid = untrusted.status().await;
+        assert_eq!(invalid.ca, CaState::Invalid);
+        assert_eq!(
+            invalid.ca_install_command, None,
+            "invalid CA must not suggest trusting a corrupted cert"
+        );
+
+        let trusted_dir = tempfile::tempdir().unwrap();
+        let ready = harness_with_options(
+            &trusted_dir,
+            trusted_dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            Vec::new(),
+            CaTrust::TrustedForTest,
+        );
+        ready.initialize_ca().unwrap();
+        let ready_status = ready.status().await;
+        assert_eq!(ready_status.ca, CaState::Ready);
+        assert_eq!(
+            ready_status.ca_install_command, None,
+            "trusted CA must not surface an install command"
+        );
+    }
+
+    #[tokio::test]
+    async fn ca_trust_boundary_and_agents_window_overwritten_intent_coexist_safely() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        let clean_update = format!("// Cursor 4.5.0\n{SAMPLE_DAEMON_SCRIPT}");
+        fs::write(&daemon, &clean_update).unwrap();
+        // Simulate persisted user intent (`agentsWindowEnabled: true`) while CA is untrusted
+        // and Cursor update has already overwritten `daemon.cjs`.
+        fs::write(
+            dir.path().join("harness.json"),
+            r#"{"enabled": false, "agentsWindowEnabled": true}"#,
+        )
+        .unwrap();
+
+        let harness = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::System,
+        );
+        harness.initialize_ca().unwrap();
+
+        let status = harness.status().await;
+        assert_eq!(status.ca, CaState::Untrusted);
+        assert!(
+            status.ca_install_command.is_some(),
+            "untrusted CA must surface manual fallback command"
+        );
+        assert_eq!(status.agents_window.state, AgentsWindowState::Overwritten);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+
+        let diag = harness.diagnose().await;
+        assert_eq!(diag.ca_state, CaState::Untrusted);
+        assert_eq!(diag.agents_window_state, AgentsWindowState::Overwritten);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+
+        // Attempting to re-enable while CA is untrusted must be rejected without
+        // touching daemon.cjs or erasing the user's overwritten intent.
+        let err = harness
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap_err();
+        assert!(
+            err.to_string()
+                .to_lowercase()
+                .contains("trust the local ca"),
+            "unexpected error: {err}"
+        );
+        assert!(harness.paths.state.load().agents_window_enabled);
+        assert_eq!(
+            harness.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+
+        // Explicitly dismissing ("Turn off") is allowed even before CA trust and
+        // clears the persisted intent without touching daemon.cjs.
+        let dismissed = harness
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(dismissed.agents_window.state, AgentsWindowState::Disabled);
+        assert!(!harness.paths.state.load().agents_window_enabled);
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), clean_update);
+        assert_eq!(
+            harness.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+    }
+
+    fn snapshot_directory_tree(
+        root: &std::path::Path,
+    ) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut entries = std::collections::BTreeMap::new();
+        if !root.exists() {
+            return entries;
+        }
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(dir) = stack.pop() {
+            for entry in fs::read_dir(&dir).unwrap() {
+                let entry = entry.unwrap();
+                let path = entry.path();
+                if path.is_dir() {
+                    stack.push(path);
+                } else {
+                    let rel = path.strip_prefix(root).unwrap().to_path_buf();
+                    entries.insert(rel, fs::read(&path).unwrap());
+                }
+            }
+        }
+        entries
+    }
+
+    fn harness_with_launcher<F>(
+        dir: &tempfile::TempDir,
+        auto_restore: AutoRestore,
+        daemon_targets: Vec<PathBuf>,
+        ca_trust: CaTrust,
+        launcher: F,
+    ) -> CursorHarness
+    where
+        F: Fn(AgentsWindowAction, &std::path::Path) -> Result<()> + Send + Sync + 'static,
+    {
+        let ca = match ca_trust {
+            CaTrust::System => CaManager::at(dir.path().join("ca")),
+            CaTrust::TrustedForTest => CaManager::at_trusted_for_test(dir.path().join("ca")),
+        };
+        CursorHarness::new(HarnessPaths {
+            settings: SettingsStore::at(dir.path().join("settings.json")),
+            account: AccountStore::at(dir.path().join("state.vscdb")),
+            ca,
+            state: HarnessStateStore::at(dir.path().join("harness.json")),
+            grok_cli: GrokCliStore::at(
+                dir.path().to_path_buf(),
+                Some(dir.path().join(".zshrc")),
+                dir.path().join("grok-config.toml"),
+            ),
+            daemon_patch: CursorDaemonPatcher::at(dir.path().to_path_buf(), daemon_targets)
+                .with_test_launcher(launcher),
+            data_dir: dir.path().to_path_buf(),
+            takeover_lock: dir.path().join("takeover.lock"),
+            allow_auto_restore: matches!(auto_restore, AutoRestore::Allowed),
+            live_cursor_session: false,
+        })
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn contended_readonly_instance_never_mutates_daemon_patch_dir_or_consumes_pending_restore()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let primary = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+
+        // Stage permission-blocked Restore, then execute restore.sh externally while
+        // pending.json still records Restore and harness.json still has agentsWindowEnabled=true.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let restore_script = dir.path().join("daemon-patch").join("restore.sh");
+        assert!(
+            std::process::Command::new("sh")
+                .arg(&restore_script)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+
+        let patch_dir = dir.path().join("daemon-patch");
+        let harness_json = dir.path().join("harness.json");
+        let before_patch_tree = snapshot_directory_tree(&patch_dir);
+        let before_harness_json = fs::read(&harness_json).unwrap();
+        assert!(before_patch_tree.contains_key(std::path::Path::new("pending.json")));
+
+        // Contended read-only instance queries status() and diagnose() repeatedly:
+        // must report Disabled (never Overwritten) and never modify daemon-patch/ or harness.json.
+        let contended = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Blocked,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        for _ in 0..3 {
+            assert_eq!(
+                contended.status().await.agents_window.state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), before_patch_tree);
+            assert_eq!(fs::read(&harness_json).unwrap(), before_harness_json);
+        }
+
+        // Primary instance later inspects: pending.json is still intact so primary clears
+        // agentsWindowEnabled=false and reports Disabled (never Overwritten).
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        assert!(!patch_dir.join("pending.json").exists());
+        assert_eq!(
+            primary.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+    }
+
+    #[tokio::test]
+    async fn contended_readonly_instance_never_writes_metadata_cache_for_applied_daemon() {
+        let dir = tempfile::tempdir().unwrap();
+        let daemon = dir.path().join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let patcher = CursorDaemonPatcher::at(dir.path().to_path_buf(), vec![daemon.clone()]);
+        patcher.set_enabled(TakeoverIntent::Enabled).unwrap();
+        let patch_dir = dir.path().join("daemon-patch");
+        // Remove cached metadata so inspect_target takes the full-file read Applied path.
+        for entry in fs::read_dir(&patch_dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.extension().and_then(|e| e.to_str()) == Some("json") {
+                fs::remove_file(path).unwrap();
+            }
+        }
+        let harness_json = dir.path().join("harness.json");
+        let original_json = b"{\"enabled\": false}\n".to_vec();
+        fs::write(&harness_json, &original_json).unwrap();
+        let before_patch_tree = snapshot_directory_tree(&patch_dir);
+
+        let contended = harness_with_options(
+            &dir,
+            dir.path().join("takeover.lock"),
+            AutoRestore::Blocked,
+            vec![daemon.clone()],
+            CaTrust::TrustedForTest,
+        );
+        for _ in 0..2 {
+            assert_eq!(
+                contended.status().await.agents_window.state,
+                AgentsWindowState::Enabled
+            );
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Enabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), before_patch_tree);
+            assert_eq!(fs::read(&harness_json).unwrap(), original_json);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agents_window_command_rechecks_ca_for_apply_without_blocking_restore_or_completed()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let launched: Arc<parking_lot::Mutex<Vec<AgentsWindowAction>>> =
+            Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let make = |ca_trust: CaTrust| {
+            let log = Arc::clone(&launched);
+            harness_with_launcher(
+                &dir,
+                AutoRestore::Allowed,
+                vec![daemon.clone()],
+                ca_trust,
+                move |action, _script| {
+                    log.lock().push(action);
+                    Ok(())
+                },
+            )
+        };
+
+        let trusted = make(CaTrust::TrustedForTest);
+        trusted.initialize_ca().unwrap();
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = trusted
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+
+        // 1) CA becomes untrusted before launching pending Apply: must reject and NEVER launch.
+        let untrusted = make(CaTrust::System);
+        let err = untrusted.run_agents_window_command().await.unwrap_err();
+        assert!(
+            err.to_string()
+                .to_lowercase()
+                .contains("trust the local ca")
+        );
+        assert!(launched.lock().is_empty());
+        assert_eq!(fs::read_to_string(&daemon).unwrap(), SAMPLE_DAEMON_SCRIPT);
+        assert!(
+            dir.path()
+                .join("daemon-patch")
+                .join("pending.json")
+                .exists()
+        );
+
+        // 2) Trusted CA allows launching pending Apply once through the mock launcher.
+        trusted.run_agents_window_command().await.unwrap();
+        assert_eq!(*launched.lock(), vec![AgentsWindowAction::Apply]);
+        launched.lock().clear();
+
+        // 3) Manually complete apply.sh on disk -> even with untrusted CA, run_agents_window_command
+        //    must NOT block and must NOT launch, syncing intent and returning Enabled.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let apply_script = dir.path().join("daemon-patch").join("apply.sh");
+        assert!(
+            std::process::Command::new("sh")
+                .arg(&apply_script)
+                .output()
+                .unwrap()
+                .status
+                .success()
+        );
+        let already_done = untrusted.run_agents_window_command().await.unwrap();
+        assert_eq!(already_done.agents_window.state, AgentsWindowState::Enabled);
+        assert!(untrusted.paths.state.load().agents_window_enabled);
+        assert!(launched.lock().is_empty());
+
+        // 4) Pending Restore while CA is untrusted must NOT be blocked by CA check.
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_restore = untrusted
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_restore.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        untrusted.run_agents_window_command().await.unwrap();
+        assert_eq!(*launched.lock(), vec![AgentsWindowAction::Restore]);
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[derive(Clone, Copy)]
+    enum MockLauncherMode {
+        Fail,
+        Cancel,
+        NoopNotCompleted,
+        ExecuteScript,
+    }
+
+    #[cfg(unix)]
+    fn harness_with_mock_launcher(
+        dir: &tempfile::TempDir,
+        auto_restore: AutoRestore,
+        daemon: &std::path::Path,
+        app_dir: &std::path::Path,
+        ca_trust: CaTrust,
+        mode: Arc<parking_lot::Mutex<MockLauncherMode>>,
+        calls: Arc<parking_lot::Mutex<Vec<AgentsWindowAction>>>,
+    ) -> CursorHarness {
+        use std::os::unix::fs::PermissionsExt;
+
+        let target_dir = app_dir.to_path_buf();
+        harness_with_launcher(
+            dir,
+            auto_restore,
+            vec![daemon.to_path_buf()],
+            ca_trust,
+            move |action, script| {
+                calls.lock().push(action);
+                match *mode.lock() {
+                    MockLauncherMode::Fail => Err(Error::Process("mock elevation failed".into())),
+                    MockLauncherMode::Cancel => {
+                        Err(Error::Process("mock elevation cancelled by user".into()))
+                    }
+                    MockLauncherMode::NoopNotCompleted => Ok(()),
+                    MockLauncherMode::ExecuteScript => {
+                        fs::set_permissions(&target_dir, fs::Permissions::from_mode(0o755))?;
+                        let out = std::process::Command::new("sh").arg(script).output()?;
+                        if !out.status.success() {
+                            return Err(Error::Process(
+                                String::from_utf8_lossy(&out.stderr).into_owned(),
+                            ));
+                        }
+                        Ok(())
+                    }
+                }
+            },
+        )
+    }
+
+    #[cfg(unix)]
+    fn run_staged_script(app_dir: &std::path::Path, script: &std::path::Path) {
+        use std::os::unix::fs::PermissionsExt;
+
+        fs::set_permissions(app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let out = std::process::Command::new("sh")
+            .arg(script)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "staged script failed: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn contended_readonly_instance_rejects_apply_writes_and_already_completed_with_zero_mutation()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let mode = Arc::new(parking_lot::Mutex::new(MockLauncherMode::NoopNotCompleted));
+        let primary_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let contended_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let primary = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Allowed,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&primary_calls),
+        );
+        primary.initialize_ca().unwrap();
+        let contended = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Blocked,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&contended_calls),
+        );
+
+        let patch_dir = dir.path().join("daemon-patch");
+        let harness_json = dir.path().join("harness.json");
+
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+
+        let before_patch = snapshot_directory_tree(&patch_dir);
+        let before_harness = fs::read(&harness_json).ok();
+        let before_daemon = fs::read(&daemon).unwrap();
+        assert!(
+            contended
+                .set_agents_window(TakeoverIntent::Enabled)
+                .await
+                .is_err()
+        );
+        assert!(
+            contended
+                .set_agents_window(TakeoverIntent::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(contended.run_agents_window_command().await.is_err());
+        assert!(contended_calls.lock().is_empty());
+        assert_eq!(snapshot_directory_tree(&patch_dir), before_patch);
+        assert_eq!(fs::read(&harness_json).ok(), before_harness);
+        assert_eq!(fs::read(&daemon).unwrap(), before_daemon);
+
+        // External apply.sh completes before primary converges: contended still rejects
+        // run_agents_window_command without consuming pending.json, while status/diagnose
+        // observe Enabled with no stale pending_action and zero writes.
+        run_staged_script(&app_dir, &patch_dir.join("apply.sh"));
+        let before_done_patch = snapshot_directory_tree(&patch_dir);
+        let before_done_harness = fs::read(&harness_json).ok();
+        assert!(before_done_patch.contains_key(std::path::Path::new("pending.json")));
+        assert!(contended.run_agents_window_command().await.is_err());
+        assert!(contended_calls.lock().is_empty());
+        for _ in 0..2 {
+            let st = contended.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Enabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(st.agents_window.manual_command, None);
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Enabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), before_done_patch);
+            assert_eq!(fs::read(&harness_json).ok(), before_done_harness);
+        }
+
+        let converged = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(converged.agents_window.state, AgentsWindowState::Enabled);
+        assert_eq!(converged.agents_window.pending_action, None);
+        assert!(primary_calls.lock().is_empty());
+        assert!(!patch_dir.join("pending.json").exists());
+        assert!(primary.paths.state.load().agents_window_enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn contended_readonly_instance_rejects_restore_and_tracks_external_completion_before_and_after_convergence()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let mode = Arc::new(parking_lot::Mutex::new(MockLauncherMode::NoopNotCompleted));
+        let primary_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let contended_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let primary = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Allowed,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&primary_calls),
+        );
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+
+        // Contended instance starts while agentsWindowEnabled=true in harness.json.
+        let contended = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Blocked,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&contended_calls),
+        );
+        let patch_dir = dir.path().join("daemon-patch");
+        let harness_json = dir.path().join("harness.json");
+
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        run_staged_script(&app_dir, &patch_dir.join("restore.sh"));
+
+        let before_patch = snapshot_directory_tree(&patch_dir);
+        let before_harness = fs::read(&harness_json).unwrap();
+        assert!(before_patch.contains_key(std::path::Path::new("pending.json")));
+        assert!(contended.run_agents_window_command().await.is_err());
+        assert!(contended_calls.lock().is_empty());
+        for _ in 0..2 {
+            let st = contended.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Disabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(st.agents_window.manual_command, None);
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), before_patch);
+            assert_eq!(fs::read(&harness_json).unwrap(), before_harness);
+        }
+
+        let converged = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(converged.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(converged.agents_window.pending_action, None);
+        assert!(primary_calls.lock().is_empty());
+        assert!(!patch_dir.join("pending.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+
+        // After primary removes pending.json and writes agentsWindowEnabled=false,
+        // contended must still report Disabled (never false Overwritten) with zero writes.
+        let after_patch = snapshot_directory_tree(&patch_dir);
+        let after_harness = fs::read(&harness_json).unwrap();
+        for _ in 0..2 {
+            let st = contended.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Disabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), after_patch);
+            assert_eq!(fs::read(&harness_json).unwrap(), after_harness);
+        }
+    }
+
+    #[cfg(unix)]
+    struct SharedAgentsFixture {
+        dir: tempfile::TempDir,
+        app_dir: PathBuf,
+        daemon: PathBuf,
+        patch_dir: PathBuf,
+        harness_json: PathBuf,
+        mode: Arc<parking_lot::Mutex<MockLauncherMode>>,
+        primary_calls: Arc<parking_lot::Mutex<Vec<AgentsWindowAction>>>,
+        contended_calls: Arc<parking_lot::Mutex<Vec<AgentsWindowAction>>>,
+    }
+
+    #[cfg(unix)]
+    impl SharedAgentsFixture {
+        fn new() -> Self {
+            let dir = tempfile::tempdir().unwrap();
+            let app_dir = dir.path().join("cursor-app");
+            fs::create_dir_all(&app_dir).unwrap();
+            let daemon = app_dir.join("daemon.cjs");
+            fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+            let patch_dir = dir.path().join("daemon-patch");
+            let harness_json = dir.path().join("harness.json");
+            Self {
+                dir,
+                app_dir,
+                daemon,
+                patch_dir,
+                harness_json,
+                mode: Arc::new(parking_lot::Mutex::new(MockLauncherMode::NoopNotCompleted)),
+                primary_calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+                contended_calls: Arc::new(parking_lot::Mutex::new(Vec::new())),
+            }
+        }
+
+        fn primary(&self, ca_trust: CaTrust) -> CursorHarness {
+            harness_with_mock_launcher(
+                &self.dir,
+                AutoRestore::Allowed,
+                &self.daemon,
+                &self.app_dir,
+                ca_trust,
+                Arc::clone(&self.mode),
+                Arc::clone(&self.primary_calls),
+            )
+        }
+
+        fn contended(&self) -> CursorHarness {
+            harness_with_mock_launcher(
+                &self.dir,
+                AutoRestore::Blocked,
+                &self.daemon,
+                &self.app_dir,
+                CaTrust::TrustedForTest,
+                Arc::clone(&self.mode),
+                Arc::clone(&self.contended_calls),
+            )
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn primary_and_contended_apply_lifecycle_covers_failure_cancel_ca_incomplete_sync_and_overwrite()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        let contended = fx.contended();
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(staged.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+
+        for failing_mode in [MockLauncherMode::Fail, MockLauncherMode::Cancel] {
+            *fx.mode.lock() = failing_mode;
+            assert!(primary.run_agents_window_command().await.is_err());
+            assert!(fx.patch_dir.join("pending.json").exists());
+            assert!(!primary.paths.state.load().agents_window_enabled);
+            assert_eq!(
+                contended.status().await.agents_window.pending_action,
+                Some(AgentsWindowAction::Apply)
+            );
+        }
+
+        fx.primary_calls.lock().clear();
+        let untrusted = fx.primary(CaTrust::System);
+        let before_ca_reject = snapshot_directory_tree(&fx.patch_dir);
+        let ca_err = untrusted.run_agents_window_command().await.unwrap_err();
+        assert!(
+            ca_err
+                .to_string()
+                .to_lowercase()
+                .contains("trust the local ca")
+        );
+        assert!(fx.primary_calls.lock().is_empty());
+        assert_eq!(snapshot_directory_tree(&fx.patch_dir), before_ca_reject);
+
+        *fx.mode.lock() = MockLauncherMode::NoopNotCompleted;
+        let still_pending = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(
+            still_pending.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+        assert!(!primary.paths.state.load().agents_window_enabled);
+
+        *fx.mode.lock() = MockLauncherMode::ExecuteScript;
+        let applied = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(applied.agents_window.state, AgentsWindowState::Enabled);
+        assert_eq!(applied.agents_window.pending_action, None);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(primary.paths.state.load().agents_window_enabled);
+
+        // Real Cursor update overwrites daemon.cjs: contended (created before enable) must detect Overwritten.
+        fs::write(
+            &fx.daemon,
+            format!("// Cursor 5.0.0\n{SAMPLE_DAEMON_SCRIPT}"),
+        )
+        .unwrap();
+        let snap_before = snapshot_directory_tree(&fx.patch_dir);
+        let harness_before = fs::read(&fx.harness_json).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                contended.status().await.agents_window.state,
+                AgentsWindowState::Overwritten
+            );
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Overwritten
+            );
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), snap_before);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), harness_before);
+        }
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        assert!(fx.contended_calls.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn primary_and_contended_restore_lifecycle_covers_failure_cancel_untrusted_ca_and_post_convergence_reads()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let app_dir = dir.path().join("cursor-app");
+        fs::create_dir_all(&app_dir).unwrap();
+        let daemon = app_dir.join("daemon.cjs");
+        fs::write(&daemon, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let mode = Arc::new(parking_lot::Mutex::new(MockLauncherMode::NoopNotCompleted));
+        let primary_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let contended_calls = Arc::new(parking_lot::Mutex::new(Vec::new()));
+        let primary = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Allowed,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&primary_calls),
+        );
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+
+        let contended = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Blocked,
+            &daemon,
+            &app_dir,
+            CaTrust::TrustedForTest,
+            Arc::clone(&mode),
+            Arc::clone(&contended_calls),
+        );
+        let patch_dir = dir.path().join("daemon-patch");
+        let harness_json = dir.path().join("harness.json");
+
+        fs::set_permissions(&app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(primary.paths.state.load().agents_window_enabled);
+
+        for failing_mode in [MockLauncherMode::Fail, MockLauncherMode::Cancel] {
+            *mode.lock() = failing_mode;
+            assert!(primary.run_agents_window_command().await.is_err());
+            assert!(patch_dir.join("pending.json").exists());
+            assert!(primary.paths.state.load().agents_window_enabled);
+        }
+
+        *mode.lock() = MockLauncherMode::NoopNotCompleted;
+        let still_pending = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(
+            still_pending.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(primary.paths.state.load().agents_window_enabled);
+
+        // Restore succeeds synchronously even while CA is untrusted.
+        *mode.lock() = MockLauncherMode::ExecuteScript;
+        let untrusted = harness_with_mock_launcher(
+            &dir,
+            AutoRestore::Allowed,
+            &daemon,
+            &app_dir,
+            CaTrust::System,
+            Arc::clone(&mode),
+            Arc::clone(&primary_calls),
+        );
+        let restored = untrusted.run_agents_window_command().await.unwrap();
+        assert_eq!(restored.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(restored.agents_window.pending_action, None);
+        assert!(!patch_dir.join("pending.json").exists());
+        assert!(!untrusted.paths.state.load().agents_window_enabled);
+
+        let snap_after = snapshot_directory_tree(&patch_dir);
+        let harness_after = fs::read(&harness_json).unwrap();
+        for _ in 0..3 {
+            let st = contended.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Disabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&patch_dir), snap_after);
+            assert_eq!(fs::read(&harness_json).unwrap(), harness_after);
+        }
+        assert!(contended_calls.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    fn fail_on_intent_write(target: TakeoverIntent) -> impl Fn(&HarnessState) -> Result<()> {
+        move |state: &HarnessState| {
+            if state.agents_window_enabled == target.is_enabled() {
+                return Err(Error::Io(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "injected harness.json write failure",
+                )));
+            }
+            Ok(())
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_status_and_diagnose_write_failure_preserves_evidence_and_recovers() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        run_staged_script(&fx.app_dir, &fx.patch_dir.join("restore.sh"));
+
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert_eq!(
+            primary.diagnose().await.agents_window_state,
+            AgentsWindowState::Disabled
+        );
+        assert!(primary.intent.read().agents_window_enabled);
+        assert!(primary.paths.state.load().agents_window_enabled);
+        assert!(fx.patch_dir.join("pending.json").exists());
+
+        let before_patch = snapshot_directory_tree(&fx.patch_dir);
+        let before_harness = fs::read(&fx.harness_json).unwrap();
+        let fresh_contended = fx.contended();
+        for reader in [&contended, &fresh_contended] {
+            assert_eq!(
+                reader.status().await.agents_window.state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(
+                reader.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), before_patch);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), before_harness);
+        }
+
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert!(!primary.intent.read().agents_window_enabled);
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn restore_status_midpoint_interleaving_never_exposes_false_overwritten_to_readonly() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        run_staged_script(&fx.app_dir, &fx.patch_dir.join("restore.sh"));
+
+        let mid_daemon = fx.daemon.clone();
+        let mid_dir = fx.dir.path().to_path_buf();
+        let mid_state = fx.harness_json.clone();
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&checked);
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(move |state: &HarnessState| {
+                if !state.agents_window_enabled {
+                    assert!(mid_dir.join("daemon-patch").join("pending.json").exists());
+                    let ro = CursorDaemonPatcher::at(mid_dir.clone(), vec![mid_daemon.clone()]);
+                    let obs = ro.inspect_with_mode(InspectMode::ReadOnly);
+                    let disk_intent = HarnessStateStore::at(mid_state.clone())
+                        .load()
+                        .agents_window_enabled;
+                    assert!(disk_intent);
+                    assert_eq!(obs.status.state, AgentsWindowState::Disabled);
+                    assert_eq!(obs.completed_pending, Some(AgentsWindowAction::Restore));
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }));
+
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert!(!fx.patch_dir.join("pending.json").exists());
+
+        let final_patch = snapshot_directory_tree(&fx.patch_dir);
+        let final_harness = fs::read(&fx.harness_json).unwrap();
+        for _ in 0..2 {
+            assert_eq!(
+                contended.status().await.agents_window.state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(
+                contended.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), final_patch);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), final_harness);
+        }
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agents_window_command_restore_write_failure_does_not_swallow_or_reelevate() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        // A: AlreadyCompleted(Restore) write failure -> Err, pending kept, retry without launch.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        run_staged_script(&fx.app_dir, &fx.patch_dir.join("restore.sh"));
+
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        fx.primary_calls.lock().clear();
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(fx.patch_dir.join("pending.json").exists());
+        assert!(primary.intent.read().agents_window_enabled);
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let recovered = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(recovered.agents_window.state, AgentsWindowState::Disabled);
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+
+        // B: Synchronous Launched(Restore) write failure -> Err, pending kept, retry without re-elevation.
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        *fx.mode.lock() = MockLauncherMode::ExecuteScript;
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+
+        fx.primary_calls.lock().clear();
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert_eq!(*fx.primary_calls.lock(), vec![AgentsWindowAction::Restore]);
+        assert!(fx.patch_dir.join("pending.json").exists());
+        assert!(primary.intent.read().agents_window_enabled);
+        assert_eq!(
+            fx.contended().status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let retried = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(retried.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(*fx.primary_calls.lock(), vec![AgentsWindowAction::Restore]);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn run_agents_window_command_apply_write_failure_retries_without_reelevation() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        *fx.mode.lock() = MockLauncherMode::ExecuteScript;
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Enabled)));
+        fx.primary_calls.lock().clear();
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert_eq!(*fx.primary_calls.lock(), vec![AgentsWindowAction::Apply]);
+        assert!(fx.patch_dir.join("pending.json").exists());
+        assert!(!primary.intent.read().agents_window_enabled);
+
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let retried = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(retried.agents_window.state, AgentsWindowState::Enabled);
+        assert_eq!(*fx.primary_calls.lock(), vec![AgentsWindowAction::Apply]);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(primary.paths.state.load().agents_window_enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_restore_midpoint_and_write_failure_preserve_disabled_state_and_recover() {
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        assert!(
+            primary
+                .set_agents_window(TakeoverIntent::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(primary.intent.read().agents_window_enabled);
+        assert!(primary.paths.state.load().agents_window_enabled);
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+
+        let before_patch = snapshot_directory_tree(&fx.patch_dir);
+        let before_harness = fs::read(&fx.harness_json).unwrap();
+        let fresh_contended = fx.contended();
+        for reader in [&contended, &fresh_contended] {
+            let st = reader.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Disabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(st.agents_window.manual_command, None);
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), before_patch);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), before_harness);
+        }
+
+        let mid_dir = fx.dir.path().to_path_buf();
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&checked);
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(move |state: &HarnessState| {
+                if !state.agents_window_enabled {
+                    assert!(
+                        mid_dir
+                            .join("daemon-patch")
+                            .join("direct-restore.json")
+                            .exists()
+                    );
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }));
+
+        let retried = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(retried.agents_window.state, AgentsWindowState::Disabled);
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn interrupted_direct_restore_followed_by_cursor_update_and_overwritten_dismiss_failure()
+    {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        // 1) Killer counterexample: direct-restore.json written before stripping daemon.cjs,
+        //    interrupted before strip, then Cursor updates daemon.cjs to a new clean file ->
+        //    SHA-256 mismatch MUST still report Overwritten (never swallowed as Disabled).
+        let stale_direct = serde_json::json!({
+            "targets": [{
+                "targetPath": fx.daemon.to_string_lossy(),
+                "restoredSha256": "0000000000000000000000000000000000000000000000000000000000000000"
+            }]
+        });
+        fs::create_dir_all(&fx.patch_dir).unwrap();
+        fs::write(
+            fx.patch_dir.join("direct-restore.json"),
+            serde_json::to_vec_pretty(&stale_direct).unwrap(),
+        )
+        .unwrap();
+        fs::write(
+            &fx.daemon,
+            format!("// Cursor 6.0.0\n{SAMPLE_DAEMON_SCRIPT}"),
+        )
+        .unwrap();
+
+        let snap_overwrite = snapshot_directory_tree(&fx.patch_dir);
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        assert_eq!(snapshot_directory_tree(&fx.patch_dir), snap_overwrite);
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
+        assert!(primary.paths.state.load().agents_window_enabled);
+
+        // 2) Dismissing Overwritten with existing staged Apply in pending.json when harness.json write fails:
+        //    must keep pending.json & Overwritten intact (no error swallowed); retry clears both.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged_apply = primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged_apply.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        assert!(
+            primary
+                .set_agents_window(TakeoverIntent::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(fx.patch_dir.join("pending.json").exists());
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let dismissed = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(dismissed.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(dismissed.agents_window.pending_action, None);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_restore_prior_false_and_multitarget_partial_completion_behave_safely() {
+        use std::os::unix::fs::PermissionsExt;
+
+        // 1) prior_intent = false: staging or failure on Disabled must NEVER write true to harness.json.
+        let fx = SharedAgentsFixture::new();
+        let patcher = CursorDaemonPatcher::at(fx.dir.path().to_path_buf(), vec![fx.daemon.clone()]);
+        patcher.set_enabled(TakeoverIntent::Enabled).unwrap();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        assert!(!primary.paths.state.load().agents_window_enabled);
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        // 2) Multi-target partial completion: target A writable, target B permission-blocked ->
+        //    A stripped, B staged into pending.json (no stray direct-restore.json), harness.json stays true
+        //    until B's restore.sh runs and converges to Disabled.
+        let dir2 = tempfile::tempdir().unwrap();
+        let app_a = dir2.path().join("cursor-a");
+        let app_b = dir2.path().join("cursor-b");
+        fs::create_dir_all(&app_a).unwrap();
+        fs::create_dir_all(&app_b).unwrap();
+        let daemon_a = app_a.join("daemon.cjs");
+        let daemon_b = app_b.join("daemon.cjs");
+        fs::write(&daemon_a, SAMPLE_DAEMON_SCRIPT).unwrap();
+        fs::write(&daemon_b, SAMPLE_DAEMON_SCRIPT).unwrap();
+
+        let multi = harness_with_options(
+            &dir2,
+            dir2.path().join("takeover.lock"),
+            AutoRestore::Allowed,
+            vec![daemon_a.clone(), daemon_b.clone()],
+            CaTrust::TrustedForTest,
+        );
+        multi.initialize_ca().unwrap();
+        multi
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+
+        fs::set_permissions(&app_b, fs::Permissions::from_mode(0o555)).unwrap();
+        let partial = multi
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(partial.agents_window.state, AgentsWindowState::Outdated);
+        assert_eq!(
+            partial.agents_window.pending_action,
+            Some(AgentsWindowAction::Restore)
+        );
+        assert!(
+            !dir2
+                .path()
+                .join("daemon-patch")
+                .join("direct-restore.json")
+                .exists()
+        );
+        assert!(multi.paths.state.load().agents_window_enabled);
+
+        run_staged_script(&app_b, &dir2.path().join("daemon-patch").join("restore.sh"));
+        let done = multi.status().await;
+        assert_eq!(done.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(done.agents_window.pending_action, None);
+        assert!(!multi.paths.state.load().agents_window_enabled);
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outdated_pending_apply_then_direct_disable_write_failure_never_replays_apply_or_reports_overwritten()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let outdated_daemon = format!(
+            "/* >>> cursor-byok daemon-proxy >>> */\n// legacy hook\n/* <<< cursor-byok daemon-proxy <<< */\n{SAMPLE_DAEMON_SCRIPT}"
+        );
+        fs::write(&fx.daemon, &outdated_daemon).unwrap();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Outdated
+        );
+        assert!(primary.paths.state.load().agents_window_enabled);
+        let contended = fx.contended();
+
+        // Update blocked by permissions -> leaves pending.json (Apply) on disk.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let staged = primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            staged.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+
+        // Permissions restored; user directly disables, but harness.json write fails.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        assert!(
+            primary
+                .set_agents_window(TakeoverIntent::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+        assert!(fx.patch_dir.join("pending.json").exists());
+
+        // Owner requirement: call run_agents_window_command() directly under Ready CA with
+        // stale pending.json (Apply) still on disk and NO prior status() poll ->
+        // must NOT launch old apply.sh (0 launcher calls) and must keep direct-restore.json.
+        *fx.mode.lock() = MockLauncherMode::ExecuteScript;
+        fx.primary_calls.lock().clear();
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert!(
+            fx.primary_calls.lock().is_empty(),
+            "stale pending Apply must never replay elevation after verified direct restore"
+        );
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+
+        // Primary and old/fresh read-only readers all see Disabled with no stale Apply and zero writes.
+        let snap_fail = snapshot_directory_tree(&fx.patch_dir);
+        let harness_fail = fs::read(&fx.harness_json).unwrap();
+        for reader in [&contended, &fx.contended()] {
+            let st = reader.status().await;
+            assert_eq!(st.agents_window.state, AgentsWindowState::Disabled);
+            assert_eq!(st.agents_window.pending_action, None);
+            assert_eq!(st.agents_window.manual_command, None);
+            assert_eq!(
+                reader.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), snap_fail);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), harness_fail);
+        }
+        let primary_st = primary.status().await;
+        assert_eq!(primary_st.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(primary_st.agents_window.pending_action, None);
+
+        // Clear write failure -> retry run_agents_window_command() recovers with 0 launcher calls
+        // and cleans both direct-restore.json and obsolete pending.json.
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let recovered = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(recovered.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(recovered.agents_window.pending_action, None);
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Disabled
+        );
+
+        // Subsequent brand-new valid Apply still stages and executes normally, and real overwrite still detects Overwritten.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        let fresh_apply = primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        assert_eq!(
+            fresh_apply.agents_window.pending_action,
+            Some(AgentsWindowAction::Apply)
+        );
+        let applied = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(applied.agents_window.state, AgentsWindowState::Enabled);
+        assert_eq!(*fx.primary_calls.lock(), vec![AgentsWindowAction::Apply]);
+        fs::write(
+            &fx.daemon,
+            format!("// Cursor 7.0.0\n{SAMPLE_DAEMON_SCRIPT}"),
+        )
+        .unwrap();
+        assert_eq!(
+            contended.status().await.agents_window.state,
+            AgentsWindowState::Overwritten
+        );
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn outdated_pending_apply_direct_disable_midpoint_interleaving_reports_disabled_without_apply()
+     {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let outdated_daemon = format!(
+            "/* >>> cursor-byok daemon-proxy >>> */\n// legacy hook\n/* <<< cursor-byok daemon-proxy <<< */\n{SAMPLE_DAEMON_SCRIPT}"
+        );
+        fs::write(&fx.daemon, &outdated_daemon).unwrap();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Outdated
+        );
+
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let mid_dir = fx.dir.path().to_path_buf();
+        let mid_daemon = fx.daemon.clone();
+        let checked = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let flag = Arc::clone(&checked);
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(move |state: &HarnessState| {
+                if !state.agents_window_enabled {
+                    let ro = CursorDaemonPatcher::at(mid_dir.clone(), vec![mid_daemon.clone()]);
+                    let obs = ro.inspect_with_mode(InspectMode::ReadOnly);
+                    assert_eq!(obs.status.state, AgentsWindowState::Disabled);
+                    assert_eq!(obs.status.pending_action, None);
+                    assert_eq!(obs.status.manual_command, None);
+                    assert_eq!(obs.completed_pending, Some(AgentsWindowAction::Restore));
+                    flag.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+                Ok(())
+            }));
+
+        let disabled = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert!(checked.load(std::sync::atomic::Ordering::SeqCst));
+        assert_eq!(disabled.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(disabled.agents_window.pending_action, None);
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
+        assert!(!fx.patch_dir.join("pending.json").exists());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn direct_restore_write_failure_without_pending_json_preserves_evidence_on_run_command() {
+        let fx = SharedAgentsFixture::new();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        let contended = fx.contended();
+
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(fail_on_intent_write(TakeoverIntent::Disabled)));
+        assert!(
+            primary
+                .set_agents_window(TakeoverIntent::Disabled)
+                .await
+                .is_err()
+        );
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+        assert!(!fx.patch_dir.join("pending.json").exists());
+
+        // Calling run_agents_window_command() when pending.json is absent and harness.json write
+        // still fails must NOT consume direct-restore.json or invoke launcher.
+        fx.primary_calls.lock().clear();
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(
+            fx.patch_dir.join("direct-restore.json").exists(),
+            "direct-restore.json must not be consumed before harness.json persists false"
+        );
+        assert!(primary.intent.read().agents_window_enabled);
+
+        let before_patch = snapshot_directory_tree(&fx.patch_dir);
+        let before_harness = fs::read(&fx.harness_json).unwrap();
+        for reader in [&contended, &fx.contended()] {
+            assert_eq!(
+                reader.status().await.agents_window.state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(
+                reader.diagnose().await.agents_window_state,
+                AgentsWindowState::Disabled
+            );
+            assert_eq!(snapshot_directory_tree(&fx.patch_dir), before_patch);
+            assert_eq!(fs::read(&fx.harness_json).unwrap(), before_harness);
+        }
+
+        // Once write failure clears, retry succeeds cleanly without launching elevation.
+        primary
+            .paths
+            .state
+            .set_save_hook(None::<fn(&HarnessState) -> Result<()>>);
+        let recovered = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(recovered.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(recovered.agents_window.pending_action, None);
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
+        assert!(!primary.paths.state.load().agents_window_enabled);
+
+        // Truly no pending plan and no direct-restore journal still errors cleanly with 0 launches.
+        assert!(primary.run_agents_window_command().await.is_err());
+        assert!(fx.primary_calls.lock().is_empty());
+    }
+
+    #[cfg(unix)]
+    #[tokio::test]
+    async fn failed_obsolete_pending_cleanup_keeps_direct_restore_and_never_replays_apply() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fx = SharedAgentsFixture::new();
+        let outdated_daemon = format!(
+            "/* >>> cursor-byok daemon-proxy >>> */\n// legacy hook\n/* <<< cursor-byok daemon-proxy <<< */\n{SAMPLE_DAEMON_SCRIPT}"
+        );
+        fs::write(&fx.daemon, &outdated_daemon).unwrap();
+        let primary = fx.primary(CaTrust::TrustedForTest);
+        primary.initialize_ca().unwrap();
+        assert_eq!(
+            primary.status().await.agents_window.state,
+            AgentsWindowState::Outdated
+        );
+
+        // Stage Apply for outdated hook, then directly disable so harness.json persists false,
+        // while locking daemon-patch/ right before cleanup to simulate failed/interrupted pending removal.
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o555)).unwrap();
+        primary
+            .set_agents_window(TakeoverIntent::Enabled)
+            .await
+            .unwrap();
+        fs::set_permissions(&fx.app_dir, fs::Permissions::from_mode(0o755)).unwrap();
+
+        let patch_dir = fx.patch_dir.clone();
+        primary
+            .paths
+            .state
+            .set_save_hook(Some(move |state: &HarnessState| {
+                if !state.agents_window_enabled {
+                    fs::set_permissions(&patch_dir, fs::Permissions::from_mode(0o555))?;
+                }
+                Ok(())
+            }));
+        let disabled = primary
+            .set_agents_window(TakeoverIntent::Disabled)
+            .await
+            .unwrap();
+        assert_eq!(disabled.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(disabled.agents_window.pending_action, None);
+        assert!(!primary.paths.state.load().agents_window_enabled);
+        // Because removing pending.json failed while daemon-patch/ was 0o555, direct-restore.json
+        // MUST be kept on disk so stale Apply cannot resurface or replay.
+        assert!(fx.patch_dir.join("pending.json").exists());
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+
+        *fx.mode.lock() = MockLauncherMode::ExecuteScript;
+        fx.primary_calls.lock().clear();
+        let rerun = primary.run_agents_window_command().await.unwrap();
+        assert_eq!(rerun.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(rerun.agents_window.pending_action, None);
+        assert!(fx.primary_calls.lock().is_empty());
+        assert!(fx.patch_dir.join("direct-restore.json").exists());
+
+        // Restore write permission on daemon-patch/ -> next status cleans pending.json first, then direct-restore.json.
+        fs::set_permissions(&fx.patch_dir, fs::Permissions::from_mode(0o755)).unwrap();
+        let cleaned = primary.status().await;
+        assert_eq!(cleaned.agents_window.state, AgentsWindowState::Disabled);
+        assert_eq!(cleaned.agents_window.pending_action, None);
+        assert!(!fx.patch_dir.join("pending.json").exists());
+        assert!(!fx.patch_dir.join("direct-restore.json").exists());
     }
 }

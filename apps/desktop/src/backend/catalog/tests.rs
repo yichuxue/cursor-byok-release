@@ -14,6 +14,7 @@ fn descriptor() -> CatalogModel {
         default_context: None,
         default_effort: None,
         fast: true,
+        default_fast: false,
     }
 }
 
@@ -422,6 +423,7 @@ fn renaming_model_or_channel_keeps_stable_model_id_and_updates_display_and_revis
                 default_context: None,
                 default_effort: None,
                 fast: true,
+                default_fast: false,
                 call_id_policy: crate::providers::CallIdPolicy::default(),
                 system_prompt: None,
                 headers: Vec::new(),
@@ -1650,6 +1652,7 @@ fn per_model_default_context_and_effort_mark_default_variant_and_bump_revision()
                 default_context: Some("500k".into()),
                 default_effort: Some("high".into()),
                 fast: true,
+                default_fast: false,
                 call_id_policy: crate::providers::CallIdPolicy::default(),
                 system_prompt: None,
                 headers: Vec::new(),
@@ -1694,5 +1697,161 @@ fn per_model_default_presets_support_custom_window_none_effort_and_fallback() {
     assert_eq!(
         fallback_default.variant_string_representation.as_deref(),
         Some("custom:test/model[context=200k,reasoning=default,fast=false]")
+    );
+}
+
+#[test]
+fn per_model_default_fast_switches_default_variant_and_falls_back_when_unsupported() {
+    // default_fast = false preserves existing behavior (default variant is fast=false).
+    let standard =
+        available_plugin_model(&descriptor(), ContextPreset::K200, SmartModeClassifier::Off);
+    let standard_defaults: Vec<_> = standard
+        .variants
+        .iter()
+        .filter(|variant| variant.is_default_non_max_config == Some(true))
+        .collect();
+    assert_eq!(
+        standard_defaults.len(),
+        1,
+        "exactly one standard default variant"
+    );
+    assert_eq!(
+        standard_defaults[0]
+            .variant_string_representation
+            .as_deref(),
+        Some("custom:test/model[context=200k,reasoning=default,fast=false]"),
+        "default_fast=false must keep fast=false as default variant"
+    );
+
+    // default_fast = true with fast = true selects the fast=true variant as sole default.
+    let mut fast_default_model = descriptor();
+    fast_default_model.context_window = Some(500_000);
+    fast_default_model.default_context = Some("500k".into());
+    fast_default_model.default_effort = Some("high".into());
+    fast_default_model.fast = true;
+    fast_default_model.default_fast = true;
+    let fast_avail = available_plugin_model(
+        &fast_default_model,
+        ContextPreset::K200,
+        SmartModeClassifier::Off,
+    );
+    let fast_defaults: Vec<_> = fast_avail
+        .variants
+        .iter()
+        .filter(|variant| variant.is_default_non_max_config == Some(true))
+        .collect();
+    assert_eq!(
+        fast_defaults.len(),
+        1,
+        "exactly one default variant when default_fast is true"
+    );
+    assert_eq!(
+        fast_defaults[0].is_default_max_config,
+        Some(true),
+        "default max config must match default_fast"
+    );
+    assert_eq!(
+        fast_defaults[0].variant_string_representation.as_deref(),
+        Some("custom:test/model[context=500k,reasoning=high,fast=true]"),
+        "default variant must select fast=true when default_fast is enabled"
+    );
+    assert!(
+        fast_defaults[0].display_name.contains("Fast"),
+        "fast default variant must still display Fast label"
+    );
+    let non_fast_variant = fast_avail
+        .variants
+        .iter()
+        .find(|variant| {
+            variant.variant_string_representation.as_deref()
+                == Some("custom:test/model[context=500k,reasoning=high,fast=false]")
+        })
+        .expect("non-fast variant present");
+    assert_eq!(
+        non_fast_variant.is_default_non_max_config, None,
+        "fast=false variant must not be marked default when default_fast is true"
+    );
+    assert_eq!(
+        non_fast_variant.is_default_max_config, None,
+        "fast=false variant must not be marked max default when default_fast is true"
+    );
+
+    // Illegal combination (fast = false, default_fast = true) falls back safely to fast = false.
+    let mut illegal = descriptor();
+    illegal.fast = false;
+    illegal.default_fast = true;
+    let illegal_avail =
+        available_plugin_model(&illegal, ContextPreset::K200, SmartModeClassifier::Off);
+    let illegal_defaults: Vec<_> = illegal_avail
+        .variants
+        .iter()
+        .filter(|variant| variant.is_default_non_max_config == Some(true))
+        .collect();
+    assert_eq!(
+        illegal_defaults.len(),
+        1,
+        "illegal fast=false + default_fast=true must still produce one default variant"
+    );
+    assert_eq!(
+        illegal_defaults[0].variant_string_representation.as_deref(),
+        Some("custom:test/model[context=200k,reasoning=default,fast=false]"),
+        "illegal fast=false + default_fast=true must fall back to fast=false"
+    );
+}
+
+#[test]
+fn toggling_per_model_default_fast_bumps_catalog_revision() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(dir.path().join("providers.json")).unwrap();
+    let settings = CatalogSettings::at(dir.path().join("catalog.json"));
+    let (pid, _) = providers
+        .create_provider(
+            "Relay",
+            "https://relay.example/v1",
+            crate::providers::ProtocolKind::OpenAiChat,
+            Some("main"),
+            Some("sk-fast-rev"),
+        )
+        .unwrap();
+    providers
+        .add_models(
+            &pid,
+            vec![crate::providers::AddModelInput {
+                id: "gpt-5".into(),
+                display_name: "GPT-5".into(),
+                fast: true,
+                default_fast: false,
+                ..Default::default()
+            }],
+        )
+        .unwrap();
+    let rev_before = catalog_revision(&providers, &settings);
+    providers
+        .update_models(
+            &pid,
+            vec![crate::providers::ModelUpdate {
+                model_id: "gpt-5".into(),
+                display_name: "GPT-5".into(),
+                protocol: None,
+                images: false,
+                max_output_tokens: None,
+                context_window: None,
+                price: None,
+                efforts: None,
+                default_context: None,
+                default_effort: None,
+                fast: true,
+                default_fast: true,
+                call_id_policy: crate::providers::CallIdPolicy::default(),
+                system_prompt: None,
+                headers: Vec::new(),
+                extra_params: None,
+            }],
+        )
+        .unwrap();
+    assert_ne!(
+        rev_before,
+        catalog_revision(&providers, &settings),
+        "toggling default_fast must change catalog_revision"
     );
 }

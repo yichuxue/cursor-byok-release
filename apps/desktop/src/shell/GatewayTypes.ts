@@ -7,6 +7,7 @@ import type {
   BackupImportResult,
   BackupInspectResult,
   CallStorageInfo,
+  CaTrustInstallOutcome,
   ContextPreset,
   GrokCliSettings,
   HarnessState,
@@ -17,6 +18,8 @@ import type {
   WebToolsPatch,
   WebToolsState,
 } from "cursor-byok/native";
+
+export type { CaTrustInstallOutcome };
 
 export interface ChannelKeySummary {
   id: string;
@@ -254,6 +257,8 @@ export interface ModelLimits {
   defaultContext?: string;
   defaultEffort?: string;
   supportedEfforts?: string[] | null;
+  fast?: boolean;
+  defaultFast?: boolean;
 }
 
 export interface ModelTestMetrics {
@@ -392,7 +397,7 @@ export interface DesktopGateway {
   snapshot(): Promise<Snapshot>;
   onChange(onInvalidate: () => void, onCursorAppState?: (state: string) => void): () => void;
   shutdown(): Promise<void>;
-  initializeCa(): Promise<void>;
+  installCaTrust(): Promise<CaTrustInstallOutcome>;
   setCursorEnabled(enabled: boolean): Promise<void>;
   diagnoseTakeover?(): Promise<TakeoverDiagnostic>;
   remoteSshHosts(): Promise<RemoteSshHost[]>;

@@ -55,6 +55,7 @@ const ENTRY_ANCHORS: [&str; 2] = [
 ];
 const BACKUP_SUBDIR: &str = "daemon-patch";
 const PENDING_STATE_FILE: &str = "pending.json";
+const DIRECT_RESTORE_STATE_FILE: &str = "direct-restore.json";
 const APPLY_POSIX_SCRIPT: &str = "apply.sh";
 const RESTORE_POSIX_SCRIPT: &str = "restore.sh";
 const APPLY_WINDOWS_SCRIPT: &str = "apply.ps1";
@@ -78,8 +79,36 @@ pub enum AgentsWindowState {
     Enabled,
     /// At least one target carries an older managed block or targets disagree.
     Outdated,
+    /// The user previously enabled Agents Window, but `daemon.cjs` is now
+    /// clean (for example after a Cursor update overwrote it).
+    Overwritten,
     /// At least one target could not be read or inspected.
     Unreadable,
+}
+
+/// Outcome of an explicit Agents Window apply or restore request.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PatchOutcome {
+    /// Every discovered target reached the requested state directly.
+    Completed,
+    /// At least one target hit OS permissions and a helper script was staged.
+    Staged,
+}
+
+/// Outcome of launching a staged Agents Window helper script.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum PendingCommandOutcome {
+    /// Launched the staged helper script.
+    Launched,
+    /// The staged action was already satisfied on disk before launching
+    /// (for example the user ran the script manually).
+    AlreadyCompleted(AgentsWindowAction),
+}
+
+/// On-disk inspection result together with any staged plan that just finished.
+pub(super) struct AgentsWindowInspection {
+    pub status: AgentsWindowStatus,
+    pub completed_pending: Option<AgentsWindowAction>,
 }
 
 /// A staged action waiting for elevated or terminal execution after a direct
@@ -150,6 +179,35 @@ struct PendingStagedPlan {
     staged_files: Vec<PathBuf>,
 }
 
+/// Durable completion evidence written immediately before a direct
+/// `set_agents_window(Disabled)` strips `daemon.cjs`. Kept separate from
+/// `pending.json` so it can never overwrite an executable staged plan, never
+/// expose an empty/fake command, and verifies each target's exact restored
+/// SHA-256 so an interrupted direct disable followed by a Cursor update still
+/// reports `Overwritten`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectRestoreTarget {
+    target_path: PathBuf,
+    restored_sha256: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DirectRestoreRecord {
+    targets: Vec<DirectRestoreTarget>,
+}
+
+struct PreparedRestore {
+    path: PathBuf,
+    before: FileFingerprint,
+    contents: String,
+    restored_bytes: Vec<u8>,
+    before_sha256: String,
+    after_sha256: String,
+    unix_mode: u32,
+}
+
 struct StagedTarget {
     target: PathBuf,
     staged_path: PathBuf,
@@ -158,12 +216,63 @@ struct StagedTarget {
     unix_mode: u32,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum InspectMode {
+    /// Observe current on-disk state without writing metadata caches, deleting
+    /// backups, or consuming `pending.json` / `direct-restore.json` artifacts.
+    ReadOnly,
+    /// Inspect and reconcile local metadata caches, backups, and completed
+    /// artifacts. Completed `pending.json` / `direct-restore.json` records are
+    /// only removed once `persisted_intent_enabled` matches the completed action
+    /// (`true` for Apply, `false` for Restore), keeping recoverable evidence on
+    /// disk across interleavings and write failures.
+    Reconcile { persisted_intent_enabled: bool },
+    /// Test-only reconcile for standalone `CursorDaemonPatcher` unit tests that
+    /// do not own `harness.json`.
+    #[cfg(test)]
+    ReconcileWithoutHarnessState,
+}
+
+impl InspectMode {
+    const fn is_reconcile(self) -> bool {
+        !matches!(self, Self::ReadOnly)
+    }
+
+    const fn can_consume_completed(self, action: AgentsWindowAction) -> bool {
+        match self {
+            Self::ReadOnly => false,
+            Self::Reconcile {
+                persisted_intent_enabled,
+            } => matches!(action, AgentsWindowAction::Apply) == persisted_intent_enabled,
+            #[cfg(test)]
+            Self::ReconcileWithoutHarnessState => true,
+        }
+    }
+}
+
+#[cfg(test)]
+type TestPendingLauncher =
+    std::sync::Arc<dyn Fn(AgentsWindowAction, &Path) -> Result<()> + Send + Sync>;
+
+#[cfg(test)]
+#[derive(Clone)]
+struct PendingLauncher(TestPendingLauncher);
+
+#[cfg(test)]
+impl std::fmt::Debug for PendingLauncher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("PendingLauncher(..)")
+    }
+}
+
 /// Manages the reversible proxy hook, local backups, and staged fallback
 /// scripts for Cursor's `daemon.cjs`.
 #[derive(Clone, Debug)]
 pub(super) struct CursorDaemonPatcher {
     data_dir: PathBuf,
     targets: Vec<PathBuf>,
+    #[cfg(test)]
+    test_launcher: Option<PendingLauncher>,
 }
 
 impl CursorDaemonPatcher {
@@ -173,18 +282,54 @@ impl CursorDaemonPatcher {
         Self {
             data_dir,
             targets: discover_daemon_targets(),
+            #[cfg(test)]
+            test_launcher: None,
         }
     }
 
     /// Explicit target paths for unit tests; never touches a real Cursor install.
     #[cfg(test)]
     pub(super) fn at(data_dir: PathBuf, targets: Vec<PathBuf>) -> Self {
-        Self { data_dir, targets }
+        Self {
+            data_dir,
+            targets,
+            test_launcher: None,
+        }
+    }
+
+    /// Replaces the platform elevation launcher in tests without spawning OS prompts.
+    #[cfg(test)]
+    pub(super) fn with_test_launcher<F>(mut self, launcher: F) -> Self
+    where
+        F: Fn(AgentsWindowAction, &Path) -> Result<()> + Send + Sync + 'static,
+    {
+        self.test_launcher = Some(PendingLauncher(std::sync::Arc::new(launcher)));
+        self
     }
 
     /// Inspects all discovered targets without modifying Cursor files, and
     /// clears any staged helper artifacts once their desired state is observed.
+    #[cfg(test)]
     pub(super) fn status(&self) -> AgentsWindowStatus {
+        self.inspect().status
+    }
+
+    /// Inspects all discovered targets without modifying Cursor files, returning
+    /// both the observed status and whether a previously staged action just
+    /// completed on disk.
+    #[cfg(test)]
+    pub(super) fn inspect(&self) -> AgentsWindowInspection {
+        self.inspect_with_mode(InspectMode::ReconcileWithoutHarnessState)
+    }
+
+    /// Inspects all discovered targets without modifying Cursor files.
+    ///
+    /// When `mode` is [`InspectMode::ReadOnly`], shared state under
+    /// `<data_dir>/daemon-patch/` (metadata caches, backups, `pending.json`,
+    /// `direct-restore.json`, and staged scripts) is never written or removed so
+    /// contended/read-only instances cannot consume completion signals owned by
+    /// the primary instance.
+    pub(super) fn inspect_with_mode(&self, mode: InspectMode) -> AgentsWindowInspection {
         let expected_block = render_managed_block(&self.data_dir);
         let mut target_paths = Vec::new();
         let mut applied = 0usize;
@@ -192,7 +337,7 @@ impl CursorDaemonPatcher {
         let mut state_override = None;
 
         for target in &self.targets {
-            match inspect_target(&self.data_dir, target, &expected_block) {
+            match inspect_target(&self.data_dir, target, &expected_block, mode) {
                 Ok(SingleFileState::Missing) => {}
                 Ok(SingleFileState::Applied) => {
                     target_paths.push(target.display().to_string());
@@ -231,31 +376,62 @@ impl CursorDaemonPatcher {
             AgentsWindowState::Outdated
         };
 
-        if matches!(
-            state,
-            AgentsWindowState::Disabled | AgentsWindowState::NotFound
-        ) {
+        let direct_restore = load_direct_restore_state(&self.data_dir, state);
+        let (pending_action, manual_command, can_run_in_terminal, completed_pending) =
+            if direct_restore == DirectRestoreState::CompletedMatch {
+                // SHA-256-verified direct restore supersedes any obsolete
+                // pre-restore `pending.json` (for example a blocked `Outdated`
+                // Apply staged before the user directly disabled). A newer
+                // Apply cannot coexist because `apply_all` clears
+                // `direct-restore.json` before staging.
+                // Always clear obsolete `pending.json` BEFORE removing
+                // `direct-restore.json` so a failed/interrupted cleanup can
+                // never leave an executable stale Apply behind.
+                if mode.can_consume_completed(AgentsWindowAction::Restore)
+                    && clear_pending_artifacts(&self.data_dir)
+                {
+                    clear_direct_restore_record(&self.data_dir);
+                }
+                (None, None, false, Some(AgentsWindowAction::Restore))
+            } else {
+                if direct_restore == DirectRestoreState::StaleOrMismatch && mode.is_reconcile() {
+                    clear_direct_restore_record(&self.data_dir);
+                }
+                match load_active_pending(&self.data_dir, state, mode) {
+                    PendingPlanState::Active(plan) => {
+                        let can_run = can_launch_pending(&plan);
+                        (Some(plan.action), Some(plan.manual_command), can_run, None)
+                    }
+                    PendingPlanState::Completed(action) => (None, None, false, Some(action)),
+                    PendingPlanState::None => (None, None, false, None),
+                }
+            };
+
+        let restore_awaiting_intent_sync = completed_pending == Some(AgentsWindowAction::Restore)
+            && !mode.can_consume_completed(AgentsWindowAction::Restore);
+        if mode.is_reconcile()
+            && pending_action != Some(AgentsWindowAction::Apply)
+            && !restore_awaiting_intent_sync
+            && matches!(
+                state,
+                AgentsWindowState::Disabled | AgentsWindowState::NotFound
+            )
+        {
             for target in &self.targets {
                 remove_backup_files(&self.data_dir, target);
             }
         }
 
-        let pending = load_active_pending(&self.data_dir, state);
-        let (pending_action, manual_command, can_run_in_terminal) = match pending {
-            Some(plan) => {
-                let can_run = can_launch_pending(&plan);
-                (Some(plan.action), Some(plan.manual_command), can_run)
-            }
-            None => (None, None, false),
-        };
-
-        AgentsWindowStatus {
-            state,
-            target_paths,
-            pending_action,
-            manual_command,
-            can_run_in_terminal,
-            can_open_app_management: cfg!(target_os = "macos"),
+        AgentsWindowInspection {
+            status: AgentsWindowStatus {
+                state,
+                target_paths,
+                pending_action,
+                manual_command,
+                can_run_in_terminal,
+                can_open_app_management: cfg!(target_os = "macos"),
+            },
+            completed_pending,
         }
     }
 
@@ -264,25 +440,183 @@ impl CursorDaemonPatcher {
     /// Direct atomic writes are attempted first. When the OS denies writes to
     /// Cursor's installation directory (`PermissionDenied`), verified staged
     /// files and an auditable helper script are written under
-    /// `<data_dir>/daemon-patch/` instead of failing, and `status()` surfaces
+    /// `<data_dir>/daemon-patch/` instead of failing, and `inspect()` surfaces
     /// the pending action and command.
-    pub(super) fn set_enabled(&self, intent: TakeoverIntent) -> Result<()> {
+    pub(super) fn set_enabled(&self, intent: TakeoverIntent) -> Result<PatchOutcome> {
         match intent {
             TakeoverIntent::Enabled => self.apply_all(),
-            TakeoverIntent::Disabled => self.restore_all(),
+            TakeoverIntent::Disabled => {
+                let outcome = self.restore_all_defer_cleanup()?;
+                if outcome == PatchOutcome::Completed {
+                    self.finalize_disable();
+                }
+                Ok(outcome)
+            }
+        }
+    }
+
+    /// Strips the managed `daemon.cjs` proxy hook without deleting completion
+    /// evidence (`direct-restore.json`, `pending.json`, or backups) yet.
+    ///
+    /// Callers that persist `agents_window_enabled = false` in `harness.json`
+    /// MUST invoke [`Self::finalize_disable`] only after `harness.json` is
+    /// durably written so neither concurrent read-only readers nor crashes/write
+    /// failures can misclassify an intentional restore as `Overwritten`.
+    pub(super) fn restore_all_defer_cleanup(&self) -> Result<PatchOutcome> {
+        let mut prepared = Vec::new();
+        for target in &self.targets {
+            if let Some(item) = prepare_restore_target(&self.data_dir, target)? {
+                prepared.push(item);
+            }
+        }
+
+        if prepared.is_empty() {
+            // No target carries our managed block (already clean / Overwritten
+            // dismiss / missing). Leave any existing pending.json untouched
+            // until the caller durably persists agents_window_enabled = false.
+            return Ok(PatchOutcome::Completed);
+        }
+
+        let record = DirectRestoreRecord {
+            targets: prepared
+                .iter()
+                .map(|item| DirectRestoreTarget {
+                    target_path: item.path.clone(),
+                    restored_sha256: item.after_sha256.clone(),
+                })
+                .collect(),
+        };
+        write_direct_restore_record(&self.data_dir, &record)?;
+
+        let mut direct_written = 0usize;
+        let mut staged = Vec::new();
+        for item in prepared {
+            let current = match file_fingerprint(&item.path) {
+                Ok(current) => current,
+                Err(error) => {
+                    if direct_written == 0 {
+                        clear_direct_restore_record(&self.data_dir);
+                    }
+                    return Err(error.into());
+                }
+            };
+            if current != Some(item.before) {
+                if direct_written == 0 {
+                    clear_direct_restore_record(&self.data_dir);
+                }
+                return Err(Error::Config(format!(
+                    "Cursor daemon file changed while preparing restore: {}",
+                    item.path.display()
+                )));
+            }
+            match crate::storage::write_if_unchanged(
+                &item.path,
+                item.contents.as_bytes(),
+                &item.restored_bytes,
+            ) {
+                Ok(()) => {
+                    direct_written += 1;
+                    tracing::info!(
+                        path = %item.path.display(),
+                        "restored Cursor agent-host daemon entrypoint"
+                    );
+                }
+                Err(error) if is_permission_denied(&error) => {
+                    tracing::info!(
+                        %error,
+                        path = %item.path.display(),
+                        "direct restore of daemon.cjs blocked by OS permissions; staging helper script"
+                    );
+                    let staged_path = staged_file_path(&self.data_dir, &item.path);
+                    crate::storage::write(&staged_path, &item.restored_bytes)?;
+                    staged.push(StagedTarget {
+                        target: item.path,
+                        staged_path,
+                        before_sha256: item.before_sha256,
+                        after_sha256: item.after_sha256,
+                        unix_mode: item.unix_mode,
+                    });
+                }
+                Err(error) => {
+                    if direct_written == 0 {
+                        clear_direct_restore_record(&self.data_dir);
+                    }
+                    return Err(error.into());
+                }
+            }
+        }
+
+        if !staged.is_empty() {
+            write_pending_plan(&self.data_dir, AgentsWindowAction::Restore, &staged)?;
+            clear_direct_restore_record(&self.data_dir);
+            return Ok(PatchOutcome::Staged);
+        }
+
+        Ok(PatchOutcome::Completed)
+    }
+
+    /// Cleans up obsolete staged pending artifacts, `direct-restore.json`, and
+    /// backup files after `agents_window_enabled = false` has been durably
+    /// persisted. Obsolete `pending.json` is removed first; `direct-restore.json`
+    /// is only removed once `pending.json` is no longer executable on disk.
+    pub(super) fn finalize_disable(&self) {
+        if clear_pending_artifacts(&self.data_dir) {
+            clear_direct_restore_record(&self.data_dir);
+        }
+        for target in &self.targets {
+            remove_backup_files(&self.data_dir, target);
         }
     }
 
     /// Launches the currently staged helper script using the platform's
     /// elevation dialog (Windows `PowerShell` UAC `RunAs` or Linux `pkexec`).
-    pub(super) fn run_pending_command(&self) -> Result<()> {
-        let state = self.status().state;
-        let Some(plan) = load_active_pending(&self.data_dir, state) else {
-            return Err(Error::Config(
-                "there is no pending Agents Window script to run".into(),
-            ));
-        };
-        launch_pending_script(&plan)
+    ///
+    /// Re-verifies `ca_state` before launching an active [`AgentsWindowAction::Apply`]
+    /// script so an untrusted/missing/invalid CA cannot trigger elevated patching,
+    /// while never blocking [`AgentsWindowAction::Restore`] or already-completed
+    /// staged actions that require no further disk writes.
+    ///
+    /// Uses the first read-only probe's `completed_pending` verdict directly
+    /// (covering both SHA-256-verified `direct-restore.json` and completed
+    /// `pending.json`) without re-reading `direct-restore.json` or deleting
+    /// completion evidence before the caller persists `harness.json`.
+    pub(super) fn run_pending_command(
+        &self,
+        ca_state: super::CaState,
+    ) -> Result<PendingCommandOutcome> {
+        let probe = self.inspect_with_mode(InspectMode::ReadOnly);
+        if let Some(action) = probe.completed_pending {
+            return Ok(PendingCommandOutcome::AlreadyCompleted(action));
+        }
+        match load_active_pending(&self.data_dir, probe.status.state, InspectMode::ReadOnly) {
+            PendingPlanState::Completed(action) => {
+                Ok(PendingCommandOutcome::AlreadyCompleted(action))
+            }
+            PendingPlanState::Active(plan) => {
+                if plan.action == AgentsWindowAction::Apply && ca_state != super::CaState::Ready {
+                    return Err(Error::Config(
+                        "trust the local CA before enabling Agents Window takeover".into(),
+                    ));
+                }
+                #[cfg(test)]
+                if let Some(launcher) = &self.test_launcher {
+                    (launcher.0)(plan.action, &plan.script_path)?;
+                    return Ok(PendingCommandOutcome::Launched);
+                }
+                launch_pending_script(&plan)?;
+                Ok(PendingCommandOutcome::Launched)
+            }
+            PendingPlanState::None => {
+                // Only clean a malformed or dangling `pending.json`; never
+                // touch `direct-restore.json` or backups without persisted intent.
+                if pending_state_path(&self.data_dir).exists() {
+                    let _ = clear_pending_artifacts(&self.data_dir);
+                }
+                Err(Error::Config(
+                    "there is no pending Agents Window script to run".into(),
+                ))
+            }
+        }
     }
 
     /// Opens macOS System Settings -> Privacy & Security -> App Management so
@@ -291,7 +625,7 @@ impl CursorDaemonPatcher {
         open_macos_app_management()
     }
 
-    fn apply_all(&self) -> Result<()> {
+    fn apply_all(&self) -> Result<PatchOutcome> {
         let expected_block = render_managed_block(&self.data_dir);
         let mut found = 0usize;
         let mut staged = Vec::new();
@@ -317,33 +651,14 @@ impl CursorDaemonPatcher {
         }
 
         if staged.is_empty() {
+            clear_direct_restore_record(&self.data_dir);
             clear_pending_artifacts(&self.data_dir);
-            return Ok(());
+            return Ok(PatchOutcome::Completed);
         }
 
+        clear_direct_restore_record(&self.data_dir);
         write_pending_plan(&self.data_dir, AgentsWindowAction::Apply, &staged)?;
-        Ok(())
-    }
-
-    fn restore_all(&self) -> Result<()> {
-        let mut staged = Vec::new();
-
-        for target in &self.targets {
-            match restore_target(&self.data_dir, target)? {
-                TargetRestoreOutcome::Missing | TargetRestoreOutcome::Restored => {}
-                TargetRestoreOutcome::NeedsPermission(entry) => {
-                    staged.push(entry);
-                }
-            }
-        }
-
-        if staged.is_empty() {
-            clear_pending_artifacts(&self.data_dir);
-            return Ok(());
-        }
-
-        write_pending_plan(&self.data_dir, AgentsWindowAction::Restore, &staged)?;
-        Ok(())
+        Ok(PatchOutcome::Staged)
     }
 }
 
@@ -353,16 +668,11 @@ enum TargetApplyOutcome {
     NeedsPermission(StagedTarget),
 }
 
-enum TargetRestoreOutcome {
-    Missing,
-    Restored,
-    NeedsPermission(StagedTarget),
-}
-
 fn inspect_target(
     data_dir: &Path,
     path: &Path,
     expected_block: &str,
+    mode: InspectMode,
 ) -> io::Result<SingleFileState> {
     let Some(fingerprint) = file_fingerprint(path)? else {
         return Ok(SingleFileState::Missing);
@@ -372,7 +682,7 @@ fn inspect_target(
     }
     let contents = fs::read_to_string(path)?;
     let state = classify_contents(&contents, expected_block);
-    if state == SingleFileState::Applied {
+    if state == SingleFileState::Applied && mode.is_reconcile() {
         // Refresh our own `<data_dir>` fingerprint cache after an out-of-band
         // terminal apply so steady-state polls return to the 16 KiB fast tail.
         let stripped = remove_block(&contents);
@@ -455,10 +765,9 @@ fn apply_target(data_dir: &Path, path: &Path, expected_block: &str) -> Result<Ta
     }
 }
 
-fn restore_target(data_dir: &Path, path: &Path) -> Result<TargetRestoreOutcome> {
+fn prepare_restore_target(data_dir: &Path, path: &Path) -> Result<Option<PreparedRestore>> {
     let Some(before) = file_fingerprint(path)? else {
-        remove_backup_files(data_dir, path);
-        return Ok(TargetRestoreOutcome::Missing);
+        return Ok(None);
     };
 
     // Always read the full file when stripping so appended content past any
@@ -467,47 +776,22 @@ fn restore_target(data_dir: &Path, path: &Path) -> Result<TargetRestoreOutcome> 
     let Some(stripped) = remove_block(&contents) else {
         // File does not carry our block (e.g. already clean or replaced by a
         // newer Cursor update). Never overwrite it with an older backup.
-        remove_backup_files(data_dir, path);
-        return Ok(TargetRestoreOutcome::Restored);
+        return Ok(None);
     };
 
     let restored_bytes = choose_restore_bytes(data_dir, path, &contents, &stripped);
-
-    let current = file_fingerprint(path)?;
-    if current != Some(before) {
-        return Err(Error::Config(format!(
-            "Cursor daemon file changed while preparing restore: {}",
-            path.display()
-        )));
-    }
-
-    match crate::storage::write_if_unchanged(path, contents.as_bytes(), &restored_bytes) {
-        Ok(()) => {
-            remove_backup_files(data_dir, path);
-            tracing::info!(
-                path = %path.display(),
-                "restored Cursor agent-host daemon entrypoint"
-            );
-            Ok(TargetRestoreOutcome::Restored)
-        }
-        Err(error) if is_permission_denied(&error) => {
-            tracing::info!(
-                %error,
-                path = %path.display(),
-                "direct restore of daemon.cjs blocked by OS permissions; staging helper script"
-            );
-            let staged_path = staged_file_path(data_dir, path);
-            crate::storage::write(&staged_path, &restored_bytes)?;
-            Ok(TargetRestoreOutcome::NeedsPermission(StagedTarget {
-                target: path.to_path_buf(),
-                staged_path,
-                before_sha256: sha256_hex(contents.as_bytes()),
-                after_sha256: sha256_hex(&restored_bytes),
-                unix_mode: file_unix_mode(path),
-            }))
-        }
-        Err(error) => Err(error.into()),
-    }
+    let before_sha256 = sha256_hex(contents.as_bytes());
+    let after_sha256 = sha256_hex(&restored_bytes);
+    let unix_mode = file_unix_mode(path);
+    Ok(Some(PreparedRestore {
+        path: path.to_path_buf(),
+        before,
+        contents,
+        restored_bytes,
+        before_sha256,
+        after_sha256,
+        unix_mode,
+    }))
 }
 
 fn is_permission_denied(error: &io::Error) -> bool {
@@ -542,6 +826,56 @@ fn patch_dir(data_dir: &Path) -> PathBuf {
 
 fn pending_state_path(data_dir: &Path) -> PathBuf {
     patch_dir(data_dir).join(PENDING_STATE_FILE)
+}
+
+fn direct_restore_state_path(data_dir: &Path) -> PathBuf {
+    patch_dir(data_dir).join(DIRECT_RESTORE_STATE_FILE)
+}
+
+fn write_direct_restore_record(data_dir: &Path, record: &DirectRestoreRecord) -> Result<()> {
+    let dir = patch_dir(data_dir);
+    fs::create_dir_all(&dir)?;
+    let mut json = serde_json::to_vec_pretty(record)?;
+    json.push(b'\n');
+    crate::storage::write(&direct_restore_state_path(data_dir), &json)?;
+    Ok(())
+}
+
+fn clear_direct_restore_record(data_dir: &Path) {
+    remove_if_present(&direct_restore_state_path(data_dir));
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DirectRestoreState {
+    None,
+    CompletedMatch,
+    StaleOrMismatch,
+}
+
+fn load_direct_restore_state(data_dir: &Path, observed: AgentsWindowState) -> DirectRestoreState {
+    let path = direct_restore_state_path(data_dir);
+    let raw = match fs::read_to_string(&path) {
+        Ok(raw) => raw,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return DirectRestoreState::None,
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "could not read direct restore journal");
+            return DirectRestoreState::None;
+        }
+    };
+    let Ok(record) = serde_json::from_str::<DirectRestoreRecord>(&raw) else {
+        return DirectRestoreState::StaleOrMismatch;
+    };
+    if record.targets.is_empty() || observed != AgentsWindowState::Disabled {
+        return DirectRestoreState::StaleOrMismatch;
+    }
+    let all_match = record.targets.iter().all(|entry| {
+        fs::read(&entry.target_path).is_ok_and(|bytes| sha256_hex(&bytes) == entry.restored_sha256)
+    });
+    if all_match {
+        DirectRestoreState::CompletedMatch
+    } else {
+        DirectRestoreState::StaleOrMismatch
+    }
 }
 
 fn staged_file_path(data_dir: &Path, target: &Path) -> PathBuf {
@@ -598,19 +932,31 @@ fn write_pending_plan(
     Ok(())
 }
 
-fn load_active_pending(data_dir: &Path, observed: AgentsWindowState) -> Option<PendingStagedPlan> {
+enum PendingPlanState {
+    None,
+    Active(PendingStagedPlan),
+    Completed(AgentsWindowAction),
+}
+
+fn load_active_pending(
+    data_dir: &Path,
+    observed: AgentsWindowState,
+    mode: InspectMode,
+) -> PendingPlanState {
     let path = pending_state_path(data_dir);
     let raw = match fs::read_to_string(&path) {
         Ok(raw) => raw,
-        Err(error) if error.kind() == io::ErrorKind::NotFound => return None,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => return PendingPlanState::None,
         Err(error) => {
             tracing::debug!(%error, path = %path.display(), "could not read pending daemon patch plan");
-            return None;
+            return PendingPlanState::None;
         }
     };
     let Ok(plan) = serde_json::from_str::<PendingStagedPlan>(&raw) else {
-        clear_pending_artifacts(data_dir);
-        return None;
+        if mode.is_reconcile() {
+            clear_pending_artifacts(data_dir);
+        }
+        return PendingPlanState::None;
     };
 
     let satisfied = match plan.action {
@@ -622,28 +968,38 @@ fn load_active_pending(data_dir: &Path, observed: AgentsWindowState) -> Option<P
             )
         }
     };
-    if satisfied
-        || !plan.script_path.is_file()
-        || plan.staged_files.iter().any(|staged| !staged.is_file())
-    {
-        clear_pending_artifacts(data_dir);
-        return None;
+    if satisfied {
+        if mode.can_consume_completed(plan.action) {
+            clear_pending_artifacts(data_dir);
+        }
+        return PendingPlanState::Completed(plan.action);
+    }
+    if !plan.script_path.is_file() || plan.staged_files.iter().any(|staged| !staged.is_file()) {
+        if mode.is_reconcile() {
+            clear_pending_artifacts(data_dir);
+        }
+        return PendingPlanState::None;
     }
 
-    Some(plan)
+    PendingPlanState::Active(plan)
 }
 
-fn clear_pending_artifacts(data_dir: &Path) {
+fn clear_pending_artifacts(data_dir: &Path) -> bool {
     let dir = patch_dir(data_dir);
-    if let Ok(raw) = fs::read_to_string(pending_state_path(data_dir))
-        && let Ok(plan) = serde_json::from_str::<PendingStagedPlan>(&raw)
-    {
-        for staged in plan.staged_files {
-            remove_if_present(&staged);
-        }
+    let pending_path = pending_state_path(data_dir);
+    let staged_files = fs::read_to_string(&pending_path)
+        .ok()
+        .and_then(|raw| serde_json::from_str::<PendingStagedPlan>(&raw).ok())
+        .map(|plan| plan.staged_files)
+        .unwrap_or_default();
+
+    // Delete `pending.json` first so the obsolete plan ceases to be executable
+    // before removing scripts and staged payloads.
+    let pending_cleared = remove_if_present(&pending_path);
+    for staged in staged_files {
+        let _ = remove_if_present(&staged);
     }
     for name in [
-        PENDING_STATE_FILE,
         APPLY_POSIX_SCRIPT,
         RESTORE_POSIX_SCRIPT,
         "apply.command",
@@ -651,15 +1007,19 @@ fn clear_pending_artifacts(data_dir: &Path) {
         APPLY_WINDOWS_SCRIPT,
         RESTORE_WINDOWS_SCRIPT,
     ] {
-        remove_if_present(&dir.join(name));
+        let _ = remove_if_present(&dir.join(name));
     }
+    pending_cleared && !pending_path.exists()
 }
 
-fn remove_if_present(path: &Path) {
-    if let Err(error) = fs::remove_file(path)
-        && error.kind() != io::ErrorKind::NotFound
-    {
-        tracing::debug!(%error, path = %path.display(), "could not remove staged daemon patch file");
+fn remove_if_present(path: &Path) -> bool {
+    match fs::remove_file(path) {
+        Ok(()) => true,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => true,
+        Err(error) => {
+            tracing::debug!(%error, path = %path.display(), "could not remove staged daemon patch file");
+            false
+        }
     }
 }
 

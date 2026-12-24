@@ -248,10 +248,10 @@ test("Cursor takeover shows pending status until a proxy request arrives and mod
   expect(app.accessibility("cursor-editor-status")).toMatchObject(pendingVerification);
 });
 
-test("toggling Cursor takeover before CA trust navigates to Settings and walks through CA initialization", async () => {
+test("toggling Cursor takeover before CA trust navigates to Settings and walks through CA one-click trust & fallback command", async () => {
   const app = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 820, height: 558, locale: "en-US", clock: {}, clipboard: "unchanged",
-    storage: { "fixture.caState": "missing" },
+    storage: { "fixture.caState": "missing", "fixture.caInstallOutcome": "cancelled" },
   });
   await app.press("cursor-toggle");
   expect(app.accessibility("cursor-toggle")?.checked).toBe("false");
@@ -259,12 +259,19 @@ test("toggling Cursor takeover before CA trust navigates to Settings and walks t
   expect(app.accessibility("nav-settings")?.selected).toBe(true);
   expect(app.accessibility("cursor-ca-state")?.name).toBe("CA missing");
   expect(app.accessibility("cursor-ca-required")?.role).toBe("alert");
-  expect(app.shows("cursor-ca-init")).toBe(true);
+  expect(app.shows("cursor-ca-install")).toBe(true);
+  expect(app.accessibility("cursor-ca-install")?.name).toBe("Install & trust root CA");
+  expect(app.shows("cursor-ca-command")).toBe(false);
 
-  await app.press("cursor-ca-init");
+  // Clicking one-click install generates the CA first; canceling OS auth leaves CA untrusted,
+  // shows inline cancel feedback, and auto-expands the transparent manual command fallback.
+  await app.press("cursor-ca-install");
   expect(app.storage()["fixture.caInits"]).toBe("1");
   expect(app.accessibility("cursor-ca-state")?.name).toBe("CA untrusted");
-  expect(app.shows("cursor-ca-init")).toBe(false);
+  expect(app.shows("cursor-ca-install")).toBe(true);
+  expect(app.shows("cursor-ca-recheck")).toBe(true);
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("System authorization was canceled");
+  expect(app.shows("cursor-ca-command")).toBe(true);
   expect(app.accessibility("cursor-ca-command")?.name).toContain("security add-trusted-cert");
   expect(app.clipboard()).toBe("unchanged");
   await app.press("cursor-ca-copy");
@@ -272,19 +279,63 @@ test("toggling Cursor takeover before CA trust navigates to Settings and walks t
   expect(app.accessibility("cursor-ca-copy-hint")?.name).toContain("⌘C");
   expect(app.clipboard()).toBe("unchanged");
 
-  await app.host.send("setCaState", { state: "ready" });
+  // Manual command panel can be collapsed and reopened on demand.
+  await app.press("cursor-ca-manual-toggle");
+  expect(app.shows("cursor-ca-command")).toBe(false);
+  await app.press("cursor-ca-manual-toggle");
+  expect(app.shows("cursor-ca-command")).toBe(true);
+
+  // Unavailable and failed outcomes surface clear inline guidance and keep manual command open.
+  await app.host.send("setCaInstallOutcome", { outcome: "unavailable" });
+  await app.press("cursor-ca-install");
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("Automatic elevation is unavailable");
+  expect(app.shows("cursor-ca-command")).toBe(true);
+
+  await app.host.send("setCaInstallOutcome", { outcome: "failed" });
+  await app.press("cursor-ca-install");
+  expect(app.accessibility("cursor-ca-install-feedback")?.role).toBe("alert");
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("Could not install and trust");
+  expect(app.shows("cursor-ca-command")).toBe(true);
+
+  // Unexpected rejection from installCaTrust() degrades gracefully to inline failed feedback and recovers on retry.
+  await app.host.send("setCaInstallError", "osascript crashed");
+  await app.host.send("setCaInstallOutcome", { outcome: "trusted" });
+  await app.press("cursor-ca-install");
+  expect(app.shows("desktop-error")).toBe(false);
+  expect(app.accessibility("cursor-ca-state")?.name).toBe("CA untrusted");
+  expect(app.accessibility("cursor-ca-install-feedback")?.role).toBe("alert");
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("Could not install and trust");
+  expect(app.shows("cursor-ca-command")).toBe(true);
+
+  // Successful one-click install shows in-flight state, trusts the CA, hides manual command, and clears required alert.
+  await app.host.send("setCaInstallOutcome", { outcome: "trusted", slowMs: 300 });
+  await app.press("cursor-ca-install");
+  expect(app.enabled("cursor-ca-install")).toBe(false);
+  expect(app.accessibility("cursor-ca-install")?.name).toBe("Installing…");
+  await app.wait(400);
   expect(app.accessibility("cursor-ca-state")?.name).toBe("CA trusted");
+  expect(app.shows("cursor-ca-install")).toBe(false);
+  expect(app.shows("cursor-ca-recheck")).toBe(true);
   expect(app.shows("cursor-ca-command")).toBe(false);
   expect(app.shows("cursor-ca-required")).toBe(false);
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("Local root CA installed and trusted");
 
   await app.press("cursor-toggle");
   expect(app.accessibility("cursor-toggle")?.checked).toBe("true");
   expect(app.accessibility("cursor-editor-status")).toMatchObject(pendingVerification);
   expect(JSON.parse(app.storage()["fixture.cursorWrites"])).toEqual([true]);
 
+  // Invalid CA recovers via one-click install (regenerating + trusting in one step).
   await app.host.send("setCaState", { state: "invalid" });
   expect(app.accessibility("cursor-editor-status")).toMatchObject({ role: "button", name: "Trust CA" });
-  expect(app.shows("cursor-ca-init")).toBe(true);
+  expect(app.shows("cursor-ca-install")).toBe(true);
+  await app.host.send("setCaInstallOutcome", { outcome: "trusted", slowMs: 0 });
+  await app.press("cursor-ca-install");
+  expect(app.accessibility("cursor-ca-state")?.name).toBe("CA trusted");
+  expect(app.shows("cursor-ca-install")).toBe(false);
+  expect(app.accessibility("cursor-ca-install-feedback")?.name).toContain("Local root CA installed and trusted");
+
+  await app.host.send("setCaState", { state: "invalid" });
   await app.press("nav-overview");
   expect(app.accessibility("nav-overview")?.selected).toBe(true);
   await app.press("cursor-editor-status");
@@ -303,15 +354,29 @@ test("stale ready CA state on Cursor toggle refreshes snapshot, opens Settings, 
   expect(app.accessibility("nav-settings")?.selected).toBe(true);
   expect(app.accessibility("cursor-ca-state")?.name).toBe("CA untrusted");
   expect(app.accessibility("cursor-ca-required")?.role).toBe("alert");
-  expect(app.shows("cursor-ca-command")).toBe(true);
+  expect(app.shows("cursor-ca-install")).toBe(true);
+  expect(app.shows("cursor-ca-recheck")).toBe(true);
+  expect(app.shows("cursor-ca-command")).toBe(false);
 
-  // Selected cursor-ca-copy keeps its accent fill even while hovered.
+  // Expanding manual command exposes selectable command; selected cursor-ca-copy keeps its accent fill while hovered.
+  await app.press("cursor-ca-manual-toggle");
+  expect(app.shows("cursor-ca-command")).toBe(true);
   await app.press("cursor-ca-copy");
   await app.hover("cursor-ca-copy");
   expect(app.accessibility("cursor-ca-copy")?.selected).toBe(true);
   expect(app.viewStyle("cursor-ca-copy")?.backgroundColor).toBe("#e6f5efff");
 
-  // Dismissing the CA alert and switching away and back to Proxy & SSH does not re-pop the toast.
+  // Recheck button refreshes CA status after manual installation.
+  await app.host.send("setCaState", { state: "ready", silent: true });
+  await app.press("cursor-ca-recheck");
+  expect(app.accessibility("cursor-ca-state")?.name).toBe("CA trusted");
+  expect(app.shows("cursor-ca-command")).toBe(false);
+  expect(app.shows("cursor-ca-required")).toBe(false);
+
+  // Revert to untrusted to verify alert dismissal and tab re-reveal behavior.
+  await app.host.send("setCaState", { state: "untrusted", silent: true });
+  await app.press("cursor-toggle");
+  expect(app.shows("cursor-ca-required")).toBe(true);
   await app.press("toast-dismiss-cursor-ca-required");
   await app.wait(260);
   expect(app.shows("cursor-ca-required")).toBe(false);
@@ -1780,14 +1845,16 @@ test("takeover self-check opens a modal dialog without shifting card layout", as
   expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
 });
 
-test("takeover self-check renders Agents window states accurately, navigates to settings, and uses toasts on error", async () => {
+test("takeover self-check renders Agents window states accurately, enables/updates in place with restart hint, routes overwritten to settings, and uses toasts on error", async () => {
   const pendingDetail = "Not enabled (recommended for official models & Agents window)";
-  const outdatedDetail = "Hook is outdated (update in Models settings for official models & Agents window)";
+  const outdatedDetail = "Hook is outdated (update in place for official models & Agents window)";
+  const overwrittenDetail = "Cursor’s update overwrote daemon.cjs and cleared your previously enabled hook. Re-enable it in Models settings.";
 
   for (const [state, label, detail, actionLabel] of [
-    ["disabled", "Pending", pendingDetail, "Open settings"],
+    ["disabled", "Pending", pendingDetail, "Enable"],
     ["notFound", "Not found", null, null],
-    ["outdated", "Update needed", outdatedDetail, "Go to update"],
+    ["outdated", "Update needed", outdatedDetail, "Update"],
+    ["overwritten", "Overwritten by update", overwrittenDetail, "Go to re-enable"],
     ["unreadable", "Unreadable", null, null],
   ] as const) {
     const app = await desktop({ "fixture.diagnoseAgentsWindowState": state });
@@ -1796,24 +1863,50 @@ test("takeover self-check renders Agents window states accurately, navigates to 
     await app.press("settings-tab-proxy");
     await app.press("cursor-takeover-check");
     expect(app.shows(`cursor-diag-agents-window >> text:${label}`)).toBe(true);
+    if (state === "overwritten") {
+      expect(app.shows("cursor-diag-summary >> text:Agents hook overwritten")).toBe(true);
+      expect(app.texts()).toContain(
+        "Cursor’s update overwrote daemon.cjs; re-enable the Agents window hook below. Live Cursor traffic or settings are also still pending.",
+      );
+    }
     if (state !== "disabled") {
       expect(app.shows("cursor-diag-agents-window >> text:Pending")).toBe(false);
     }
     expect(app.shows("cursor-diag-agents-window-detail")).toBe(detail !== null);
     expect(app.shows("cursor-diag-agents-action")).toBe(actionLabel !== null);
+    expect(app.shows("cursor-diag-agents-advanced")).toBe(state !== "notFound" && state !== "overwritten");
     if (detail && actionLabel) {
       expect(app.texts()).toContain(detail);
       expect(app.accessibility("cursor-diag-agents-action")?.name).toBe(actionLabel);
-      await app.press("cursor-diag-agents-action");
-      expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
-      expect(app.accessibility("settings-tab-models")?.checked).toBe("true");
+      if (state === "overwritten") {
+        // Overwritten routes manually to Models settings without implicitly re-patching.
+        await app.press("cursor-diag-agents-action");
+        expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+        expect(app.accessibility("settings-tab-models")?.checked).toBe("true");
+        expect(app.storage()["fixture.advancedOps"]).toBeUndefined();
+      } else {
+        // First-time enable / outdated update operate in place, refresh the report, and show restart notice.
+        await app.press("cursor-diag-agents-action");
+        expect(app.shows("cursor-takeover-diagnostic")).toBe(true);
+        expect(app.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+        expect(app.shows("cursor-diag-agents-action")).toBe(false);
+        expect(app.shows("cursor-diag-agents-restart-hint")).toBe(true);
+        expect(app.texts().join(" ")).toContain("Restart Cursor");
+        expect(JSON.parse(app.storage()["fixture.advancedOps"])).toContain("setAgentsWindowEnabled:true");
+
+        // Secondary link still opens Models & Integrations for full management.
+        await app.press("cursor-diag-agents-advanced");
+        expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+        expect(app.accessibility("settings-tab-models")?.checked).toBe("true");
+      }
     } else {
       expect(app.texts()).not.toContain(pendingDetail);
       expect(app.texts()).not.toContain(outdatedDetail);
+      expect(app.texts()).not.toContain(overwrittenDetail);
     }
   }
 
-  // Without advanced settings support, the Agents window shortcut button is omitted.
+  // Without advanced settings support, both the in-place action and advanced shortcut are omitted.
   const noAdvanced = await open("./src/fixtures/Desktop.tsx", {
     platform: "macos", width: 1120, height: 760, locale: "en-US",
     host: { params: { advanced: false } },
@@ -1825,6 +1918,7 @@ test("takeover self-check renders Agents window states accurately, navigates to 
   await noAdvanced.press("cursor-takeover-check");
   expect(noAdvanced.shows("cursor-diag-agents-window-detail")).toBe(true);
   expect(noAdvanced.shows("cursor-diag-agents-action")).toBe(false);
+  expect(noAdvanced.shows("cursor-diag-agents-advanced")).toBe(false);
 
   // Initial failure shows a floating toast without opening a dialog or shifting card height, and retrying succeeds.
   const failing = await desktop({ "fixture.diagnoseTakeoverError": "diagnose failed" });
@@ -1846,6 +1940,319 @@ test("takeover self-check renders Agents window states accurately, navigates to 
   await failing.press("cursor-takeover-recheck");
   expect(failing.shows("cursor-takeover-diagnostic-error")).toBe(true);
   expect(failing.shows("cursor-takeover-diagnostic")).toBe(false);
+});
+
+test("takeover self-check guards Agents window enable on untrusted CA and expands macOS and terminal permission guidance in place", async () => {
+  // 1. CA not ready disables in-place enable and explains prerequisite clearly.
+  const untrusted = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.caState": "untrusted", "fixture.diagnoseAgentsWindowState": "disabled" },
+  });
+  await untrusted.press("nav-settings");
+  await untrusted.press("settings-tab-proxy");
+  await untrusted.press("cursor-takeover-check");
+  expect(untrusted.shows("cursor-diag-agents-action")).toBe(true);
+  expect(untrusted.enabled("cursor-diag-agents-action")).toBe(false);
+  expect(untrusted.texts().join(" ")).toContain("Install and trust the local root CA");
+
+  // 2. macOS permission block expands App Management button, select-all command, and Retry enable in place.
+  const mac = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {}, clipboard: "unchanged",
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await mac.press("cursor-toggle");
+  await mac.press("nav-settings");
+  await mac.press("settings-tab-proxy");
+  await mac.press("cursor-takeover-check");
+  await mac.press("cursor-diag-agents-action");
+  expect(mac.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(mac.shows("cursor-diag-agents-app-mgmt")).toBe(true);
+  expect(mac.shows("cursor-diag-agents-run")).toBe(false);
+  expect(mac.shows("cursor-diag-agents-cmd")).toBe(true);
+  expect(mac.shows("cursor-diag-agents-retry")).toBe(true);
+
+  await mac.press("cursor-diag-agents-app-mgmt");
+  await mac.press("cursor-diag-agents-cmd-copy");
+  expect(mac.accessibility("cursor-diag-agents-cmd-copy")?.selected).toBe(true);
+  expect(mac.accessibility("cursor-diag-agents-cmd-hint")?.name).toContain("⌘C");
+  expect(mac.clipboard()).toBe("unchanged");
+  expect(JSON.parse(mac.storage()["fixture.advancedOps"])).toContain("openAppManagementSettings");
+
+  // After user grants permission, Retry enable succeeds in place and shows restart notice.
+  await mac.host.send("setAgentsWindowPermissionMode", { mode: "none" });
+  await mac.press("cursor-diag-agents-retry");
+  expect(mac.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(mac.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(mac.shows("cursor-diag-agents-restart-hint")).toBe(true);
+
+  // 3. Linux/Windows permission block on outdated hook shows Run in Terminal, Retry update,
+  //    handles failed/still-pending terminal runs with inline error, disables guidance during recheck,
+  //    and shows Updating… while running.
+  const linux = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {}, clipboard: "unchanged",
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "outdated",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await linux.press("cursor-toggle");
+  await linux.press("nav-settings");
+  await linux.press("settings-tab-proxy");
+  await linux.press("cursor-takeover-check");
+  await linux.press("cursor-diag-agents-action");
+  expect(linux.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(linux.shows("cursor-diag-agents-run")).toBe(true);
+  expect(linux.shows("cursor-diag-agents-app-mgmt")).toBe(false);
+  expect(linux.accessibility("cursor-diag-agents-retry")?.name).toBe("Retry update");
+  await linux.press("cursor-diag-agents-cmd-copy");
+  expect(linux.accessibility("cursor-diag-agents-cmd-hint")?.name).toContain("Ctrl+C");
+  expect(linux.clipboard()).toBe("unchanged");
+
+  // During an in-flight recheck, guidance controls are disabled to prevent concurrent state races.
+  await linux.host.send("setDiagnoseOverride", { slowMs: 300 });
+  await linux.press("cursor-takeover-recheck");
+  expect(linux.enabled("cursor-diag-agents-run")).toBe(false);
+  expect(linux.enabled("cursor-diag-agents-retry")).toBe(false);
+  expect(linux.enabled("cursor-diag-agents-cmd-copy")).toBe(false);
+  await linux.wait(400);
+  await linux.host.send("setDiagnoseOverride", null);
+
+  // If runAgentsWindowCommand throws, inline error appears while guidance stays visible.
+  await linux.host.send("setAgentsWindowError", { target: "run", reason: "pkexec cancelled" });
+  await linux.press("cursor-diag-agents-run");
+  expect(linux.shows("cursor-diag-agents-error")).toBe(true);
+  expect(linux.shows("cursor-diag-agents-guidance")).toBe(true);
+
+  // If runAgentsWindowCommand resolves without clearing pendingAction, inline error still appears (no silent failure).
+  await linux.host.send("setAgentsWindowPermissionMode", { mode: "terminal", runStaysPending: true });
+  await linux.press("cursor-diag-agents-run");
+  expect(linux.shows("cursor-diag-agents-error")).toBe(true);
+  expect(linux.shows("cursor-diag-agents-guidance")).toBe(true);
+
+  // When runAgentsWindowCommand succeeds on an outdated hook, action shows "Updating…" while in-flight,
+  // clears guidance & error, refreshes report to OK, and displays restart notice.
+  await linux.host.send("setAgentsWindowPermissionMode", { mode: "terminal", slowMs: 300, runStaysPending: false });
+  await linux.press("cursor-diag-agents-run");
+  expect(linux.accessibility("cursor-diag-agents-action")?.name).toBe("Updating…");
+  await linux.wait(400);
+  expect(JSON.parse(linux.storage()["fixture.advancedOps"])).toContain("runAgentsWindowCommand");
+  expect(linux.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(linux.shows("cursor-diag-agents-error")).toBe(false);
+  expect(linux.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(linux.shows("cursor-diag-agents-restart-hint")).toBe(true);
+
+  // 4. Error handling, external-enabled cleanup, and closing dialog while enable is in-flight.
+  const errApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.diagnoseAgentsWindowState": "disabled" },
+  });
+  await errApp.press("cursor-toggle");
+  await errApp.press("nav-settings");
+  await errApp.press("settings-tab-proxy");
+  await errApp.press("cursor-takeover-check");
+
+  // Generic enable error surfaces inline alert.
+  await errApp.host.send("setAgentsWindowError", { target: "enable", reason: "disk full" });
+  await errApp.press("cursor-diag-agents-action");
+  expect(errApp.accessibility("cursor-diag-agents-error")?.name).toContain("Could not update the Agents window hook");
+
+  // Backend CA-trust error maps to CA prerequisite copy.
+  await errApp.host.send("setAgentsWindowError", { target: "enable", reason: "trust the local CA before enabling Agents Window takeover" });
+  await errApp.press("cursor-diag-agents-action");
+  expect(errApp.accessibility("cursor-diag-agents-error")?.name).toContain("Install and trust the local root CA");
+
+  // External transition to enabled (without guidance ever opening) clears agentsError on recheck without showing restart hint.
+  await errApp.host.send("setAgentsWindowExternalState", { state: "enabled", pendingAction: null, manualCommand: null });
+  await errApp.press("cursor-takeover-recheck");
+  expect(errApp.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(errApp.shows("cursor-diag-agents-error")).toBe(false);
+  expect(errApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+
+  // Closing the dialog while setAgentsWindowEnabled is in-flight does not resurrect it or throw.
+  await errApp.host.send("setAgentsWindowExternalState", { state: "disabled", pendingAction: null, manualCommand: null });
+  await errApp.press("cursor-takeover-recheck");
+  await errApp.host.send("setAgentsWindowPermissionMode", { mode: "none", slowMs: 350 });
+  await errApp.press("cursor-diag-agents-action");
+  expect(errApp.accessibility("cursor-diag-agents-action")?.name).toBe("Enabling…");
+  await errApp.press("cursor-takeover-close");
+  expect(errApp.shows("cursor-takeover-diagnostic")).toBe(false);
+  await errApp.wait(450);
+  expect(errApp.shows("cursor-takeover-diagnostic")).toBe(false);
+});
+
+test("takeover self-check recheck shows restart notice after manual permission-blocked apply/update and clears stale guidance without false positives", async () => {
+  // 1. Permission blocked on disabled -> unchanged recheck keeps guidance without restart hint ->
+  //    failed retry keeps guidance without restart hint -> manual enable + recheck clears guidance/error
+  //    and shows restart hint -> close & reopen + normal enabled recheck shows neither.
+  const disabledApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await disabledApp.press("cursor-toggle");
+  await disabledApp.press("nav-settings");
+  await disabledApp.press("settings-tab-proxy");
+  await disabledApp.press("cursor-takeover-check");
+  await disabledApp.press("cursor-diag-agents-action");
+  expect(disabledApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+
+  // Recheck while still blocked/disabled keeps guidance and does not show restart hint or trigger patch writes.
+  const opsBeforeRecheck = JSON.parse(disabledApp.storage()["fixture.advancedOps"]);
+  await disabledApp.press("cursor-takeover-recheck");
+  expect(disabledApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+  expect(JSON.parse(disabledApp.storage()["fixture.advancedOps"])).toEqual(opsBeforeRecheck);
+
+  // Failed retry keeps guidance visible and does not show restart hint.
+  await disabledApp.host.send("setAgentsWindowError", { target: "enable", reason: "permission denied" });
+  await disabledApp.press("cursor-diag-agents-retry");
+  expect(disabledApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-error")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+
+  // User completes manual enable outside the app, then clicks Recheck: guidance & error clear and restart notice appears.
+  const opsBeforeManualRecheck = JSON.parse(disabledApp.storage()["fixture.advancedOps"]);
+  await disabledApp.host.send("setAgentsWindowExternalState", { state: "enabled", pendingAction: null, manualCommand: null });
+  await disabledApp.press("cursor-takeover-recheck");
+  expect(disabledApp.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(disabledApp.shows("cursor-diag-agents-error")).toBe(false);
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(true);
+  expect(JSON.parse(disabledApp.storage()["fixture.advancedOps"])).toEqual(opsBeforeManualRecheck);
+
+  // Closing and reopening while already enabled shows no restart notice, and normal recheck does not falsely trigger it.
+  await disabledApp.press("cursor-takeover-close");
+  await disabledApp.press("cursor-takeover-check");
+  expect(disabledApp.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(disabledApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+  await disabledApp.press("cursor-takeover-recheck");
+  expect(disabledApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+
+  // 2. Permission blocked on outdated -> manual update outside the app + recheck clears guidance and shows restart notice.
+  const outdatedApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "outdated",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await outdatedApp.press("cursor-toggle");
+  await outdatedApp.press("nav-settings");
+  await outdatedApp.press("settings-tab-proxy");
+  await outdatedApp.press("cursor-takeover-check");
+  await outdatedApp.press("cursor-diag-agents-action");
+  expect(outdatedApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  expect(outdatedApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+  await outdatedApp.host.send("setAgentsWindowExternalState", { state: "enabled", pendingAction: null, manualCommand: null });
+  await outdatedApp.press("cursor-takeover-recheck");
+  expect(outdatedApp.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(outdatedApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(outdatedApp.shows("cursor-diag-agents-restart-hint")).toBe(true);
+
+  // 3. Stale permission guidance clears without restart notice if recheck discovers notFound, unreadable, or overwritten.
+  for (const nextState of ["notFound", "unreadable", "overwritten"] as const) {
+    const staleApp = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+      storage: {
+        "fixture.diagnoseAgentsWindowState": "disabled",
+        "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+      },
+    });
+    await staleApp.press("cursor-toggle");
+    await staleApp.press("nav-settings");
+    await staleApp.press("settings-tab-proxy");
+    await staleApp.press("cursor-takeover-check");
+    await staleApp.press("cursor-diag-agents-action");
+    expect(staleApp.shows("cursor-diag-agents-guidance")).toBe(true);
+    await staleApp.host.send("setAgentsWindowExternalState", { state: nextState, pendingAction: null, manualCommand: null });
+    await staleApp.press("cursor-takeover-recheck");
+    expect(staleApp.shows("cursor-diag-agents-guidance")).toBe(false);
+    expect(staleApp.shows("cursor-diag-agents-restart-hint")).toBe(false);
+  }
+});
+
+test("advanced Agents window shows restart notice on enable, update, run-in-terminal, and manual refresh, and updates reactively across locales", async () => {
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.diagnoseAgentsWindowState": "outdated" },
+  });
+  await app.press("nav-settings");
+  await app.press("settings-tab-models");
+  expect(app.shows("advanced-agents-window-update")).toBe(true);
+  expect(app.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // Updating outdated hook shows inline restart notice.
+  await app.press("advanced-agents-window-update");
+  expect(app.shows("advanced-agents-window-restart-hint")).toBe(true);
+  expect(app.texts().join(" ")).toContain("Restart Cursor");
+
+  // Switching locale to zh-CN updates the restart notice and CA UI reactively.
+  await app.press("settings-tab-general");
+  await app.press("settings-language-zh-CN");
+  await app.press("settings-tab-models");
+  expect(app.shows("advanced-agents-window-restart-hint")).toBe(true);
+  expect(app.texts().join(" ")).toContain("请重启 Cursor");
+
+  // Toggling off clears the restart notice; toggling on restores it.
+  await app.press("advanced-agents-window-toggle");
+  expect(app.shows("advanced-agents-window-restart-hint")).toBe(false);
+  await app.press("advanced-agents-window-toggle");
+  expect(app.shows("advanced-agents-window-restart-hint")).toBe(true);
+
+  // Proxy tab CA button switches cleanly between zh-CN and en-US.
+  await app.host.send("setCaState", { state: "untrusted" });
+  await app.press("settings-tab-proxy");
+  expect(app.accessibility("cursor-ca-install")?.name).toBe("一键安装并信任根证书");
+  expect(app.accessibility("cursor-ca-recheck")?.name).toBe("重新检测");
+  await app.press("settings-tab-general");
+  await app.press("settings-language-en-US");
+  await app.press("settings-tab-proxy");
+  expect(app.accessibility("cursor-ca-install")?.name).toBe("Install & trust root CA");
+  expect(app.accessibility("cursor-ca-recheck")?.name).toBe("Recheck");
+
+  // Run-in-terminal success in AdvancedSettings shows restart notice.
+  const termApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await termApp.press("nav-settings");
+  await termApp.press("settings-tab-models");
+  await termApp.press("advanced-agents-window-toggle");
+  expect(termApp.shows("advanced-agents-window-run")).toBe(true);
+  expect(termApp.shows("advanced-agents-window-restart-hint")).toBe(false);
+  await termApp.press("advanced-agents-window-run");
+  expect(termApp.shows("advanced-agents-window-restart-hint")).toBe(true);
+
+  // Manual command run externally + clicking Refresh transitions pendingAction:"apply" -> enabled and shows restart notice.
+  const refreshApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await refreshApp.press("nav-settings");
+  await refreshApp.press("settings-tab-models");
+  await refreshApp.press("advanced-agents-window-toggle");
+  expect(refreshApp.shows("advanced-agents-window-app-mgmt")).toBe(true);
+  expect(refreshApp.shows("advanced-agents-window-restart-hint")).toBe(false);
+  await refreshApp.host.send("setAgentsWindowExternalState", {
+    state: "enabled",
+    pendingAction: null,
+    manualCommand: null,
+  });
+  await refreshApp.press("advanced-integrations-refresh");
+  expect(refreshApp.shows("advanced-agents-window-restart-hint")).toBe(true);
 });
 
 test("takeover self-check supports backdrop dismissal, in-place recheck, cancellation on close, live-state dismissal, and zh-CN unattached layout", async () => {
@@ -1940,8 +2347,8 @@ test("takeover self-check supports backdrop dismissal, in-place recheck, cancell
   expect(zh.shows("cursor-diag-roundtrip >> text:异常")).toBe(true);
   expect(zh.shows("cursor-diag-roundtrip-detail")).toBe(false);
   expect(zh.texts().join(" ")).not.toContain("Local backend is not attached");
-  expect(zh.texts()).toContain("Hook 版本已过旧（请在模型设置中更新以支持官方模型和 Agents 窗口）");
-  expect(zh.accessibility("cursor-diag-agents-action")?.name).toBe("前往更新");
+  expect(zh.texts()).toContain("Hook 版本已过旧（可直接原地更新以支持官方模型和 Agents 窗口）");
+  expect(zh.accessibility("cursor-diag-agents-action")?.name).toBe("更新");
   expect(zh.layout("cursor-takeover-diagnostic-backdrop")).toMatchObject({ width: 820, height: 558 });
   for (const id of [
     "cursor-takeover-diagnostic", "cursor-diag-title", "cursor-diag-summary", "cursor-diag-summary-hint",
@@ -1964,4 +2371,901 @@ test("takeover self-check supports backdrop dismissal, in-place recheck, cancell
   });
   await zh.press("cursor-takeover-recheck");
   expect(zh.layout("cursor-diag-roundtrip-detail")).toMatchObject({ hidden: false, clipped: false });
+
+  // Overwritten Agents window hook warns in the top summary (even when all core checks pass)
+  // and highlights the zh-CN warning card without clipping at 820x558.
+  await zh.host.send("setDiagnoseOverride", {
+    backendAttached: true,
+    proxyRoundtripOk: true,
+    proxyRoundtripMs: 6,
+    proxyRoundtripError: null,
+    observedRequests: 3,
+    lastObservedPath: "/aiserver.v1.InferenceService/RunInferenceSSE",
+    agentsWindowState: "overwritten",
+  });
+  await zh.press("cursor-takeover-recheck");
+  expect(zh.shows("cursor-diag-summary >> text:Agents 补丁已失效")).toBe(true);
+  expect(zh.texts()).toContain("核心链路正常，但 Cursor 更新覆盖了 daemon.cjs，请在下方重新启用 Agents 窗口补丁。");
+  expect(zh.shows("cursor-diag-agents-window >> text:已被更新覆盖")).toBe(true);
+  expect(zh.texts()).toContain("Cursor 更新覆盖了 daemon.cjs，此前启用的补丁已失效，请前往模型设置重新启用。");
+  expect(zh.accessibility("cursor-diag-agents-action")?.name).toBe("前往重新启用");
+  for (const id of [
+    "cursor-diag-summary",
+    "cursor-diag-summary-hint",
+    "cursor-diag-agents-window-card",
+    "cursor-diag-agents-window",
+    "cursor-diag-agents-window-detail",
+    "cursor-diag-agents-action",
+  ]) {
+    expect(zh.layout(id)).toMatchObject({ hidden: false, clipped: false });
+  }
+});
+
+test("advanced settings displays disabled, outdated, and Cursor-overwritten Agents window states with actions", async () => {
+  // Disabled state: no overwritten notice, switch turns it on.
+  const disabledApp = await desktop({
+    "fixture.advanced": JSON.stringify({ agentsWindow: { state: "disabled" } }),
+  });
+  await disabledApp.press("nav-settings");
+  await disabledApp.press("settings-tab-models");
+  expect(disabledApp.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+  expect(disabledApp.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(disabledApp.shows("advanced-agents-window-update")).toBe(false);
+  expect(disabledApp.accessibility("advanced-agents-window-toggle")?.checked).toBe("false");
+  await disabledApp.press("advanced-agents-window-toggle");
+  expect(disabledApp.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(JSON.parse(disabledApp.storage()["fixture.advancedOps"] ?? "[]")).toContain("setAgentsWindowEnabled:true");
+
+  // Outdated state: shows Update button and no overwritten notice.
+  const outdatedApp = await desktop({
+    "fixture.advanced": JSON.stringify({ agentsWindow: { state: "outdated" } }),
+  });
+  await outdatedApp.press("nav-settings");
+  await outdatedApp.press("settings-tab-models");
+  expect(outdatedApp.accessibility("advanced-agents-window-status")?.name).toBe("Update needed");
+  expect(outdatedApp.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(outdatedApp.shows("advanced-agents-window-update")).toBe(true);
+  expect(outdatedApp.accessibility("advanced-agents-window-toggle")?.checked).toBe("true");
+  await outdatedApp.press("advanced-agents-window-update");
+  expect(outdatedApp.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(JSON.parse(outdatedApp.storage()["fixture.advancedOps"] ?? "[]")).toContain("setAgentsWindowEnabled:true");
+
+  // Overwritten state: shows highlighted notice with Re-enable and Turn off actions.
+  const overwrittenReenable = await desktop({
+    "fixture.advanced": JSON.stringify({ agentsWindow: { state: "overwritten" } }),
+  });
+  await overwrittenReenable.press("nav-settings");
+  await overwrittenReenable.press("settings-tab-models");
+  expect(overwrittenReenable.accessibility("advanced-agents-window-status")?.name).toBe("Overwritten by update");
+  expect(overwrittenReenable.shows("advanced-agents-window-overwritten-notice")).toBe(true);
+  expect(overwrittenReenable.shows("advanced-agents-window-restart-hint")).toBe(false);
+  expect(overwrittenReenable.texts()).toContain(
+    "Cursor’s update overwrote daemon.cjs and cleared the previously enabled hook. Re-enable it manually, or turn it off if you no longer need it.",
+  );
+  expect(overwrittenReenable.accessibility("advanced-agents-window-toggle")?.checked).toBe("false");
+  await overwrittenReenable.press("advanced-agents-window-reenable");
+  expect(overwrittenReenable.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(overwrittenReenable.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(overwrittenReenable.shows("advanced-agents-window-restart-hint")).toBe(true);
+  expect(JSON.parse(overwrittenReenable.storage()["fixture.advancedOps"] ?? "[]")).toContain("setAgentsWindowEnabled:true");
+
+  // Overwritten state: Turn off clears the overwritten intent without re-patching, unclipped at 820x558 in zh-CN.
+  const overwrittenDismiss = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "zh-CN",
+    storage: { "fixture.advanced": JSON.stringify({ agentsWindow: { state: "overwritten" } }) },
+  });
+  await overwrittenDismiss.press("nav-settings");
+  await overwrittenDismiss.press("settings-tab-models");
+  await overwrittenDismiss.scroll("settings-scroll", 400);
+  expect(overwrittenDismiss.accessibility("advanced-agents-window-status")?.name).toBe("已被更新覆盖");
+  expect(overwrittenDismiss.shows("advanced-agents-window-overwritten-notice")).toBe(true);
+  expect(overwrittenDismiss.texts()).toContain(
+    "检测到 Cursor 更新覆盖了 daemon.cjs，此前启用的补丁已失效。请手动重新启用，或选择不再启用以关闭提示。",
+  );
+  for (const id of [
+    "advanced-agents-window-status",
+    "advanced-agents-window-overwritten-notice",
+    "advanced-agents-window-reenable",
+    "advanced-agents-window-dismiss",
+  ]) {
+    expect(overwrittenDismiss.layout(id)).toMatchObject({ hidden: false, clipped: false });
+  }
+  await overwrittenDismiss.press("advanced-agents-window-dismiss");
+  expect(overwrittenDismiss.accessibility("advanced-agents-window-status")?.name).toBe("未启用");
+  expect(overwrittenDismiss.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(overwrittenDismiss.shows("advanced-agents-window-restart-hint")).toBe(false);
+  expect(JSON.parse(overwrittenDismiss.storage()["fixture.advancedOps"] ?? "[]")).toContain("setAgentsWindowEnabled:false");
+});
+
+test("joint integration: core failure priority over overwritten, permission-blocked overwritten re-enable, CA recovery, restart hints, and Fast preset persistence", async () => {
+  // 1. When CA is untrusted AND Agents window was overwritten, core failure takes priority in summary
+  //    at 820x558, overwritten still routes manually to Settings without implicit writes,
+  //    re-enable fails safely without restart hint, and Turn off clears overwritten even while CA is untrusted.
+  const corePriority = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 820, height: 558, locale: "en-US", clock: {},
+    storage: {
+      "fixture.caState": "untrusted",
+      "fixture.diagnoseAgentsWindowState": "overwritten",
+    },
+  });
+  await corePriority.press("nav-settings");
+  await corePriority.press("settings-tab-proxy");
+  await corePriority.press("cursor-takeover-check");
+  expect(corePriority.shows("cursor-diag-summary >> text:Agents hook overwritten")).toBe(false);
+  expect(corePriority.shows("cursor-diag-summary >> text:3 issues found")).toBe(true);
+  expect(corePriority.texts()).toContain("Fix the highlighted core checks below to restore takeover.");
+  expect(corePriority.shows("cursor-diag-agents-window >> text:Overwritten by update")).toBe(true);
+  expect(corePriority.accessibility("cursor-diag-agents-action")?.name).toBe("Go to re-enable");
+  expect(corePriority.shows("cursor-diag-agents-advanced")).toBe(false);
+  expect(corePriority.storage()["fixture.advancedOps"]).toBeUndefined();
+
+  await corePriority.press("cursor-diag-agents-action");
+  expect(corePriority.shows("cursor-takeover-diagnostic")).toBe(false);
+  expect(corePriority.accessibility("settings-tab-models")?.checked).toBe("true");
+  expect(corePriority.shows("advanced-agents-window-overwritten-notice")).toBe(true);
+  expect(corePriority.storage()["fixture.advancedOps"]).toBeUndefined();
+
+  // Clicking Re-enable while CA is untrusted rejects with CA guidance (not generic permission error)
+  // and does not falsely show restart hint.
+  await corePriority.press("advanced-agents-window-reenable");
+  expect(corePriority.accessibility("advanced-agents-window-status")?.name).toBe("Overwritten by update");
+  expect(corePriority.shows("advanced-agents-window-restart-hint")).toBe(false);
+  expect(corePriority.accessibility("advanced-toast")?.name).toContain("Install and trust the local root CA");
+  expect(corePriority.accessibility("advanced-toast")?.name).not.toContain("Check permissions");
+
+  // Clicking Turn off succeeds even while CA is untrusted, clearing overwritten state with no restart hint.
+  await corePriority.press("advanced-agents-window-dismiss");
+  expect(corePriority.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+  expect(corePriority.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(corePriority.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // Clicking toggle to enable while CA is untrusted also surfaces CA guidance (not generic permission error).
+  await corePriority.press("advanced-agents-window-toggle");
+  expect(corePriority.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+  expect(corePriority.shows("advanced-agents-window-restart-hint")).toBe(false);
+  expect(corePriority.accessibility("advanced-toast")?.name).toContain("Install and trust the local root CA");
+  expect(corePriority.accessibility("advanced-toast")?.name).not.toContain("Check permissions");
+
+  // 2. Permission-blocked overwritten re-enable in AdvancedSettings does not show restart hint until
+  //    manual completion + Refresh; ordinary refresh without pendingApply does not false-positive;
+  //    subsequent overwrite clears any stale restart hint.
+  const permOverwritten = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.advanced": JSON.stringify({
+        agentsWindow: { state: "overwritten" },
+        agentsWindowPermissionMode: "macos",
+      }),
+    },
+  });
+  await permOverwritten.press("nav-settings");
+  await permOverwritten.press("settings-tab-models");
+  await permOverwritten.press("advanced-agents-window-reenable");
+  expect(permOverwritten.accessibility("advanced-agents-window-status")?.name).toBe("Overwritten by update");
+  expect(permOverwritten.shows("advanced-agents-window-app-mgmt")).toBe(true);
+  expect(permOverwritten.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(permOverwritten.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // Refresh while still overwritten/pending keeps restart hint hidden.
+  await permOverwritten.press("advanced-integrations-refresh");
+  expect(permOverwritten.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // After manual apply outside app, Refresh clears overwritten notice and shows restart hint.
+  await permOverwritten.host.send("setAgentsWindowExternalState", {
+    state: "enabled",
+    pendingAction: null,
+    manualCommand: null,
+  });
+  await permOverwritten.press("advanced-integrations-refresh");
+  expect(permOverwritten.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(permOverwritten.shows("advanced-agents-window-overwritten-notice")).toBe(false);
+  expect(permOverwritten.shows("advanced-agents-window-restart-hint")).toBe(true);
+
+  // A subsequent Cursor update overwrite detected on Refresh clears the old restart hint.
+  await permOverwritten.host.send("setAgentsWindowExternalState", {
+    state: "overwritten",
+    pendingAction: null,
+    manualCommand: null,
+  });
+  await permOverwritten.press("advanced-integrations-refresh");
+  expect(permOverwritten.accessibility("advanced-agents-window-status")?.name).toBe("Overwritten by update");
+  expect(permOverwritten.shows("advanced-agents-window-overwritten-notice")).toBe(true);
+  expect(permOverwritten.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // Ordinary refresh from overwritten -> enabled WITHOUT pendingAction:"apply" must NOT falsely show restart hint.
+  await permOverwritten.host.send("setAgentsWindowExternalState", {
+    state: "enabled",
+    pendingAction: null,
+    manualCommand: null,
+  });
+  await permOverwritten.press("advanced-integrations-refresh");
+  expect(permOverwritten.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(permOverwritten.shows("advanced-agents-window-restart-hint")).toBe(false);
+
+  // 3. One-click CA install unblocks in-place Agents window enable in self-check,
+  //    and Fast model preset persistence works cleanly in the same Desktop session.
+  const caToAgents = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.caState": "missing",
+      "fixture.caInstallOutcome": "trusted",
+      "fixture.diagnoseAgentsWindowState": "disabled",
+    },
+  });
+  await caToAgents.press("nav-settings");
+  await caToAgents.press("settings-tab-proxy");
+  await caToAgents.press("cursor-takeover-check");
+  expect(caToAgents.enabled("cursor-diag-agents-action")).toBe(false);
+  expect(caToAgents.texts().join(" ")).toContain("Install and trust the local root CA");
+  await caToAgents.press("cursor-takeover-close");
+
+  await caToAgents.press("cursor-ca-install");
+  expect(caToAgents.accessibility("cursor-ca-state")?.name).toBe("CA trusted");
+  await caToAgents.press("cursor-toggle");
+  await caToAgents.press("cursor-takeover-check");
+  expect(caToAgents.enabled("cursor-diag-agents-action")).toBe(true);
+  await caToAgents.press("cursor-diag-agents-action");
+  expect(caToAgents.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(caToAgents.shows("cursor-diag-agents-restart-hint")).toBe(true);
+  await caToAgents.press("cursor-takeover-close");
+
+  // Coexistence with model-level Fast preset persistence (default off -> enable -> readback).
+  await caToAgents.press("nav-models");
+  await caToAgents.press("models-settings-alpha");
+  expect(caToAgents.accessibility("limits-fast")?.checked).toBe("true");
+  expect(caToAgents.accessibility("limits-default-fast")?.checked).toBe("false");
+  await caToAgents.press("limits-default-fast");
+  await caToAgents.press("limits-save");
+  expect(JSON.parse(caToAgents.storage()["fixture.limitsSaved"])).toEqual({
+    id: "alpha",
+    contextWindowTokens: "",
+    maxOutputTokens: "",
+    defaultFast: true,
+  });
+  await caToAgents.press("models-settings-alpha");
+  expect(caToAgents.accessibility("limits-default-fast")?.checked).toBe("true");
+});
+
+test("review regressions: AdvancedSettings CA error & reload/mutation concurrency, and self-check permission guidance copy/command/820x558 layout across EN and ZH", async () => {
+  // 1. AdvancedSettings: pending Apply -> CA becomes untrusted -> Run in Terminal shows CA guidance (not generic permission error).
+  const caRunApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await caRunApp.press("nav-settings");
+  await caRunApp.press("settings-tab-models");
+  await caRunApp.press("advanced-agents-window-toggle");
+  expect(caRunApp.shows("advanced-agents-window-run")).toBe(true);
+  expect(caRunApp.accessibility("advanced-agents-window-cmd")?.name).toBe(
+    "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+  );
+  await caRunApp.host.send("setCaState", { state: "untrusted", silent: true });
+  await caRunApp.press("advanced-agents-window-run");
+  expect(caRunApp.shows("advanced-agents-window-restart-hint")).toBe(false);
+  expect(caRunApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(caRunApp.shows("advanced-agents-window-run")).toBe(false);
+  expect(caRunApp.shows("advanced-agents-window-ca-required")).toBe(true);
+  expect(caRunApp.accessibility("advanced-toast")?.name).toContain("Install and trust the local root CA");
+  expect(caRunApp.accessibility("advanced-toast")?.name).not.toContain("Check permissions");
+
+  // 2. AdvancedSettings: background refresh during an in-flight mutation defers until mutation commits
+  //    and never overwrites the new Enabled state or clears the restart notice.
+  const raceApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.diagnoseAgentsWindowState": "disabled" },
+  });
+  await raceApp.press("nav-settings");
+  await raceApp.press("settings-tab-models");
+  expect(raceApp.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+  await raceApp.host.send("setAgentsWindowPermissionMode", { mode: "none", slowMs: 250 });
+  await raceApp.host.send("setAdvancedSnapshotDelay", { slowMs: 120 });
+  await raceApp.press("advanced-agents-window-toggle");
+  // Trigger a background invalidation (refreshTick) while setAgentsWindowEnabled(true) is still in flight.
+  await raceApp.wait(50);
+  await raceApp.host.send("setCaState", { state: "ready" });
+  await raceApp.wait(450);
+  expect(raceApp.accessibility("advanced-agents-window-status")?.name).toBe("Enabled");
+  expect(raceApp.shows("advanced-agents-window-restart-hint")).toBe(true);
+
+  // 3. Self-check dialog: permission guidance copy matches Retry enable / Retry update in EN & ZH,
+  //    command matches actual daemon_patch POSIX format (no bogus sudo prefix), and fits unclipped at 820x558.
+  for (const [locale, platformName, state, permissionMode, expectedAction, unexpectedAction] of [
+    ["en-US", "macos", "disabled", "macos", "Retry enable", "Retry update"],
+    ["en-US", "linux", "outdated", "terminal", "Retry update", "Retry enable"],
+    ["zh-CN", "macos", "disabled", "macos", "重试开启", "重试更新"],
+    ["zh-CN", "linux", "outdated", "terminal", "重试更新", "重试开启"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: platformName, width: 820, height: 558, locale, clock: {},
+      storage: {
+        "fixture.diagnoseAgentsWindowState": state,
+        "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: permissionMode }),
+      },
+    });
+    await app.press("cursor-toggle");
+    await app.press("nav-settings");
+    await app.press("settings-tab-proxy");
+    await app.press("cursor-takeover-check");
+    await app.press("cursor-diag-agents-action");
+    await app.scroll("cursor-diag-scroll", 400);
+
+    expect(app.shows("cursor-diag-agents-guidance")).toBe(true);
+    expect(app.accessibility("cursor-diag-agents-retry")?.name).toBe(expectedAction);
+    const guidanceText = app.texts().join(" ");
+    expect(guidanceText).toContain(expectedAction);
+    expect(guidanceText).not.toContain(unexpectedAction);
+    expect(app.accessibility("cursor-diag-agents-cmd")?.name).toBe(
+      "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+    );
+
+    const layoutIds = [
+      "cursor-diag-agents-guidance",
+      "cursor-diag-agents-guidance-text",
+      "cursor-diag-agents-cmd",
+      "cursor-diag-agents-cmd-copy",
+      "cursor-diag-agents-retry",
+      permissionMode === "macos" ? "cursor-diag-agents-app-mgmt" : "cursor-diag-agents-run",
+    ];
+    for (const id of layoutIds) {
+      expect(app.layout(id)).toMatchObject({ hidden: false, clipped: false });
+    }
+
+    // If CA becomes untrusted while terminal guidance is open and user rechecks, stale Apply guidance & command are cleared.
+    if (permissionMode === "terminal") {
+      await app.host.send("setCaState", { state: "untrusted", silent: true });
+      await app.press("cursor-takeover-recheck");
+      expect(app.shows("cursor-diag-agents-guidance")).toBe(false);
+      expect(app.shows("cursor-diag-agents-cmd")).toBe(false);
+      expect(app.shows("cursor-diag-agents-cmd-copy")).toBe(false);
+      expect(app.shows("cursor-diag-agents-run")).toBe(false);
+      expect(app.shows("cursor-diag-agents-retry")).toBe(false);
+      expect(app.enabled("cursor-diag-agents-action")).toBe(false);
+    }
+  }
+});
+
+test("self-check clears stale Apply guidance on CA untrusted/missing/invalid, rejects late stale snapshots/actions, never resurrects on CA recovery, and aligns Proxy & SSH copy at 820x558", async () => {
+  // 1. Expanding Apply guidance then losing CA trust (untrusted / missing / invalid) removes the Apply
+  //    command & controls completely; recovering CA to ready does NOT resurrect stale guidance and allows fresh retry.
+  for (const degradedCa of ["untrusted", "missing", "invalid"] as const) {
+    for (const [platformName, permissionMode, initialState] of [
+      ["macos", "macos", "disabled"],
+      ["linux", "terminal", "outdated"],
+    ] as const) {
+      const app = await open("./src/fixtures/Desktop.tsx", {
+        platform: platformName, width: 820, height: 558, locale: "en-US", clock: {}, clipboard: "unchanged",
+        storage: {
+          "fixture.diagnoseAgentsWindowState": initialState,
+          "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: permissionMode }),
+        },
+      });
+      await app.press("cursor-toggle");
+      await app.press("nav-settings");
+      await app.press("settings-tab-proxy");
+      await app.press("cursor-takeover-check");
+      await app.press("cursor-diag-agents-action");
+      await app.scroll("cursor-diag-scroll", 400);
+      expect(app.shows("cursor-diag-agents-guidance")).toBe(true);
+      expect(app.shows("cursor-diag-agents-cmd")).toBe(true);
+      expect(app.shows("cursor-diag-agents-cmd-copy")).toBe(true);
+
+      await app.host.send("setCaState", { state: degradedCa, silent: true });
+      await app.press("cursor-takeover-recheck");
+      expect(app.shows("cursor-diag-agents-guidance")).toBe(false);
+      expect(app.shows("cursor-diag-agents-cmd")).toBe(false);
+      expect(app.shows("cursor-diag-agents-cmd-copy")).toBe(false);
+      expect(app.shows("cursor-diag-agents-app-mgmt")).toBe(false);
+      expect(app.shows("cursor-diag-agents-run")).toBe(false);
+      expect(app.shows("cursor-diag-agents-retry")).toBe(false);
+      expect(app.enabled("cursor-diag-agents-action")).toBe(false);
+      expect(app.texts().join(" ")).not.toContain("apply.sh");
+      expect(app.texts().join(" ")).toContain("Proxy & SSH settings");
+      expect(app.texts().join(" ")).not.toContain("Proxy & Remote");
+      expect(app.layout("cursor-diag-agents-window-detail")).toMatchObject({ hidden: false, clipped: false });
+
+      // CA recovers to ready: stale guidance must NOT resurrect; fresh Enable/Update action is offered.
+      await app.host.send("setCaState", { state: "ready", silent: true });
+      await app.press("cursor-takeover-recheck");
+      expect(app.shows("cursor-diag-agents-guidance")).toBe(false);
+      expect(app.shows("cursor-diag-agents-cmd")).toBe(false);
+      expect(app.enabled("cursor-diag-agents-action")).toBe(true);
+
+      // Fresh action now succeeds cleanly once permission is granted and shows restart hint.
+      await app.host.send("setAgentsWindowPermissionMode", { mode: "none" });
+      await app.press("cursor-diag-agents-action");
+      expect(app.shows("cursor-diag-agents-guidance")).toBe(false);
+      expect(app.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+      expect(app.shows("cursor-diag-agents-restart-hint")).toBe(true);
+    }
+  }
+
+  // 2. Backend CA rejection on Run in Terminal while guidance is open immediately clears stale Apply guidance
+  //    and refreshes CA state instead of leaving the old command visible.
+  const backendCaApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await backendCaApp.press("cursor-toggle");
+  await backendCaApp.press("nav-settings");
+  await backendCaApp.press("settings-tab-proxy");
+  await backendCaApp.press("cursor-takeover-check");
+  await backendCaApp.press("cursor-diag-agents-action");
+  expect(backendCaApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  await backendCaApp.host.send("setCaState", { state: "untrusted", silent: true });
+  await backendCaApp.press("cursor-diag-agents-run");
+  expect(backendCaApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(backendCaApp.shows("cursor-diag-agents-cmd")).toBe(false);
+  expect(backendCaApp.enabled("cursor-diag-agents-action")).toBe(false);
+  expect(backendCaApp.texts().join(" ")).toContain("Proxy & SSH settings");
+
+  // 3. Rapid live CA switch (ready -> untrusted -> ready) and reopen never resurrects stale guidance.
+  const rapidApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await rapidApp.press("cursor-toggle");
+  await rapidApp.press("nav-settings");
+  await rapidApp.press("settings-tab-proxy");
+  await rapidApp.press("cursor-takeover-check");
+  await rapidApp.press("cursor-diag-agents-action");
+  expect(rapidApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  await rapidApp.host.send("setCaState", { state: "untrusted" });
+  expect(rapidApp.shows("cursor-takeover-diagnostic")).toBe(false);
+  await rapidApp.host.send("setCaState", { state: "ready" });
+  await rapidApp.press("cursor-takeover-check");
+  expect(rapidApp.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(rapidApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(rapidApp.enabled("cursor-diag-agents-action")).toBe(true);
+
+  // 4. Late stale diagnose snapshot (captured before live CA dropped to untrusted) does NOT open a stale ready dialog.
+  const staleDiagApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: { "fixture.diagnoseAgentsWindowState": "disabled" },
+  });
+  await staleDiagApp.press("nav-settings");
+  await staleDiagApp.press("settings-tab-proxy");
+  await staleDiagApp.host.send("setDiagnoseOverride", { caState: "ready", slowMs: 300 });
+  await staleDiagApp.press("cursor-takeover-check");
+  expect(staleDiagApp.enabled("cursor-takeover-check")).toBe(false);
+  await staleDiagApp.wait(50);
+  await staleDiagApp.host.send("setCaState", { state: "untrusted" });
+  await staleDiagApp.wait(350);
+  expect(staleDiagApp.shows("cursor-takeover-diagnostic")).toBe(false);
+  await staleDiagApp.host.send("setDiagnoseOverride", null);
+
+  // 5. Late stale action result (setAgentsWindowEnabled started while CA was ready, resolves after CA dropped)
+  //    must NOT render Apply guidance.
+  const lateActionApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await lateActionApp.press("cursor-toggle");
+  await lateActionApp.press("nav-settings");
+  await lateActionApp.press("settings-tab-proxy");
+  await lateActionApp.press("cursor-takeover-check");
+  await lateActionApp.host.send("setAgentsWindowPermissionMode", {
+    mode: "terminal",
+    slowMs: 300,
+    staleCaBeforeDelay: false,
+  });
+  await lateActionApp.press("cursor-diag-agents-action");
+  await lateActionApp.wait(50);
+  // Silent CA revocation while enable is in-flight: backend response reflects untrusted CA (or rejects with CA error).
+  await lateActionApp.host.send("setCaState", { state: "untrusted", silent: true });
+  await lateActionApp.wait(350);
+  expect(lateActionApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(lateActionApp.shows("cursor-diag-agents-cmd")).toBe(false);
+  expect(lateActionApp.enabled("cursor-diag-agents-action")).toBe(false);
+
+  // Also cover a truly stale action result that still claims ca:"ready" arriving after live CA dropped and dialog reopened.
+  const staleReadyActionApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await staleReadyActionApp.press("cursor-toggle");
+  await staleReadyActionApp.press("nav-settings");
+  await staleReadyActionApp.press("settings-tab-proxy");
+  await staleReadyActionApp.press("cursor-takeover-check");
+  await staleReadyActionApp.host.send("setAgentsWindowPermissionMode", {
+    mode: "terminal",
+    slowMs: 300,
+    staleCaBeforeDelay: true,
+  });
+  await staleReadyActionApp.press("cursor-diag-agents-action");
+  await staleReadyActionApp.wait(50);
+  await staleReadyActionApp.host.send("setCaState", { state: "untrusted" });
+  expect(staleReadyActionApp.shows("cursor-takeover-diagnostic")).toBe(false);
+  await staleReadyActionApp.host.send("setCaState", { state: "ready" });
+  await staleReadyActionApp.press("cursor-takeover-check");
+  await staleReadyActionApp.wait(350);
+  expect(staleReadyActionApp.shows("cursor-takeover-diagnostic")).toBe(true);
+  expect(staleReadyActionApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(staleReadyActionApp.shows("cursor-diag-agents-cmd")).toBe(false);
+
+  // 6. Real manual completion on disk preserves restart hint on recheck even if CA subsequently becomes untrusted.
+  const completedApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await completedApp.press("cursor-toggle");
+  await completedApp.press("nav-settings");
+  await completedApp.press("settings-tab-proxy");
+  await completedApp.press("cursor-takeover-check");
+  await completedApp.press("cursor-diag-agents-action");
+  expect(completedApp.shows("cursor-diag-agents-guidance")).toBe(true);
+  await completedApp.host.send("setAgentsWindowExternalState", { state: "enabled", pendingAction: null, manualCommand: null });
+  await completedApp.host.send("setCaState", { state: "untrusted", silent: true });
+  await completedApp.press("cursor-takeover-recheck");
+  expect(completedApp.shows("cursor-diag-agents-guidance")).toBe(false);
+  expect(completedApp.shows("cursor-diag-agents-window >> text:OK")).toBe(true);
+  expect(completedApp.shows("cursor-diag-agents-restart-hint")).toBe(true);
+
+  // 7. Locale alignment & 820x558 minimum window non-clipping for en-US ("Proxy & SSH") and zh-CN ("代理与远程")
+  //    across self-check CA guidance, jump to Models tab, and AdvancedSettings CA toast.
+  for (const [locale, tabLabel, expectedCopy, forbiddenCopy] of [
+    ["en-US", "Proxy & SSH", "Proxy & SSH settings", "Proxy & Remote"],
+    ["zh-CN", "代理与远程", "代理与远程设置", "Proxy & Remote"],
+  ] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {},
+      storage: {
+        "fixture.caState": "untrusted",
+        "fixture.diagnoseAgentsWindowState": "disabled",
+      },
+    });
+    await app.press("nav-settings");
+    await app.press("settings-tab-proxy");
+    expect(app.accessibility("settings-tab-proxy")?.name).toBe(tabLabel);
+    expect(app.layout("settings-tab-proxy")).toMatchObject({ hidden: false, clipped: false });
+
+    await app.press("cursor-takeover-check");
+    await app.scroll("cursor-diag-scroll", 400);
+    expect(app.enabled("cursor-diag-agents-action")).toBe(false);
+    expect(app.texts().join(" ")).toContain(expectedCopy);
+    expect(app.texts().join(" ")).not.toContain(forbiddenCopy);
+    for (const id of [
+      "cursor-diag-agents-window",
+      "cursor-diag-agents-window-detail",
+      "cursor-diag-agents-action",
+      "cursor-diag-agents-advanced",
+    ]) {
+      expect(app.layout(id)).toMatchObject({ hidden: false, clipped: false });
+    }
+
+    await app.press("cursor-diag-agents-advanced");
+    expect(app.shows("cursor-takeover-diagnostic")).toBe(false);
+    expect(app.accessibility("settings-tab-models")?.checked).toBe("true");
+    await app.scroll("settings-scroll", 400);
+    await app.press("advanced-agents-window-toggle");
+    expect(app.accessibility("advanced-toast")?.name).toContain(expectedCopy);
+    expect(app.accessibility("advanced-toast")?.name).not.toContain(forbiddenCopy);
+    expect(app.layout("advanced-toast")).toMatchObject({ hidden: false, clipped: false });
+  }
+});
+
+test("AdvancedSettings hides pending Apply when CA is missing/untrusted/invalid, resists stale snapshots, re-verifies on CA recovery, and keeps Restore usable without CA", async () => {
+  // 1. Initial on-disk pending Apply while CA is missing / untrusted / invalid must NEVER render
+  //    the Apply command, select-all button, Run in Terminal, or Open App Management.
+  for (const degradedCa of ["missing", "untrusted", "invalid"] as const) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "linux", width: 820, height: 558, locale: "en-US", clock: {},
+      storage: {
+        "fixture.caState": degradedCa,
+        "fixture.diagnoseAgentsWindowState": "disabled",
+        "fixture.advanced": JSON.stringify({
+          agentsWindow: {
+            state: "disabled",
+            pendingAction: "apply",
+            manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+            canRunInTerminal: true,
+            canOpenAppManagement: false,
+          },
+        }),
+      },
+    });
+    await app.press("nav-settings");
+    await app.press("settings-tab-models");
+    await app.scroll("settings-scroll", 400);
+    expect(app.shows("advanced-agents-window-cmd")).toBe(false);
+    expect(app.shows("advanced-agents-window-cmd-select")).toBe(false);
+    expect(app.shows("advanced-agents-window-run")).toBe(false);
+    expect(app.shows("advanced-agents-window-app-mgmt")).toBe(false);
+    expect(app.texts().join(" ")).not.toContain("apply.sh");
+    expect(app.shows("advanced-agents-window-ca-required")).toBe(true);
+    expect(app.texts().join(" ")).toContain("Proxy & SSH settings");
+    expect(app.layout("advanced-agents-window-ca-required")).toMatchObject({ hidden: false, clipped: false });
+  }
+
+  // 2. ready -> untrusted -> ready: losing CA hides Apply immediately without deleting pending on disk;
+  //    recovering CA re-verifies via fresh snapshot (shows Apply only if still valid on disk,
+  //    and does NOT resurrect Apply if pending was invalidated/replaced while CA was non-ready).
+  const cycleApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "macos" }),
+    },
+  });
+  await cycleApp.press("nav-settings");
+  await cycleApp.press("settings-tab-models");
+  await cycleApp.press("advanced-agents-window-toggle");
+  expect(cycleApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(cycleApp.shows("advanced-agents-window-app-mgmt")).toBe(true);
+
+  await cycleApp.host.send("setCaState", { state: "untrusted" });
+  expect(cycleApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(cycleApp.shows("advanced-agents-window-cmd-select")).toBe(false);
+  expect(cycleApp.shows("advanced-agents-window-app-mgmt")).toBe(false);
+  expect(cycleApp.shows("advanced-agents-window-ca-required")).toBe(true);
+
+  // Recover CA to ready while pending Apply is still valid on disk -> fresh snapshot re-verifies and shows it.
+  await cycleApp.host.send("setCaState", { state: "ready" });
+  expect(cycleApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(cycleApp.shows("advanced-agents-window-app-mgmt")).toBe(true);
+
+  // Drop CA again, invalidate pending on disk while CA is non-ready, then recover CA ->
+  // stale Apply must NEVER resurrect.
+  await cycleApp.host.send("setCaState", { state: "missing" });
+  expect(cycleApp.shows("advanced-agents-window-cmd")).toBe(false);
+  await cycleApp.host.send("setAgentsWindowExternalState", {
+    state: "disabled",
+    pendingAction: null,
+    manualCommand: null,
+  });
+  await cycleApp.host.send("setCaState", { state: "ready" });
+  expect(cycleApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(cycleApp.shows("advanced-agents-window-app-mgmt")).toBe(false);
+  expect(cycleApp.shows("advanced-agents-window-ca-required")).toBe(false);
+
+  // 3. Delayed stale snapshot (captured while CA was ready, resolving after CA dropped to untrusted)
+  //    must NOT re-expose pending Apply.
+  const staleSnapApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({
+        agentsWindow: {
+          state: "disabled",
+          pendingAction: "apply",
+          manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+          canRunInTerminal: true,
+          canOpenAppManagement: false,
+        },
+      }),
+    },
+  });
+  await staleSnapApp.press("nav-settings");
+  await staleSnapApp.press("settings-tab-models");
+  expect(staleSnapApp.shows("advanced-agents-window-cmd")).toBe(true);
+  await staleSnapApp.host.send("setAdvancedSnapshotDelay", { slowMs: 300 });
+  await staleSnapApp.press("advanced-integrations-refresh");
+  await staleSnapApp.wait(50);
+  await staleSnapApp.host.send("setCaState", { state: "untrusted" });
+  expect(staleSnapApp.shows("advanced-agents-window-cmd")).toBe(false);
+  await staleSnapApp.wait(350);
+  expect(staleSnapApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(staleSnapApp.shows("advanced-agents-window-run")).toBe(false);
+
+  // 3b. Delayed stale action result (setAgentsWindowEnabled captured ca:"ready", resolves after CA dropped)
+  //     and replacement of pending Apply with pending Restore while CA is non-ready.
+  const staleActionApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await staleActionApp.press("nav-settings");
+  await staleActionApp.press("settings-tab-models");
+  await staleActionApp.host.send("setAgentsWindowPermissionMode", {
+    mode: "terminal",
+    slowMs: 250,
+    staleCaBeforeDelay: true,
+  });
+  await staleActionApp.press("advanced-agents-window-toggle");
+  await staleActionApp.wait(50);
+  await staleActionApp.host.send("setCaState", { state: "untrusted" });
+  await staleActionApp.wait(300);
+  expect(staleActionApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(staleActionApp.shows("advanced-agents-window-run")).toBe(false);
+  expect(staleActionApp.shows("advanced-agents-window-ca-required")).toBe(true);
+
+  // Pending Apply replaced by valid pending Restore on disk while CA is still untrusted -> Restore appears immediately.
+  await staleActionApp.host.send("setAgentsWindowExternalState", {
+    state: "enabled",
+    pendingAction: "restore",
+    manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/restore.sh'",
+    canRunInTerminal: true,
+    canOpenAppManagement: false,
+  });
+  await staleActionApp.press("advanced-integrations-refresh");
+  expect(staleActionApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(staleActionApp.accessibility("advanced-agents-window-cmd")?.name).toBe(
+    "sh '/Users/fixture/.cursor-byok/daemon-patch/restore.sh'",
+  );
+  expect(staleActionApp.shows("advanced-agents-window-run")).toBe(true);
+  expect(staleActionApp.shows("advanced-agents-window-ca-required")).toBe(false);
+
+  // 4. Legitimate pending Restore MUST remain visible and executable when CA is missing / untrusted / invalid.
+  for (const degradedCa of ["missing", "untrusted", "invalid"] as const) {
+    const restoreApp = await open("./src/fixtures/Desktop.tsx", {
+      platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {}, clipboard: "unchanged",
+      storage: {
+        "fixture.caState": degradedCa,
+        "fixture.diagnoseAgentsWindowState": "enabled",
+        "fixture.advanced": JSON.stringify({
+          agentsWindow: {
+            state: "enabled",
+            pendingAction: "restore",
+            manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/restore.sh'",
+            canRunInTerminal: true,
+            canOpenAppManagement: false,
+          },
+        }),
+      },
+    });
+    await restoreApp.press("nav-settings");
+    await restoreApp.press("settings-tab-models");
+    expect(restoreApp.shows("advanced-agents-window-cmd")).toBe(true);
+    expect(restoreApp.accessibility("advanced-agents-window-cmd")?.name).toBe(
+      "sh '/Users/fixture/.cursor-byok/daemon-patch/restore.sh'",
+    );
+    expect(restoreApp.shows("advanced-agents-window-cmd-select")).toBe(true);
+    expect(restoreApp.shows("advanced-agents-window-run")).toBe(true);
+    expect(restoreApp.enabled("advanced-agents-window-run")).toBe(true);
+    await restoreApp.press("advanced-agents-window-cmd-select");
+    expect(restoreApp.clipboard()).toBe("unchanged");
+    await restoreApp.press("advanced-agents-window-run");
+    expect(restoreApp.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+    expect(restoreApp.shows("advanced-agents-window-cmd")).toBe(false);
+    expect(restoreApp.shows("advanced-agents-window-restart-hint")).toBe(false);
+  }
+});
+
+test("AdvancedSettings toast re-evaluation and stale CA errors never hide freshly verified Apply guidance, and null/unknown CA gates Apply without blocking Restore", async () => {
+  // 1. Old CA error toast re-evaluated via locale switch AFTER CA recovered & re-verified pending Apply
+  //    must keep Apply guidance visible while updating toast copy reactively.
+  const toastApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await toastApp.press("nav-settings");
+  await toastApp.press("settings-tab-models");
+  await toastApp.press("advanced-agents-window-toggle");
+  expect(toastApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-run")).toBe(true);
+
+  // Silent CA revocation -> clicking Run hits backend CA error -> shows CA toast and hides Apply.
+  await toastApp.host.send("setCaState", { state: "untrusted", silent: true });
+  await toastApp.press("advanced-agents-window-run");
+  expect(toastApp.shows("advanced-toast")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-cmd")).toBe(false);
+  expect(toastApp.shows("advanced-agents-window-run")).toBe(false);
+
+  // While old CA error toast is STILL visible, CA recovers to ready and fresh snapshot verifies pending Apply.
+  await toastApp.host.send("setCaState", { state: "ready" });
+  expect(toastApp.shows("advanced-toast")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-run")).toBe(true);
+
+  // Switch locale while old CA error toast is still mounted -> Toast re-evaluates message() reactively;
+  // toast text must localize to zh-CN WITHOUT hiding the freshly verified Apply guidance!
+  await toastApp.host.send("setLocale", "zh-CN");
+  expect(toastApp.accessibility("advanced-toast")?.name).toContain("代理与远程设置");
+  expect(toastApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-run")).toBe(true);
+
+  // Switch back to en-US -> toast localizes back and Apply guidance stays intact.
+  await toastApp.host.send("setLocale", "en-US");
+  expect(toastApp.accessibility("advanced-toast")?.name).toContain("Proxy & SSH settings");
+  expect(toastApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(toastApp.shows("advanced-agents-window-run")).toBe(true);
+
+  // 2. Late stale CA error from an earlier slow action must NOT clobber freshly verified Apply guidance
+  //    if CA already recovered during flight.
+  const lateErrApp = await open("./src/fixtures/Desktop.tsx", {
+    platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.diagnoseAgentsWindowState": "disabled",
+      "fixture.advanced": JSON.stringify({ agentsWindowPermissionMode: "terminal" }),
+    },
+  });
+  await lateErrApp.press("nav-settings");
+  await lateErrApp.press("settings-tab-models");
+  await lateErrApp.press("advanced-agents-window-toggle");
+  expect(lateErrApp.shows("advanced-agents-window-cmd")).toBe(true);
+  await lateErrApp.host.send("setAgentsWindowPermissionMode", { mode: "terminal", slowMs: 250 });
+  await lateErrApp.host.send("setAgentsWindowError", {
+    target: "run",
+    reason: "trust the local CA before enabling Agents Window takeover",
+  });
+  await lateErrApp.press("advanced-agents-window-run");
+  await lateErrApp.wait(40);
+  // While the failing run is in flight, CA drops and recovers so a fresh reload is queued.
+  await lateErrApp.host.send("setCaState", { state: "untrusted" });
+  await lateErrApp.host.send("setCaState", { state: "ready" });
+  await lateErrApp.wait(320);
+  expect(lateErrApp.shows("advanced-agents-window-cmd")).toBe(true);
+  expect(lateErrApp.shows("advanced-agents-window-run")).toBe(true);
+
+  // 3. Unknown and null CA with on-disk pending Apply must NEVER render/select/run Apply,
+  //    must keep legitimate Restore usable, and once CA becomes ready must show only freshly verified guidance.
+  for (const unknownCa of ["__null__", "unknown"] as const) {
+    const applyApp = await open("./src/fixtures/Desktop.tsx", {
+      platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {},
+      storage: {
+        "fixture.caState": unknownCa,
+        "fixture.diagnoseAgentsWindowState": "disabled",
+        "fixture.advanced": JSON.stringify({
+          agentsWindow: {
+            state: "disabled",
+            pendingAction: "apply",
+            manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/apply.sh'",
+            canRunInTerminal: true,
+            canOpenAppManagement: false,
+          },
+        }),
+      },
+    });
+    await applyApp.press("nav-settings");
+    await applyApp.press("settings-tab-models");
+    expect(applyApp.shows("advanced-agents-window-cmd")).toBe(false);
+    expect(applyApp.shows("advanced-agents-window-cmd-select")).toBe(false);
+    expect(applyApp.shows("advanced-agents-window-run")).toBe(false);
+    expect(applyApp.shows("advanced-agents-window-app-mgmt")).toBe(false);
+    expect(applyApp.texts().join(" ")).not.toContain("apply.sh");
+    expect(applyApp.shows("advanced-agents-window-ca-required")).toBe(true);
+
+    // When CA transitions to ready, fresh reload re-verifies still-valid pending Apply and exposes it.
+    await applyApp.host.send("setCaState", { state: "ready", harnessCa: null });
+    expect(applyApp.shows("advanced-agents-window-cmd")).toBe(true);
+    expect(applyApp.shows("advanced-agents-window-run")).toBe(true);
+
+    // Legitimate Restore under null/unknown CA remains visible and executable.
+    const restoreApp = await open("./src/fixtures/Desktop.tsx", {
+      platform: "linux", width: 1120, height: 760, locale: "en-US", clock: {}, clipboard: "unchanged",
+      storage: {
+        "fixture.caState": unknownCa,
+        "fixture.diagnoseAgentsWindowState": "enabled",
+        "fixture.advanced": JSON.stringify({
+          agentsWindow: {
+            state: "enabled",
+            pendingAction: "restore",
+            manualCommand: "sh '/Users/fixture/.cursor-byok/daemon-patch/restore.sh'",
+            canRunInTerminal: true,
+            canOpenAppManagement: false,
+          },
+        }),
+      },
+    });
+    await restoreApp.press("nav-settings");
+    await restoreApp.press("settings-tab-models");
+    expect(restoreApp.shows("advanced-agents-window-cmd")).toBe(true);
+    expect(restoreApp.shows("advanced-agents-window-cmd-select")).toBe(true);
+    expect(restoreApp.shows("advanced-agents-window-run")).toBe(true);
+    await restoreApp.press("advanced-agents-window-run");
+    expect(restoreApp.accessibility("advanced-agents-window-status")?.name).toBe("Disabled");
+    expect(restoreApp.shows("advanced-agents-window-cmd")).toBe(false);
+  }
 });

@@ -122,14 +122,27 @@ function agentsWindowStatusLabel(state: AgentsWindowPatchState): string {
     case "enabled": return t("advanced.agentsWindowEnabled");
     case "disabled": return t("advanced.agentsWindowDisabled");
     case "outdated": return t("advanced.agentsWindowOutdated");
+    case "overwritten": return t("advanced.agentsWindowOverwritten");
     case "unreadable": return t("advanced.agentsWindowUnreadable");
     default: return t("advanced.agentsWindowNotFound");
   }
 }
 
+function isCaTrustRequiredError(error: unknown): boolean {
+  const message = error instanceof Error ? error.message : String(error ?? "");
+  return message.toLowerCase().includes("trust the local ca");
+}
+
+function agentsWindowErrorMessage(error: unknown): string {
+  return isCaTrustRequiredError(error)
+    ? t("cursorProxy.diagAgentsCaRequired")
+    : t("advanced.actionFailed");
+}
+
 function agentsWindowStatusClass(state: AgentsWindowPatchState): string {
   switch (state) {
     case "enabled": return "text-xs font-medium text-primary";
+    case "overwritten": return "text-xs font-medium text-chart-output";
     case "outdated":
     case "unreadable": return "text-xs font-medium text-destructive";
     default: return "text-xs text-muted-foreground";
@@ -213,7 +226,7 @@ function SelectableCommand(props: { testID: string; command: string; disabled: b
           accessibilityLabel={t("advanced.selectCommand")}
           selected={selected()}
           disabled={props.disabled}
-          onPress={() => area.selectAll()}
+          onPress={() => { if (!props.disabled) area.selectAll(); }}
           class={`h-7 cursor-pointer justify-center rounded-lg px-2 transition-colors duration-150 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary ${
             selected() ? "bg-accent" : "hover:bg-foreground/[0.10] active:bg-foreground/[0.16]"
           }`}
@@ -765,8 +778,11 @@ export function AdvancedSettings(props: {
   models: ModelRow[];
   blocked: boolean;
   section: AdvancedSection;
+  caState: string | null;
   refreshTick?: number;
   onMutated?: () => void;
+  agentsWindowRestartHint?: boolean;
+  onAgentsWindowRestartHint?: (show: boolean) => void;
 }) {
   const toast = useToast();
   const state = signal<AdvancedSnapshot | undefined>(undefined);
@@ -775,6 +791,15 @@ export function AdvancedSettings(props: {
 
   // Proxy port draft
   const portText = signal("");
+  const localAgentsWindowRestartHint = signal(false);
+  const showAgentsWindowRestartHint = () =>
+    props.agentsWindowRestartHint !== undefined
+      ? props.agentsWindowRestartHint
+      : localAgentsWindowRestartHint();
+  const setAgentsWindowRestartHint = (show: boolean) => {
+    localAgentsWindowRestartHint.set(show);
+    props.onAgentsWindowRestartHint?.(show);
+  };
 
   // WebSearch drafts
   const activeSearchKind = signal<SearchProviderKind | undefined>(undefined);
@@ -802,6 +827,22 @@ export function AdvancedSettings(props: {
 
   let active = true;
   let loadSeq = 0;
+  let pendingReload = false;
+  let applyEpoch = 0;
+  const applyGuidanceVerified = signal(false);
+
+  const liveCaReady = () => props.caState === "ready";
+  const isActionableApplyState = (s: AgentsWindowPatchState) =>
+    s === "disabled" || s === "outdated" || s === "overwritten";
+
+  function invalidateApplyGuidance(scheduleReload = false) {
+    applyEpoch++;
+    applyGuidanceVerified.set(false);
+    if (scheduleReload) {
+      if (busy()) pendingReload = true;
+      else void reload();
+    }
+  }
 
   function syncSearchProviderDraft(wt: WebToolsState, kind: SearchProviderKind) {
     const found = wt.searchProviders.find(item => item.kind === kind);
@@ -843,15 +884,39 @@ export function AdvancedSettings(props: {
 
   async function reload() {
     const seq = ++loadSeq;
+    const epochAtStart = applyEpoch;
+    const liveCaAtStart = props.caState;
     loading.set(true);
     try {
       const next = await props.advanced.snapshot();
-      if (!active || seq !== loadSeq) return;
+      if (!active || seq !== loadSeq || busy()) return;
+      if (props.caState !== liveCaAtStart && next.harness.ca !== props.caState) {
+        applyGuidanceVerified.set(false);
+        return;
+      }
+      const previousAgents = state()?.harness.agentsWindow;
       toast.clear("advanced-load");
+      if (
+        previousAgents?.pendingAction === "apply"
+        && next.harness.agentsWindow.state === "enabled"
+        && !next.harness.agentsWindow.pendingAction
+      ) {
+        setAgentsWindowRestartHint(true);
+      } else if (next.harness.agentsWindow.state !== "enabled") {
+        setAgentsWindowRestartHint(false);
+      }
+      const nextAw = next.harness.agentsWindow;
+      applyGuidanceVerified.set(
+        nextAw.pendingAction === "apply"
+        && next.harness.ca === "ready"
+        && liveCaReady()
+        && epochAtStart === applyEpoch
+        && isActionableApplyState(nextAw.state),
+      );
       state.set(next);
       syncDrafts(next);
     } catch {
-      if (!active || seq !== loadSeq) return;
+      if (!active || seq !== loadSeq || busy()) return;
       toast.show({
         id: "advanced-load",
         testID: "advanced-load-error",
@@ -871,12 +936,30 @@ export function AdvancedSettings(props: {
 
   void reload();
 
+  let lastCaState = props.caState;
+  effect(() => {
+    const currentCa = props.caState;
+    if (currentCa === lastCaState) return;
+    const wasReady = lastCaState === "ready";
+    lastCaState = currentCa;
+    if (currentCa !== "ready") {
+      invalidateApplyGuidance(false);
+    } else if (!wasReady) {
+      // CA recovered to ready: keep Apply guidance hidden until a fresh snapshot
+      // re-verifies that pending Apply is still valid on disk.
+      invalidateApplyGuidance(true);
+    }
+  });
+
   let lastRefreshTick = props.refreshTick;
   effect(() => {
     const tick = props.refreshTick;
     if (tick === lastRefreshTick) return;
     lastRefreshTick = tick;
-    if (tick !== undefined) void reload();
+    if (tick !== undefined) {
+      if (busy()) pendingReload = true;
+      else void reload();
+    }
   });
 
   cleanup(() => {
@@ -903,21 +986,63 @@ export function AdvancedSettings(props: {
 
   async function mutate(
     task: () => Promise<void>,
-    options: { success?: () => string; error?: () => string; notifyParent?: boolean } = {},
+    options: {
+      success?: () => string;
+      error?: (error: unknown) => string;
+      onError?: (error: unknown) => void;
+      notifyParent?: boolean;
+    } = {},
   ) {
     if (!active || locked()) return;
+    // Invalidate any earlier in-flight snapshot so stale reads cannot overwrite
+    // the fresh mutation state or clear a newly set restart notice.
+    ++loadSeq;
+    loading.set(false);
     busy.set(true);
     try {
       await task();
       if (!active) return;
       if (options.notifyParent !== false) props.onMutated?.();
       if (options.success) showToast("success", options.success);
-    } catch {
+    } catch (error) {
       if (!active) return;
-      showToast("error", options.error ?? (() => t("advanced.saveFailed")));
+      options.onError?.(error);
+      showToast("error", () => (options.error ? options.error(error) : t("advanced.saveFailed")));
     } finally {
-      if (active) busy.set(false);
+      if (active) {
+        busy.set(false);
+        if (pendingReload) {
+          pendingReload = false;
+          void reload();
+        }
+      }
     }
+  }
+
+  function applyAgentsHarnessResult(
+    next: AdvancedSnapshot["harness"],
+    epoch: number,
+    allowRestartHint: boolean,
+  ) {
+    const nextAw = next.agentsWindow;
+    const validApply = nextAw.pendingAction === "apply"
+      && next.ca === "ready"
+      && liveCaReady()
+      && epoch === applyEpoch
+      && isActionableApplyState(nextAw.state);
+    applyGuidanceVerified.set(validApply);
+    updateState({ harness: next });
+    setAgentsWindowRestartHint(
+      allowRestartHint && nextAw.state === "enabled" && !nextAw.pendingAction,
+    );
+  }
+
+  function onAgentsWindowError(error: unknown, epoch: number) {
+    if (!isCaTrustRequiredError(error) || epoch !== applyEpoch) return;
+    applyEpoch++;
+    applyGuidanceVerified.set(false);
+    pendingReload = true;
+    props.onMutated?.();
   }
 
   function updateState(patch: Partial<AdvancedSnapshot>) {
@@ -1329,10 +1454,16 @@ export function AdvancedSettings(props: {
                           <Button
                             testID="advanced-agents-window-update"
                             disabled={locked()}
-                            onPress={() => void mutate(async () => {
-                              const next = await props.advanced.setAgentsWindowEnabled(true);
-                              if (active) updateState({ harness: next });
-                            }, { error: () => t("advanced.actionFailed") })}
+                            onPress={() => {
+                              const epoch = applyEpoch;
+                              void mutate(async () => {
+                                const next = await props.advanced.setAgentsWindowEnabled(true);
+                                if (active) applyAgentsHarnessResult(next, epoch, true);
+                              }, {
+                                error: agentsWindowErrorMessage,
+                                onError: error => onAgentsWindowError(error, epoch),
+                              });
+                            }}
                             class={compactPrimaryButtonClass}
                           >
                             <Text class="text-xs font-medium text-primary-foreground">{t("advanced.agentsWindowUpdate")}</Text>
@@ -1343,10 +1474,16 @@ export function AdvancedSettings(props: {
                           checked={aw().state === "enabled" || aw().state === "outdated"}
                           disabled={locked() || aw().state === "notFound" || aw().state === "unreadable"}
                           accessibilityLabel={t("advanced.agentsWindow")}
-                          onChange={({ checked }) => void mutate(async () => {
-                            const next = await props.advanced.setAgentsWindowEnabled(checked);
-                            if (active) updateState({ harness: next });
-                          }, { error: () => t("advanced.actionFailed") })}
+                          onChange={({ checked }) => {
+                            const epoch = applyEpoch;
+                            void mutate(async () => {
+                              const next = await props.advanced.setAgentsWindowEnabled(checked);
+                              if (active) applyAgentsHarnessResult(next, epoch, checked);
+                            }, {
+                              error: agentsWindowErrorMessage,
+                              onError: error => onAgentsWindowError(error, epoch),
+                            });
+                          }}
                           hitSlop={5}
                           class={switchClass}
                           trackClass={switchTrackClass}
@@ -1354,24 +1491,107 @@ export function AdvancedSettings(props: {
                         />
                       </View>
                     </View>
-                    <If when={aw().pendingAction}>
+                    <If when={aw().state === "overwritten"}>
+                      <View
+                        testID="advanced-agents-window-overwritten-notice"
+                        class="flex-row flex-wrap items-center justify-between gap-2.5 rounded-lg border border-chart-output/45 bg-chart-output/10 px-3 py-2"
+                      >
+                        <Text class="min-w-0 flex-1 text-xs font-medium text-foreground">
+                          {t("advanced.agentsWindowOverwrittenNotice")}
+                        </Text>
+                        <View style={{ userSelect: "none" }} class="shrink-0 flex-row items-center gap-2">
+                          <Button
+                            testID="advanced-agents-window-dismiss"
+                            disabled={locked()}
+                            onPress={() => {
+                              const epoch = applyEpoch;
+                              void mutate(async () => {
+                                const next = await props.advanced.setAgentsWindowEnabled(false);
+                                if (active) applyAgentsHarnessResult(next, epoch, false);
+                              }, {
+                                error: agentsWindowErrorMessage,
+                                onError: error => onAgentsWindowError(error, epoch),
+                              });
+                            }}
+                            class={compactSubtleButtonClass}
+                          >
+                            <Text class="text-xs font-medium text-foreground">{t("advanced.agentsWindowDismiss")}</Text>
+                          </Button>
+                          <Button
+                            testID="advanced-agents-window-reenable"
+                            disabled={locked()}
+                            onPress={() => {
+                              const epoch = applyEpoch;
+                              void mutate(async () => {
+                                const next = await props.advanced.setAgentsWindowEnabled(true);
+                                if (active) applyAgentsHarnessResult(next, epoch, true);
+                              }, {
+                                error: agentsWindowErrorMessage,
+                                onError: error => onAgentsWindowError(error, epoch),
+                              });
+                            }}
+                            class={compactPrimaryButtonClass}
+                          >
+                            <Text class="text-xs font-medium text-primary-foreground">{t("advanced.agentsWindowReenable")}</Text>
+                          </Button>
+                        </View>
+                      </View>
+                    </If>
+                    <If when={showAgentsWindowRestartHint() && aw().state === "enabled"}>
+                      <View testID="advanced-agents-window-restart-hint" class="rounded-lg border border-primary/25 bg-accent/60 px-3 py-2">
+                        <Text role="text" accessibilityLiveRegion="polite" class="text-xs font-medium text-primary">
+                          {t("advanced.agentsWindowRestartHint")}
+                        </Text>
+                      </View>
+                    </If>
+                    <If when={aw().pendingAction === "apply" && (!liveCaReady() || harness().ca !== "ready") && isActionableApplyState(aw().state)}>
+                      <Text testID="advanced-agents-window-ca-required" class="text-xs text-muted-foreground">
+                        {t("cursorProxy.diagAgentsCaRequired")}
+                      </Text>
+                    </If>
+                    <If when={(() => {
+                      const pending = aw().pendingAction;
+                      if (pending === "restore") {
+                        return (aw().state === "enabled" || aw().state === "outdated") ? "restore" as const : null;
+                      }
+                      if (pending === "apply") {
+                        return harness().ca === "ready" && liveCaReady() && applyGuidanceVerified() && isActionableApplyState(aw().state)
+                          ? "apply" as const
+                          : null;
+                      }
+                      return null;
+                    })()}>
                       {pending => (
                         <View class="gap-2">
                           <Text class="text-xs text-muted-foreground">
                             {t(pending() === "apply" ? "advanced.agentsWindowPendingApply" : "advanced.agentsWindowPendingRestore")}
                           </Text>
                           <If when={aw().manualCommand}>
-                            {command => <SelectableCommand testID="advanced-agents-window-cmd" command={command()} disabled={locked()} />}
+                            {command => (
+                              <SelectableCommand
+                                testID="advanced-agents-window-cmd"
+                                command={command()}
+                                disabled={locked() || (pending() === "apply" && (!liveCaReady() || harness().ca !== "ready" || !applyGuidanceVerified()))}
+                              />
+                            )}
                           </If>
                           <View style={{ userSelect: "none" }} class="flex-row flex-wrap items-center gap-2">
                             <If when={aw().canRunInTerminal}>
                               <Button
                                 testID="advanced-agents-window-run"
-                                disabled={locked()}
-                                onPress={() => void mutate(async () => {
-                                  const next = await props.advanced.runAgentsWindowCommand();
-                                  if (active) updateState({ harness: next });
-                                }, { error: () => t("advanced.actionFailed") })}
+                                disabled={locked() || (pending() === "apply" && (!liveCaReady() || harness().ca !== "ready" || !applyGuidanceVerified()))}
+                                onPress={() => {
+                                  const kind = pending();
+                                  if (kind === "apply" && (!liveCaReady() || harness().ca !== "ready" || !applyGuidanceVerified())) return;
+                                  const epoch = applyEpoch;
+                                  void mutate(async () => {
+                                    const next = await props.advanced.runAgentsWindowCommand();
+                                    if (active) applyAgentsHarnessResult(next, epoch, kind === "apply");
+                                  }, {
+                                    error: agentsWindowErrorMessage,
+                                    onError: error => onAgentsWindowError(error, epoch),
+                                  });
+                                }}
                                 class={compactPrimaryButtonClass}
                               >
                                 <Text class="text-xs font-medium text-primary-foreground">{t("advanced.runInTerminal")}</Text>
@@ -1380,10 +1600,13 @@ export function AdvancedSettings(props: {
                             <If when={aw().canOpenAppManagement}>
                               <Button
                                 testID="advanced-agents-window-app-mgmt"
-                                disabled={locked()}
-                                onPress={() => void mutate(async () => {
-                                  await props.advanced.openAppManagementSettings();
-                                }, { error: () => t("advanced.actionFailed"), notifyParent: false })}
+                                disabled={locked() || (pending() === "apply" && (!liveCaReady() || harness().ca !== "ready" || !applyGuidanceVerified()))}
+                                onPress={() => {
+                                  if (pending() === "apply" && (!liveCaReady() || harness().ca !== "ready" || !applyGuidanceVerified())) return;
+                                  void mutate(async () => {
+                                    await props.advanced.openAppManagementSettings();
+                                  }, { error: () => t("advanced.actionFailed"), notifyParent: false });
+                                }}
                                 class={compactSubtleButtonClass}
                               >
                                 <Text class="text-xs font-medium text-foreground">{t("advanced.openAppManagement")}</Text>

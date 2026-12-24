@@ -211,6 +211,7 @@ fn update(model_id: &str) -> ModelUpdate {
         default_context: None,
         default_effort: None,
         fast: true,
+        default_fast: false,
         call_id_policy: CallIdPolicy::default(),
         system_prompt: None,
         headers: Vec::new(),
@@ -973,4 +974,200 @@ fn persists_normalizes_and_clears_model_default_presets_across_reload_and_backup
     let mut bad_effort = update("claude-opus");
     bad_effort.default_effort = Some("ultra".into());
     assert!(reopened.update_models(&id, vec![bad_effort]).is_err());
+}
+
+#[test]
+fn legacy_model_without_default_fast_defaults_to_false() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("providers.json");
+    fs::write(
+        &store_path,
+        serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "legacy",
+                "name": "Legacy",
+                "kind": "custom",
+                "baseUrl": "https://legacy.example/v1",
+                "protocol": "openai-chat",
+                "enabled": true,
+                "keys": [],
+                "models": [{
+                    "id": "gpt-5",
+                    "displayName": "GPT-5",
+                    "fast": true,
+                    "enabled": true
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let legacy = Store::open(store_path).unwrap();
+    assert!(
+        !legacy.snapshot().providers[0].models[0].default_fast,
+        "legacy models without defaultFast must default to false"
+    );
+}
+
+#[test]
+fn persists_and_preserves_model_default_fast_across_reload_catalog_refresh_and_backup() {
+    let (dir, store) = temp_store();
+    let store_path = dir.path().join("providers.json");
+
+    // Enabling default_fast on a fast-capable model persists across reload and catalog view.
+    let (id, _) = store
+        .create_provider(
+            "fast-presets",
+            "https://fast.example/v1",
+            ProtocolKind::OpenAiChat,
+            Some("main"),
+            Some("sk-fast-key"),
+        )
+        .unwrap();
+    store
+        .add_models(
+            &id,
+            vec![AddModelInput {
+                id: "gpt-5".into(),
+                display_name: "GPT-5".into(),
+                fast: true,
+                default_fast: true,
+                ..AddModelInput::default()
+            }],
+        )
+        .unwrap();
+
+    let reopened = Store::open(store_path).unwrap();
+    assert!(
+        reopened.snapshot().providers[0].models[0].default_fast,
+        "default_fast must persist across reload"
+    );
+    assert!(
+        reopened.configured_models()[0].default_fast,
+        "configured_models must expose default_fast"
+    );
+
+    // Channel catalog refresh / adding models preserves existing model's default_fast.
+    reopened
+        .add_models(
+            &id,
+            vec![
+                AddModelInput {
+                    id: "gpt-5".into(),
+                    display_name: "GPT-5 Refreshed".into(),
+                    fast: true,
+                    default_fast: false,
+                    ..AddModelInput::default()
+                },
+                AddModelInput {
+                    id: "gpt-5-mini".into(),
+                    display_name: "GPT-5 Mini".into(),
+                    fast: true,
+                    ..AddModelInput::default()
+                },
+            ],
+        )
+        .unwrap();
+    let after_refresh = reopened.snapshot();
+    assert!(
+        after_refresh.providers[0].models[0].default_fast,
+        "catalog refresh must preserve existing model default_fast"
+    );
+    assert!(
+        !after_refresh.providers[0].models[1].default_fast,
+        "newly added models default to default_fast = false"
+    );
+
+    // Export and import round-trip preserves default_fast.
+    let exported = reopened.export_records(SecretPolicy::Include);
+    let dst_dir = tempfile::tempdir().unwrap();
+    let dst = Store::open(dst_dir.path().join("providers.json")).unwrap();
+    dst.import_records(
+        &exported,
+        ProviderImportMode::Replace,
+        SecretPolicy::Include,
+    )
+    .unwrap();
+    assert!(
+        dst.snapshot().providers[0].models[0].default_fast,
+        "backup import must preserve default_fast"
+    );
+}
+
+#[test]
+fn clears_invalid_default_fast_when_fast_capability_is_disabled_on_update_and_disk_load() {
+    let (dir, store) = temp_store();
+    let store_path = dir.path().join("providers.json");
+    let (id, _) = store
+        .create_provider(
+            "fast-clear",
+            "https://fast.example/v1",
+            ProtocolKind::OpenAiChat,
+            Some("main"),
+            Some("sk-fast-clear"),
+        )
+        .unwrap();
+    store
+        .add_models(
+            &id,
+            vec![AddModelInput {
+                id: "gpt-5".into(),
+                display_name: "GPT-5".into(),
+                fast: true,
+                default_fast: true,
+                ..AddModelInput::default()
+            }],
+        )
+        .unwrap();
+
+    // Disabling fast capability clears default_fast even if the update passes default_fast = true.
+    let mut disable_fast = update("gpt-5");
+    disable_fast.fast = false;
+    disable_fast.default_fast = true;
+    store.update_models(&id, vec![disable_fast]).unwrap();
+    let disabled = &store.snapshot().providers[0].models[0];
+    assert!(!disabled.fast, "fast capability should be disabled");
+    assert!(
+        !disabled.default_fast,
+        "disabling fast capability must clear default_fast"
+    );
+    let on_disk = fs::read_to_string(&store_path).unwrap();
+    assert!(
+        !on_disk.contains("\"defaultFast\""),
+        "default_fast = false should be omitted from serialized providers.json"
+    );
+
+    // Corrupt/hand-edited on-disk config with fast = false and defaultFast = true falls back to false.
+    let invalid_dir = tempfile::tempdir().unwrap();
+    let invalid_path = invalid_dir.path().join("providers.json");
+    fs::write(
+        &invalid_path,
+        serde_json::json!({
+            "version": 1,
+            "providers": [{
+                "id": "broken",
+                "name": "Broken",
+                "kind": "custom",
+                "baseUrl": "https://broken.example/v1",
+                "protocol": "openai-chat",
+                "enabled": true,
+                "keys": [],
+                "models": [{
+                    "id": "gpt-5",
+                    "displayName": "GPT-5",
+                    "fast": false,
+                    "defaultFast": true,
+                    "enabled": true
+                }]
+            }]
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let sanitized = Store::open(invalid_path).unwrap();
+    assert!(
+        !sanitized.snapshot().providers[0].models[0].default_fast,
+        "invalid fast=false + defaultFast=true on disk must fall back to false"
+    );
 }

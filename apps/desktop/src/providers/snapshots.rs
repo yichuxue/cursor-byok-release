@@ -371,6 +371,10 @@ pub(crate) struct KeyModelsResult {
 
 /// Model entry inside a custom provider snapshot.
 #[derive(Clone, Debug, PartialEq)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the stored model capability and preset flags directly"
+)]
 pub struct ProviderModelSnapshot {
     pub id: String,
     pub display_name: String,
@@ -383,6 +387,7 @@ pub struct ProviderModelSnapshot {
     pub default_context: Option<String>,
     pub default_effort: Option<String>,
     pub fast: bool,
+    pub default_fast: bool,
     pub call_id_policy: CallIdPolicy,
     pub system_prompt: Option<String>,
     pub headers: Vec<ModelHeader>,
@@ -437,6 +442,8 @@ pub struct AddModelInput {
     #[serde(default = "default_true")]
     pub fast: bool,
     #[serde(default)]
+    pub default_fast: bool,
+    #[serde(default)]
     pub call_id_policy: CallIdPolicy,
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -458,6 +465,7 @@ impl Default for AddModelInput {
             default_context: None,
             default_effort: None,
             fast: true,
+            default_fast: false,
             call_id_policy: CallIdPolicy::default(),
             system_prompt: None,
             headers: Vec::new(),
@@ -491,6 +499,8 @@ pub struct ModelUpdate {
     pub default_effort: Option<String>,
     #[serde(default = "default_true")]
     pub fast: bool,
+    #[serde(default)]
+    pub default_fast: bool,
     #[serde(default)]
     pub call_id_policy: CallIdPolicy,
     #[serde(default)]
@@ -528,6 +538,8 @@ pub(super) struct AddModelDraft {
     #[serde(default = "default_true")]
     pub fast: bool,
     #[serde(default)]
+    pub default_fast: bool,
+    #[serde(default)]
     pub call_id_policy: CallIdPolicy,
     #[serde(default)]
     pub system_prompt: Option<String>,
@@ -551,6 +563,7 @@ impl From<AddModelInput> for AddModelDraft {
             default_context: item.default_context,
             default_effort: item.default_effort,
             fast: item.fast,
+            default_fast: item.default_fast,
             call_id_policy: item.call_id_policy,
             system_prompt: item.system_prompt,
             headers: item.headers,

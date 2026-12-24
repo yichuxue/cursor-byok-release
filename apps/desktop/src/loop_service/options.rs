@@ -57,12 +57,12 @@ pub(crate) struct Options {
 
 impl Options {
     /// Builds base fallback options from one [`CatalogModel`]'s configured
-    /// window and per-model default context / reasoning effort presets.
+    /// window and per-model default context / reasoning effort / fast presets.
     pub(crate) fn from_catalog_model(model: &CatalogModel) -> Self {
         Self {
             reasoning: resolve_model_default_effort(model),
             explicit_default_reasoning: false,
-            fast: None,
+            fast: resolve_model_default_fast(model),
             context: resolve_model_default_context(model),
         }
     }
@@ -258,6 +258,20 @@ fn resolve_model_default_effort(model: &CatalogModel) -> Option<ReasoningOption>
         );
         None
     }
+}
+
+fn resolve_model_default_fast(model: &CatalogModel) -> Option<bool> {
+    if !model.default_fast {
+        return None;
+    }
+    if !model.fast {
+        tracing::warn!(
+            model_id = %model.id,
+            "model defaultFast preset is enabled while fast capability is disabled; falling back to false"
+        );
+        return None;
+    }
+    Some(true)
 }
 
 #[derive(Debug)]
@@ -617,6 +631,7 @@ mod tests {
             default_context: default_context.map(str::to_owned),
             default_effort: default_effort.map(str::to_owned),
             fast: true,
+            default_fast: false,
         }
     }
 
@@ -681,5 +696,131 @@ mod tests {
         ));
         assert_eq!(custom.context, Some(128_000));
         assert_eq!(custom.reasoning, Some(ReasoningOption::Disabled));
+    }
+
+    #[test]
+    fn model_default_fast_applies_when_omitted_and_yields_to_explicit_params() {
+        let input = pb::InferenceStreamRequest::default();
+
+        let mut fast_preset = preset_model(Some(200_000), None, None, None);
+        fast_preset.fast = true;
+        fast_preset.default_fast = true;
+        let base_fast = Options::from_catalog_model(&fast_preset);
+
+        // Omitted fast parameter applies per-model default_fast = true.
+        let omitted = run(&[]).defaults(&input, None, base_fast.clone());
+        let mut spec = ModelSpec::new("custom:p/model");
+        let resolved = omitted.clone().apply(None, &mut spec).unwrap();
+        assert_eq!(
+            resolved.fast,
+            Some(true),
+            "omitted fast must apply default_fast=true"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Fast,
+            "omitted fast must configure Fast latency"
+        );
+
+        // Explicit fast=false in run handshake overrides default_fast=true.
+        let explicit_run_false =
+            run(&[("fast", "false")]).defaults(&input, None, base_fast.clone());
+        let mut spec = ModelSpec::new("custom:p/model");
+        let resolved = explicit_run_false.apply(None, &mut spec).unwrap();
+        assert_eq!(
+            resolved.fast,
+            Some(false),
+            "explicit fast=false at handshake must override default_fast=true"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Standard,
+            "explicit fast=false at handshake must configure Standard latency"
+        );
+
+        // Explicit fast=false at invocation overrides default_fast=true.
+        let mut spec = ModelSpec::new("custom:p/model");
+        let resolved = omitted
+            .apply(Some(&selection(&[("fast", "false")])), &mut spec)
+            .unwrap();
+        assert_eq!(
+            resolved.fast,
+            Some(false),
+            "explicit fast=false at invocation must override default_fast=true"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Standard,
+            "explicit fast=false at invocation must configure Standard latency"
+        );
+
+        // Child Task omitting fast inherits parent's explicit fast=false rather than reverting to default_fast.
+        let parent = run(&[("fast", "false")]);
+        let child = run(&[]);
+        let inherited = child.defaults(&input, Some(&parent), base_fast);
+        assert_eq!(
+            inherited.fast,
+            Some(false),
+            "child omitting fast must preserve parent's explicit fast=false"
+        );
+    }
+
+    #[test]
+    fn model_default_fast_off_and_unsupported_fallback_respect_explicit_params() {
+        let input = pb::InferenceStreamRequest::default();
+
+        // default_fast=false stays Standard when omitted, but respects explicit fast=true.
+        let base_standard =
+            Options::from_catalog_model(&preset_model(Some(200_000), None, None, None));
+        let mut spec = ModelSpec::new("custom:p/model");
+        let omitted_std = run(&[])
+            .defaults(&input, None, base_standard.clone())
+            .apply(None, &mut spec)
+            .unwrap();
+        assert_eq!(
+            omitted_std.fast, None,
+            "default_fast=false leaves fast unset"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Standard,
+            "default_fast=false uses Standard latency"
+        );
+
+        let mut spec = ModelSpec::new("custom:p/model");
+        let explicit_true = run(&[("fast", "true")])
+            .defaults(&input, None, base_standard)
+            .apply(None, &mut spec)
+            .unwrap();
+        assert_eq!(
+            explicit_true.fast,
+            Some(true),
+            "explicit fast=true must win over default_fast=false"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Fast,
+            "explicit fast=true must configure Fast latency"
+        );
+
+        // Illegal combination (fast=false, default_fast=true) safely falls back to Standard when omitted.
+        let mut illegal = preset_model(Some(200_000), None, None, None);
+        illegal.fast = false;
+        illegal.default_fast = true;
+        let base_illegal = Options::from_catalog_model(&illegal);
+        let mut spec = ModelSpec::new("custom:p/model");
+        let resolved_illegal = run(&[])
+            .defaults(&input, None, base_illegal)
+            .apply(None, &mut spec)
+            .unwrap();
+        assert_eq!(
+            resolved_illegal.fast, None,
+            "illegal fast=false + default_fast=true must not apply default fast"
+        );
+        assert_eq!(
+            spec.latency,
+            ModelLatency::Standard,
+            "illegal fast=false + default_fast=true must configure Standard latency"
+        );
     }
 }

@@ -200,6 +200,10 @@ impl fmt::Debug for ProviderKeyRecord {
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "mirrors the stored model capability and preset flags directly"
+)]
 pub(crate) struct CustomModelRecord {
     id: String,
     #[serde(default)]
@@ -222,6 +226,8 @@ pub(crate) struct CustomModelRecord {
     default_effort: Option<String>,
     #[serde(default = "default_true")]
     fast: bool,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    default_fast: bool,
     #[serde(default)]
     call_id_policy: CallIdPolicy,
     #[serde(default)]
@@ -246,6 +252,7 @@ struct ModelFields {
     default_context: Option<String>,
     default_effort: Option<String>,
     fast: bool,
+    default_fast: bool,
     call_id_policy: CallIdPolicy,
     system_prompt: Option<String>,
     headers: Vec<ModelHeader>,
@@ -264,6 +271,7 @@ impl ModelFields {
         model.default_context = self.default_context;
         model.default_effort = self.default_effort;
         model.fast = self.fast;
+        model.default_fast = self.default_fast;
         model.call_id_policy = self.call_id_policy;
         model.system_prompt = self.system_prompt;
         model.headers = self.headers;
@@ -286,6 +294,7 @@ fn clean_display_name(raw: &str) -> String {
     reason = "the model form's fields are exactly the stored record's: one parameter per column reads clearer than a parallel input struct only this function uses"
 )]
 fn validated_model_fields(
+    model_id: &str,
     display_name: &str,
     protocol: Option<ProtocolKind>,
     images: bool,
@@ -296,6 +305,7 @@ fn validated_model_fields(
     default_context: Option<String>,
     default_effort: Option<String>,
     fast: bool,
+    default_fast: bool,
     call_id_policy: CallIdPolicy,
     system_prompt: Option<String>,
     headers: Vec<ModelHeader>,
@@ -312,11 +322,23 @@ fn validated_model_fields(
         default_context: clean_default_context(default_context)?,
         default_effort: clean_default_effort(default_effort)?,
         fast,
+        default_fast: clean_default_fast(model_id, Toggle::from(fast), Toggle::from(default_fast)),
         call_id_policy,
         system_prompt: clean_prompt(system_prompt),
         headers: clean_headers(headers)?,
         extra_params: clean_extra_params(extra_params)?,
     })
+}
+
+fn clean_default_fast(model_id: &str, fast: Toggle, default_fast: Toggle) -> bool {
+    if !fast.is_enabled() && default_fast.is_enabled() {
+        tracing::warn!(
+            model_id,
+            "model defaultFast preset is enabled while fast capability is disabled; falling back to false"
+        );
+        return false;
+    }
+    fast.is_enabled() && default_fast.is_enabled()
 }
 
 fn positive_tokens(value: Option<u64>) -> Option<u64> {
@@ -1370,6 +1392,7 @@ impl Store {
         for item in models {
             let id = required_name(&item.id, "model ID")?;
             let fields = validated_model_fields(
+                &id,
                 &item.display_name,
                 item.protocol,
                 item.images,
@@ -1380,6 +1403,7 @@ impl Store {
                 item.default_context,
                 item.default_effort,
                 item.fast,
+                item.default_fast,
                 item.call_id_policy,
                 item.system_prompt,
                 item.headers,
@@ -1397,6 +1421,7 @@ impl Store {
                 default_context: None,
                 default_effort: None,
                 fast: true,
+                default_fast: false,
                 call_id_policy: CallIdPolicy::default(),
                 system_prompt: None,
                 headers: Vec::new(),
@@ -1442,6 +1467,7 @@ impl Store {
                 )));
             }
             let fields = validated_model_fields(
+                &update.model_id,
                 &update.display_name,
                 update.protocol,
                 update.images,
@@ -1452,6 +1478,7 @@ impl Store {
                 update.default_context,
                 update.default_effort,
                 update.fast,
+                update.default_fast,
                 update.call_id_policy,
                 update.system_prompt,
                 update.headers,
@@ -1827,6 +1854,7 @@ fn normalize_imported_models(
             Vec::new()
         };
         let fields = validated_model_fields(
+            &model_id,
             &model.display_name,
             model.protocol,
             model.images,
@@ -1837,6 +1865,7 @@ fn normalize_imported_models(
             model.default_context.clone(),
             model.default_effort.clone(),
             model.fast,
+            model.default_fast,
             model.call_id_policy,
             model.system_prompt.clone(),
             headers,
@@ -1854,6 +1883,7 @@ fn normalize_imported_models(
             default_context: fields.default_context,
             default_effort: fields.default_effort,
             fast: fields.fast,
+            default_fast: fields.default_fast,
             call_id_policy: fields.call_id_policy,
             system_prompt: fields.system_prompt,
             headers: fields.headers,
@@ -1990,6 +2020,7 @@ fn load_file(path: &Path) -> Result<ProvidersFile> {
         ))
     })?;
     sanitize_local_magpie_records(&mut file);
+    sanitize_invalid_default_fast(&mut file);
     decrypt_file_from_disk(&mut file, path)?;
     Ok(file)
 }
@@ -2057,6 +2088,21 @@ fn sanitize_local_magpie_records(file: &mut ProvidersFile) {
         if provider.kind == ProviderKind::LocalMagpie {
             provider.keys.clear();
             provider.models.clear();
+        }
+    }
+}
+
+fn sanitize_invalid_default_fast(file: &mut ProvidersFile) {
+    for provider in &mut file.providers {
+        for model in &mut provider.models {
+            if !model.fast && model.default_fast {
+                tracing::warn!(
+                    provider_id = %provider.id,
+                    model_id = %model.id,
+                    "model defaultFast preset is enabled while fast capability is disabled; falling back to false"
+                );
+                model.default_fast = false;
+            }
         }
     }
 }
@@ -2207,6 +2253,7 @@ fn snapshot_provider(provider: &CustomProviderRecord) -> CustomProviderSnapshot 
                 default_context: model.default_context.clone(),
                 default_effort: model.default_effort.clone(),
                 fast: model.fast,
+                default_fast: model.default_fast,
                 call_id_policy: model.call_id_policy,
                 system_prompt: model.system_prompt.clone(),
                 headers: model.headers.clone(),
@@ -2231,6 +2278,7 @@ struct CatalogModelSpec<'a> {
     default_context: Option<&'a str>,
     default_effort: Option<&'a str>,
     fast: bool,
+    default_fast: bool,
 }
 
 pub(super) fn catalog_model_from_snapshot(
@@ -2252,6 +2300,7 @@ pub(super) fn catalog_model_from_snapshot(
         default_context: model.default_context.as_deref(),
         default_effort: model.default_effort.as_deref(),
         fast: model.fast,
+        default_fast: model.default_fast,
     })
 }
 
@@ -2269,6 +2318,7 @@ fn catalog_model(provider: &CustomProviderRecord, model: &CustomModelRecord) -> 
         default_context: model.default_context.as_deref(),
         default_effort: model.default_effort.as_deref(),
         fast: model.fast,
+        default_fast: model.default_fast,
     })
 }
 
@@ -2298,6 +2348,7 @@ fn build_catalog_model(spec: &CatalogModelSpec<'_>) -> CatalogModel {
         default_context: spec.default_context.map(str::to_owned),
         default_effort: spec.default_effort.map(str::to_owned),
         fast: spec.fast,
+        default_fast: spec.default_fast,
     }
 }
 

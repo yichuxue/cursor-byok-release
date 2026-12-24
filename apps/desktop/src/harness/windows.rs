@@ -1,5 +1,8 @@
 //! Windows-only OS integrations for Cursor takeover:
-//! - Reading the `LocalMachine` and `CurrentUser` `ROOT` certificate stores without shelling out to `certutil`.
+//! - Reading the `LocalMachine` and `CurrentUser` `ROOT` certificate stores and
+//!   explicitly installing the local CA into `CurrentUser\ROOT` via Win32
+//!   `CryptoAPI` (triggering Windows' standard root-certificate confirmation
+//!   dialog without UAC) without shelling out to `certutil`.
 //! - Registering/removing the managed `grokk` CLI bin directory in `HKCU\Environment\Path`.
 
 #[cfg(target_os = "windows")]
@@ -50,6 +53,64 @@ pub fn is_installed(cert: &str) -> Result<bool> {
     }
 }
 
+#[cfg(target_os = "windows")]
+pub fn install_trust(cert_pem: &str) -> Result<super::CaTrustInstallOutcome> {
+    use windows_sys::Win32::Foundation::GetLastError;
+    use windows_sys::Win32::Security::Cryptography::{
+        CERT_STORE_ADD_REPLACE_EXISTING, CertAddEncodedCertificateToStore, PKCS_7_ASN_ENCODING,
+        X509_ASN_ENCODING,
+    };
+
+    let der = pem::parse(cert_pem)
+        .map(pem::Pem::into_contents)
+        .map_err(|error| Error::Config(format!("parse CA PEM: {error}")))?;
+    let der_len = u32::try_from(der.len())
+        .map_err(|_| Error::Config("local CA certificate exceeds Windows API size limit".into()))?;
+    let store = RootStore::open_writable(CERT_SYSTEM_STORE_CURRENT_USER, "CurrentUser")?;
+    // SAFETY: `store.0` is a writable `CurrentUser\ROOT` handle, `der` holds
+    // `der_len` DER-encoded X.509 certificate bytes, and `ppCertContext` is
+    // null because the caller does not retain the added context.
+    let added = unsafe {
+        CertAddEncodedCertificateToStore(
+            store.0,
+            X509_ASN_ENCODING | PKCS_7_ASN_ENCODING,
+            der.as_ptr(),
+            der_len,
+            CERT_STORE_ADD_REPLACE_EXISTING,
+            ptr::null_mut(),
+        )
+    };
+    if added == 0 {
+        // SAFETY: reads the calling thread's Win32 last-error code immediately
+        // after `CertAddEncodedCertificateToStore` failed, before closing.
+        let code = unsafe { GetLastError() };
+        let outcome = classify_windows_install_error(code);
+        tracing::warn!(
+            win32_error = code,
+            ?outcome,
+            "Windows CurrentUser\\ROOT certificate installation did not complete"
+        );
+        let _ = store.close();
+        return Ok(outcome);
+    }
+    store.close()?;
+    Ok(super::CaTrustInstallOutcome::Trusted)
+}
+
+#[cfg(any(test, target_os = "windows"))]
+const WIN32_ERROR_CANCELLED: u32 = 1223;
+#[cfg(any(test, target_os = "windows"))]
+const WIN32_HRESULT_CANCELLED: u32 = 0x8007_04C7;
+
+#[cfg(any(test, target_os = "windows"))]
+pub(super) fn classify_windows_install_error(code: u32) -> super::CaTrustInstallOutcome {
+    if matches!(code, WIN32_ERROR_CANCELLED | WIN32_HRESULT_CANCELLED) {
+        super::CaTrustInstallOutcome::Cancelled
+    } else {
+        super::CaTrustInstallOutcome::Failed
+    }
+}
+
 /// A Windows `ROOT` certificate store (`LocalMachine` or `CurrentUser`), closed
 /// on drop when not closed explicitly.
 #[cfg(target_os = "windows")]
@@ -59,9 +120,18 @@ struct RootStore(*mut c_void);
 impl RootStore {
     fn open(location: u32, label: &str) -> Result<Self> {
         let flags = location | CERT_STORE_OPEN_EXISTING_FLAG | CERT_STORE_READONLY_FLAG;
+        Self::open_with_flags(flags, label)
+    }
+
+    fn open_writable(location: u32, label: &str) -> Result<Self> {
+        // Omit `CERT_STORE_OPEN_EXISTING_FLAG` so fresh Windows profiles can
+        // initialize `CurrentUser\ROOT` on first write.
+        Self::open_with_flags(location, label)
+    }
+
+    fn open_with_flags(flags: u32, label: &str) -> Result<Self> {
         // SAFETY: `CERT_STORE_PROV_SYSTEM_W` with a null-terminated wide store
-        // name and a null provider handle opens the requested Root store
-        // read-only.
+        // name and a null provider handle opens the requested Root store.
         let handle =
             unsafe { CertOpenStore(CERT_STORE_PROV_SYSTEM_W, 0, 0, flags, ROOT_STORE.cast()) };
         if handle.is_null() {
@@ -568,5 +638,25 @@ mod tests {
         let removed = remove_windows_path_entry(&added, entry).unwrap();
         assert_eq!(removed, base);
         assert_eq!(remove_windows_path_entry(&removed, entry), None);
+    }
+
+    #[test]
+    fn classifies_windows_ca_install_error_codes() {
+        assert_eq!(
+            classify_windows_install_error(WIN32_ERROR_CANCELLED),
+            super::super::CaTrustInstallOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_windows_install_error(WIN32_HRESULT_CANCELLED),
+            super::super::CaTrustInstallOutcome::Cancelled
+        );
+        assert_eq!(
+            classify_windows_install_error(5),
+            super::super::CaTrustInstallOutcome::Failed
+        );
+        assert_eq!(
+            classify_windows_install_error(0),
+            super::super::CaTrustInstallOutcome::Failed
+        );
     }
 }

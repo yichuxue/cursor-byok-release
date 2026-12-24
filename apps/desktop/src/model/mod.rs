@@ -28,6 +28,8 @@ pub struct CatalogModel {
     pub default_effort: Option<String>,
     /// Whether the picker offers the model's fast tier.
     pub fast: bool,
+    /// Per-model default Fast preset; only effective when `fast` is also true.
+    pub default_fast: bool,
 }
 
 pub use inference::{

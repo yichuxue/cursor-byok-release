@@ -1,4 +1,4 @@
-import type { AdvancedGateway, Snapshot, TakeoverDiagnostic } from "../shell/GatewayTypes";
+import type { AdvancedGateway, CaTrustInstallOutcome, Snapshot, TakeoverDiagnostic } from "../shell/GatewayTypes";
 import { cleanup, effect, platform, Scroll, setColorScheme, signal, Storage, Text, untracked, View, type ViewRef } from "nsh";
 import { Button, Radio, RadioGroup } from "nsh/base";
 import { setLocale, t } from "nsh/i18n";
@@ -186,12 +186,17 @@ function createTakeoverDiagnostic(
   async function run() {
     const diagnose = diagnoseTakeover();
     if (!diagnose || diagnosing()) return;
+    const liveCaAtStart = data()?.cursorProxy.caState;
     const seq = ++diagnoseSeq;
     diagnosing.set(true);
     toast.clear("cursor-takeover-diagnostic-error");
     try {
       const result = await diagnose();
       if (!active || seq !== diagnoseSeq) return;
+      const liveCaNow = data()?.cursorProxy.caState;
+      if (liveCaNow && liveCaNow !== liveCaAtStart && result.caState !== liveCaNow) {
+        return;
+      }
       diagnostic.set({ report: result, checkedAt: formatCheckTime(new Date()) });
     } catch {
       if (!active || seq !== diagnoseSeq) return;
@@ -255,27 +260,72 @@ function createTakeoverDiagnostic(
   return { diagnosing, diagnostic, run, close };
 }
 
+function caInstallFeedbackMessage(outcome: CaTrustInstallOutcome) {
+  switch (outcome) {
+    case "trusted": return t("cursorProxy.caInstallTrusted");
+    case "cancelled": return t("cursorProxy.caInstallCancelled");
+    case "unavailable": return t("cursorProxy.caInstallUnavailable");
+    case "failed": return t("cursorProxy.caInstallFailed");
+  }
+}
+
+function caInstallFeedbackClass(outcome: CaTrustInstallOutcome) {
+  switch (outcome) {
+    case "trusted": return "text-xs font-medium text-primary";
+    case "failed": return "text-xs font-medium text-destructive";
+    case "cancelled":
+    case "unavailable":
+      return "text-xs font-medium text-chart-output";
+  }
+}
+
 function CursorIntegration(props: {
   data: Snapshot;
   caRequired: number;
   blocked: boolean;
-  initializeCa: () => void;
+  caInstalling: boolean;
+  installCaTrust: () => Promise<CaTrustInstallOutcome>;
+  onRecheckCa: () => void;
   diagnosing: boolean;
   onDiagnose?: () => void;
   onCaAlertShown?: () => void;
 }) {
   const toast = useToast();
   let card: ViewRef | undefined;
+  let mounted = true;
+  const installFeedback = signal<CaTrustInstallOutcome | null>(null);
+  const manualOpen = signal(false);
   const caState = () => props.data.cursorProxy.caState;
-  const needsInit = () => caState() === "missing" || caState() === "invalid";
+  const needsTrust = () => caState() !== "ready";
+  const canRecheckCa = () => caState() === "untrusted" || caState() === "ready";
   const installCommand = () => caState() !== "ready" && props.data.cursorProxy.caInstallCommand
     ? props.data.cursorProxy.caInstallCommand : undefined;
   const observedCount = () => props.data.cursorProxy.observedRequests ?? (props.data.editorInferenceObserved ? 1 : 0);
 
+  async function handleInstallCa() {
+    if (props.blocked || props.caInstalling) return;
+    installFeedback.set(null);
+    const outcome = await props.installCaTrust();
+    if (!mounted) return;
+    installFeedback.set(outcome);
+    manualOpen.set(outcome !== "trusted");
+  }
+
+  let prevCaState: string | undefined;
   effect(() => {
-    if (caState() === "ready") {
+    const current = caState();
+    const changed = prevCaState !== undefined && prevCaState !== current;
+    prevCaState = current;
+    if (current === "ready") {
       toast.clear("cursor-ca-required");
+      manualOpen.set(false);
+      if (installFeedback() && installFeedback() !== "trusted") {
+        installFeedback.set(null);
+      }
       return;
+    }
+    if (changed && installFeedback() === "trusted") {
+      installFeedback.set(null);
     }
     if (props.caRequired > 0) {
       card?.reveal({ vertical: "nearest", animated: false });
@@ -290,6 +340,7 @@ function CursorIntegration(props: {
     }
   });
   cleanup(() => {
+    mounted = false;
     toast.clear("cursor-ca-required");
   });
   return (
@@ -321,17 +372,63 @@ function CursorIntegration(props: {
         </View>
       </View>
       <View class="gap-2.5 px-[18px] py-3.5">
-        <View selectable class="flex-row items-center justify-between gap-3">
-          <Text testID="cursor-proxy-hint" role="text" class="min-w-0 flex-1 text-[13px] text-muted-foreground">{proxyHint(props.data)}</Text>
-          <If when={needsInit()}>
-            <Button testID="cursor-ca-init" style={{ userSelect: "none" }} disabled={props.blocked} onPress={props.initializeCa}
-              accessibilityLabel={t("cursorProxy.initializeCa")}
-              class="h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary">
-              <Text class="text-xs font-medium text-foreground">{t("cursorProxy.initializeCa")}</Text>
+        <View selectable>
+          <Text testID="cursor-proxy-hint" role="text" class="text-[13px] text-muted-foreground">{proxyHint(props.data)}</Text>
+        </View>
+        <View style={{ userSelect: "none" }} class="flex-row flex-wrap items-center gap-2">
+          <If when={needsTrust()}>
+            <Button
+              testID="cursor-ca-install"
+              disabled={props.blocked || props.caInstalling}
+              onPress={() => void handleInstallCa()}
+              accessibilityLabel={props.caInstalling ? t("cursorProxy.installingCa") : t("cursorProxy.installTrustCa")}
+              class="h-8 shrink-0 cursor-pointer justify-center rounded-lg bg-action px-3 transition-opacity duration-150 hover:opacity-90 active:opacity-75 disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Text class="text-xs font-medium text-primary-foreground">
+                {props.caInstalling ? t("cursorProxy.installingCa") : t("cursorProxy.installTrustCa")}
+              </Text>
+            </Button>
+          </If>
+          <If when={canRecheckCa()}>
+            <Button
+              testID="cursor-ca-recheck"
+              disabled={props.blocked || props.caInstalling}
+              onPress={props.onRecheckCa}
+              accessibilityLabel={t("cursorProxy.recheckCa")}
+              class="h-8 shrink-0 cursor-pointer justify-center rounded-lg border border-border px-3 transition-colors duration-150 hover:border-foreground/25 hover:bg-foreground/[0.10] active:bg-foreground/[0.16] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Text class="text-xs font-medium text-foreground">{t("cursorProxy.recheckCa")}</Text>
+            </Button>
+          </If>
+          <If when={installCommand()}>
+            <Button
+              testID="cursor-ca-manual-toggle"
+              disabled={props.blocked}
+              onPress={() => manualOpen.update(open => !open)}
+              accessibilityLabel={manualOpen() ? t("cursorProxy.hideManualCommand") : t("cursorProxy.showManualCommand")}
+              class="h-8 shrink-0 cursor-pointer justify-center rounded-lg px-2.5 transition-colors duration-150 hover:bg-foreground/[0.08] active:bg-foreground/[0.14] disabled:cursor-default disabled:opacity-50 focus-visible:ring-2 focus-visible:ring-primary"
+            >
+              <Text class="text-xs font-medium text-muted-foreground">
+                {manualOpen() ? t("cursorProxy.hideManualCommand") : t("cursorProxy.showManualCommand")}
+              </Text>
             </Button>
           </If>
         </View>
-        <If when={installCommand()}>
+        <If when={installFeedback()}>
+          {outcome => (
+            <View selectable>
+              <Text
+                testID="cursor-ca-install-feedback"
+                role={outcome() === "failed" ? "alert" : "text"}
+                accessibilityLiveRegion="polite"
+                class={caInstallFeedbackClass(outcome())}
+              >
+                {caInstallFeedbackMessage(outcome())}
+              </Text>
+            </View>
+          )}
+        </If>
+        <If when={manualOpen() ? installCommand() : undefined}>
           {command => <CaCommand command={command()} disabled={props.blocked} />}
         </If>
         <If when={props.data.cursorProxy.proxyUrl ? props.data.cursorProxy : undefined}>
@@ -470,7 +567,9 @@ export function Settings(props: {
   setDefaultContextWindow: (preset: string) => void;
   caRequired: number;
   onCaAlertShown?: () => void;
-  initializeCa: () => void;
+  installCaTrust: () => Promise<CaTrustInstallOutcome>;
+  caInstalling: boolean;
+  onRecheckCa: () => void;
   diagnoseTakeover?: () => Promise<TakeoverDiagnostic>;
   updater: UpdaterController;
   advanced?: AdvancedGateway;
@@ -482,6 +581,7 @@ export function Settings(props: {
     if (!data) return [];
     return data.models.filter(row => isModelActive(row, data.channels));
   };
+  const agentsWindowRestartHint = signal(false);
   const takeoverDiagnostic = createTakeoverDiagnostic(
     () => props.snapshot(),
     () => props.tab === "proxy",
@@ -510,7 +610,9 @@ export function Settings(props: {
             <If when={props.snapshot()}>
               {data => (
                 <CursorIntegration data={data()} caRequired={props.caRequired} blocked={props.blocked}
-                  initializeCa={props.initializeCa}
+                  caInstalling={props.caInstalling}
+                  installCaTrust={props.installCaTrust}
+                  onRecheckCa={props.onRecheckCa}
                   diagnosing={takeoverDiagnostic.diagnosing()}
                   onDiagnose={props.diagnoseTakeover ? () => void takeoverDiagnostic.run() : undefined}
                   onCaAlertShown={props.onCaAlertShown} />
@@ -523,6 +625,7 @@ export function Settings(props: {
                   models={activeModels()}
                   blocked={props.blocked}
                   section="proxy"
+                  caState={props.snapshot()?.cursorProxy.caState ?? null}
                   refreshTick={props.refreshTick}
                   onMutated={props.onAdvancedMutated}
                 />
@@ -552,8 +655,11 @@ export function Settings(props: {
                   models={activeModels()}
                   blocked={props.blocked}
                   section="models"
+                  caState={props.snapshot()?.cursorProxy.caState ?? null}
                   refreshTick={props.refreshTick}
                   onMutated={props.onAdvancedMutated}
+                  agentsWindowRestartHint={agentsWindowRestartHint()}
+                  onAgentsWindowRestartHint={agentsWindowRestartHint.set}
                 />
               )}
             </If>
@@ -566,6 +672,7 @@ export function Settings(props: {
                   models={activeModels()}
                   blocked={props.blocked}
                   section="tools"
+                  caState={props.snapshot()?.cursorProxy.caState ?? null}
                   refreshTick={props.refreshTick}
                   onMutated={props.onAdvancedMutated}
                 />
@@ -580,6 +687,7 @@ export function Settings(props: {
                   models={activeModels()}
                   blocked={props.blocked}
                   section="data"
+                  caState={props.snapshot()?.cursorProxy.caState ?? null}
                   refreshTick={props.refreshTick}
                   onMutated={props.onAdvancedMutated}
                 />
@@ -595,8 +703,10 @@ export function Settings(props: {
             checkedAt={entry().checkedAt}
             blocked={props.blocked}
             diagnosing={takeoverDiagnostic.diagnosing()}
-            recheck={() => void takeoverDiagnostic.run()}
+            recheck={() => takeoverDiagnostic.run()}
             close={takeoverDiagnostic.close}
+            advanced={props.advanced}
+            onMutated={props.onAdvancedMutated}
             openModelsTab={props.advanced ? () => props.selectTab("models") : undefined}
           />
         )}

@@ -77,6 +77,12 @@ impl<'de> Deserialize<'de> for PortChoice {
 pub struct HarnessState {
     /// Whether the user turned takeover on.
     pub enabled: bool,
+    /// Whether the user explicitly enabled the independent Agents Window
+    /// (`daemon.cjs`) hook. Preserved across main takeover toggles and restarts
+    /// so a Cursor update that overwrites `daemon.cjs` can be distinguished
+    /// from never having enabled it.
+    #[serde(default)]
+    pub agents_window_enabled: bool,
     /// The port the proxy bound last, so a restart can try it again.
     #[serde(default)]
     pub proxy_port: Option<u16>,
@@ -96,16 +102,47 @@ pub struct HarnessState {
     pub capture_enabled: bool,
 }
 
-#[derive(Debug)]
+#[cfg(test)]
+type SaveHook = std::sync::Arc<dyn Fn(&HarnessState) -> Result<()> + Send + Sync>;
+
 pub struct HarnessStateStore {
     path: PathBuf,
+    #[cfg(test)]
+    save_hook: parking_lot::Mutex<Option<SaveHook>>,
+}
+
+impl std::fmt::Debug for HarnessStateStore {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("HarnessStateStore")
+            .field("path", &self.path)
+            .finish_non_exhaustive()
+    }
 }
 
 impl HarnessStateStore {
     /// A store over an explicit file, for tests.
     #[must_use]
     pub fn at(path: PathBuf) -> Self {
-        Self { path }
+        Self {
+            path,
+            #[cfg(test)]
+            save_hook: parking_lot::Mutex::new(None),
+        }
+    }
+
+    /// Installs or clears a deterministic pre-write hook in tests to synchronize
+    /// concurrent readers or inject atomic write failures without sleeps.
+    #[cfg(test)]
+    pub fn set_save_hook<F>(&self, hook: Option<F>)
+    where
+        F: Fn(&HarnessState) -> Result<()> + Send + Sync + 'static,
+    {
+        let next: Option<SaveHook> = hook.map(|f| {
+            let boxed: SaveHook = std::sync::Arc::new(f);
+            boxed
+        });
+        *self.save_hook.lock() = next;
     }
 
     /// A missing or unreadable file means "off": never take over on the
@@ -150,6 +187,13 @@ impl HarnessStateStore {
     /// Fails when the directory cannot be created, the state cannot be
     /// serialized, or the file cannot be written.
     pub fn save(&self, state: &HarnessState) -> Result<()> {
+        #[cfg(test)]
+        {
+            let hook = self.save_hook.lock().clone();
+            if let Some(hook) = hook {
+                hook(state)?;
+            }
+        }
         if let Some(parent) = self.path.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -178,6 +222,7 @@ mod tests {
         let store = HarnessStateStore::at(dir.path().join("harness.json"));
         let state = HarnessState {
             enabled: true,
+            agents_window_enabled: true,
             proxy_port: Some(41000),
             preferred_port: PortChoice::Fixed(NonZeroU16::new(41000).unwrap()),
             saved_no_proxy: Some(NoProxyBackup {
@@ -204,6 +249,7 @@ mod tests {
         let store = HarnessStateStore::at(dir.path().join("harness.json"));
         let state = HarnessState {
             enabled: false,
+            agents_window_enabled: false,
             proxy_port: Some(41000),
             preferred_port: PortChoice::Unset,
             saved_no_proxy: None,
@@ -230,6 +276,7 @@ mod tests {
             store.load(),
             HarnessState {
                 enabled: true,
+                agents_window_enabled: false,
                 proxy_port: Some(41000),
                 preferred_port: PortChoice::Unset,
                 saved_no_proxy: None,
@@ -277,6 +324,7 @@ mod tests {
         for choice in choices {
             let state = HarnessState {
                 enabled: true,
+                agents_window_enabled: false,
                 proxy_port: Some(41000),
                 preferred_port: choice,
                 saved_no_proxy: None,
@@ -310,6 +358,7 @@ mod tests {
         store
             .save(&HarnessState {
                 enabled: true,
+                agents_window_enabled: false,
                 proxy_port: Some(41000),
                 preferred_port: PortChoice::Unset,
                 saved_no_proxy: None,
@@ -338,6 +387,7 @@ mod tests {
         let store = HarnessStateStore::at(dir.path().join("harness.json"));
         let state = HarnessState {
             enabled: false,
+            agents_window_enabled: false,
             proxy_port: None,
             preferred_port: PortChoice::Unset,
             saved_no_proxy: None,
@@ -347,5 +397,20 @@ mod tests {
         assert!(store.load().capture_enabled);
         let raw = std::fs::read_to_string(&store.path).unwrap();
         assert!(raw.contains("\"captureEnabled\": true"), "{raw}");
+    }
+
+    #[test]
+    fn agents_window_enabled_defaults_to_false_and_round_trips() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = HarnessStateStore::at(dir.path().join("harness.json"));
+        std::fs::write(&store.path, r#"{"enabled": true, "proxyPort": 41000}"#).unwrap();
+        assert!(!store.load().agents_window_enabled);
+
+        let mut state = store.load();
+        state.agents_window_enabled = true;
+        store.save(&state).unwrap();
+        assert!(store.load().agents_window_enabled);
+        let raw = std::fs::read_to_string(&store.path).unwrap();
+        assert!(raw.contains("\"agentsWindowEnabled\": true"), "{raw}");
     }
 }

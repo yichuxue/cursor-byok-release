@@ -1,4 +1,4 @@
-import type { CallQuery, CallScope, ChannelDraft, ModelPricing, ModelRow, ModelTestReceipt, Snapshot } from "./GatewayTypes";
+import type { CallQuery, CallScope, CaTrustInstallOutcome, ChannelDraft, ModelPricing, ModelRow, ModelTestReceipt, Snapshot } from "./GatewayTypes";
 import { cleanup, effect, Image, resource, signal, Text, token, View } from "nsh";
 import { Button, Tab, Tabs, Tooltip } from "nsh/base";
 import { t } from "nsh/i18n";
@@ -98,6 +98,7 @@ export function createDesktopState(
   const testResults = signal<ReadonlyMap<string, ModelTestOutcome>>(new Map());
   const testRunning = () => activeTests().size > 0 || batchRunning();
   const writing = signal(false);
+  const caInstalling = signal(false);
   const busy = () => writing() || testRunning();
   const writeError = signal<CredentialIssue | "nav.error">();
   const disableFailed = signal(false);
@@ -410,9 +411,31 @@ export function createDesktopState(
       return saved;
     },
   };
-  const initializeCa = () => {
-    void run(() => gateway.initializeCa(), { blocked: blocked() });
-  };
+  async function installCaTrust(): Promise<CaTrustInstallOutcome> {
+    if (!active || !subscribed() || blocked()) return "failed";
+    caInstalling.set(true);
+    writing.set(true);
+    writeError.set(undefined);
+    try {
+      const outcome = await gateway.installCaTrust();
+      if (active && subscribed()) {
+        dirty.set(false);
+        snapshot.refetch();
+      }
+      return outcome;
+    } catch {
+      if (active && subscribed()) {
+        dirty.set(false);
+        snapshot.refetch();
+      }
+      return "failed";
+    } finally {
+      if (active) {
+        caInstalling.set(false);
+        writing.set(false);
+      }
+    }
+  }
   const setDefault = (id: string) => run(() => gateway.setDefault(id), { blocked: blocked() });
   const setDefaultContextWindow = (preset: string) => {
     void run(() => gateway.setDefaultContextWindow(preset), {
@@ -755,7 +778,7 @@ export function createDesktopState(
     toast, updater, visible, snapshot, overview, range, callPage, callAttempts, callView, modelFilters, exporting,
     remoteSsh, advanced: gateway.advanced, diagnoseTakeover, invalidate, refreshTick,
     writing, testRunning, cursorBusy, cursorAppState, loading, loadFailed, refresh, dismissWriteError,
-    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setChannelEnabled, setModelEnabled, pricing, limits, initializeCa, caRequired,
+    channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setChannelEnabled, setModelEnabled, pricing, limits, installCaTrust, caInstalling, caRequired,
     setDefault, setDefaultContextWindow, setCursorEnabled, testing,
   };
 }
@@ -764,7 +787,7 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
   const {
     toast, snapshot, writing, testRunning, loading, loadFailed, refresh, dismissWriteError,
     channelApiKeys, discoverChannel, saveChannel, deleteChannel, deleteModel, setChannelEnabled, setModelEnabled, setDefault, setDefaultContextWindow,
-    setCursorEnabled, testing, range, callView, cursorBusy, caRequired, initializeCa,
+    setCursorEnabled, testing, range, callView, cursorBusy, caRequired, installCaTrust, caInstalling,
   } = props.state;
   const page = signal<Page>(pages[0]);
   const settingsTab = signal<SettingsTab>("general");
@@ -876,7 +899,9 @@ export function Desktop(props: { state: ReturnType<typeof createDesktopState> })
             <Settings tab={settingsTab()} selectTab={settingsTab.set} snapshot={snapshot} blocked={testing.blocked()}
               remoteSsh={props.state.remoteSsh}
               setDefaultContextWindow={setDefaultContextWindow}
-              caRequired={caRequired()} onCaAlertShown={() => caRequired.set(0)} initializeCa={initializeCa} updater={props.state.updater}
+              caRequired={caRequired()} onCaAlertShown={() => caRequired.set(0)}
+              installCaTrust={installCaTrust} caInstalling={caInstalling()} onRecheckCa={refresh}
+              updater={props.state.updater}
               diagnoseTakeover={props.state.diagnoseTakeover}
               advanced={props.state.advanced} refreshTick={props.state.refreshTick()} onAdvancedMutated={props.state.invalidate} />
           </If>

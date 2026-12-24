@@ -469,6 +469,7 @@ async fn seed_destination_with_local_secrets(src: &TestEnv, acme_id: &str) -> Te
                 default_context: None,
                 default_effort: None,
                 fast: true,
+                default_fast: false,
                 call_id_policy: crate::providers::CallIdPolicy::default(),
                 system_prompt: None,
                 headers: vec![ModelHeader {
@@ -1002,6 +1003,7 @@ fn export_and_provider_store_reject_oversized_writes_preserving_existing_files()
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
                 call_id_policy: crate::providers::CallIdPolicy::default(),
                 system_prompt: Some(huge_prompt),
                 headers: Vec::new(),
@@ -1036,6 +1038,7 @@ fn export_and_provider_store_reject_oversized_writes_preserving_existing_files()
                 default_context: None,
                 default_effort: None,
                 fast: false,
+                default_fast: false,
                 call_id_policy: crate::providers::CallIdPolicy::default(),
                 system_prompt: Some(medium_prompt),
                 headers: Vec::new(),
