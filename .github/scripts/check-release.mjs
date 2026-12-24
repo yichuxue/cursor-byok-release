@@ -2,6 +2,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { checkDesktopCrateManifest, checkDesktopIdentity } from "./desktop-identity.mjs";
+import { checkWorkflowLipoVerifyArch } from "./workflow-lipo.mjs";
 
 const root = new URL("../../", import.meta.url);
 const read = (path) => readFileSync(new URL(path, root), "utf8");
@@ -79,6 +80,9 @@ for (const workflow of ["ci.yml", "release.yml"]) {
     nshVersion,
     `.github/workflows/${workflow} must pin NSH_VERSION to ${nshVersion}`,
   );
+  if (workflow === "release.yml") {
+    checkWorkflowLipoVerifyArch(yaml, ".github/workflows/release.yml");
+  }
 }
 
 const args = process.argv.slice(2);

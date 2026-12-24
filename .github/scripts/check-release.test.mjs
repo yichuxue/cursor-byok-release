@@ -1,6 +1,16 @@
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
+import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
 import test from "node:test";
+import { fileURLToPath } from "node:url";
 import { checkDesktopCrateManifest, checkDesktopIdentity } from "./desktop-identity.mjs";
+import { checkWorkflowLipoVerifyArch } from "./workflow-lipo.mjs";
+
+const root = new URL("../../", import.meta.url);
+const rootPath = fileURLToPath(root);
+const checkReleasePath = fileURLToPath(new URL("./check-release.mjs", import.meta.url));
 
 const desktop = {
   name: "Cursor BYOK",
@@ -81,4 +91,70 @@ test("desktop crate manifest stays named, version-synced, and pinned to NSH", ()
     () => checkDesktopCrateManifest(desktopToml.replace('nsh-base = "=0.9.0"', 'nsh-base = "=0.8.0"'), "3.0.0"),
     /nsh-base/,
   );
+});
+
+test("release.yml lipo -verify_arch passes and ignores comment lines", () => {
+  const releaseWorkflow = readFileSync(new URL(".github/workflows/release.yml", root), "utf8");
+  assert.equal(checkWorkflowLipoVerifyArch(releaseWorkflow), 1);
+  assert.equal(
+    checkWorkflowLipoVerifyArch(`# lipo -verify_arch "$arch" "$app/Contents/MacOS/$binary"\n${releaseWorkflow}`),
+    1,
+  );
+});
+
+test("v3.0.5 reversed lipo -verify_arch order fails", () => {
+  const releaseWorkflow = readFileSync(new URL(".github/workflows/release.yml", root), "utf8");
+  const v305Broken = releaseWorkflow.replace(
+    'lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch"',
+    'lipo -verify_arch "$arch" "$app/Contents/MacOS/$binary"',
+  );
+  assert.notEqual(v305Broken, releaseWorkflow);
+  assert.throws(() => checkWorkflowLipoVerifyArch(v305Broken), /invalid lipo -verify_arch command/);
+});
+
+test("swapped operands and missing binary or architecture arguments fail", () => {
+  assert.throws(
+    () => checkWorkflowLipoVerifyArch('lipo "$arch" -verify_arch "$app/Contents/MacOS/$binary"'),
+    /invalid binary path/,
+  );
+  assert.throws(
+    () => checkWorkflowLipoVerifyArch('lipo "$app/Contents/MacOS/$binary" -verify_arch'),
+    /invalid lipo -verify_arch command/,
+  );
+  assert.throws(
+    () => checkWorkflowLipoVerifyArch('lipo -verify_arch "$arch"'),
+    /invalid lipo -verify_arch command/,
+  );
+  assert.throws(
+    () => checkWorkflowLipoVerifyArch('lipo "$app/Contents/MacOS/$binary" -verify_arch aarch64'),
+    /invalid architecture/,
+  );
+});
+
+test("release workflow missing a lipo -verify_arch invocation fails", () => {
+  assert.throws(
+    () => checkWorkflowLipoVerifyArch('# lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch"\necho ok\n'),
+    /missing macOS lipo -verify_arch check/,
+  );
+});
+
+test("check-release CLI executes unconditionally directly and via symlink", () => {
+  const direct = spawnSync(process.execPath, [checkReleasePath, "--tag", "v0.0.0"], { encoding: "utf8" });
+  assert.notEqual(direct.status, 0);
+  assert.match(direct.stderr, /release tag must match the desktop version/);
+
+  const tempDir = mkdtempSync(join(tmpdir(), "cursor-byok-check-release-"));
+  try {
+    const repoLink = join(tempDir, "repo-link");
+    symlinkSync(rootPath, repoLink, process.platform === "win32" ? "junction" : "dir");
+    const viaLink = spawnSync(
+      process.execPath,
+      [join(repoLink, ".github/scripts/check-release.mjs"), "--tag", "v0.0.0"],
+      { encoding: "utf8" },
+    );
+    assert.notEqual(viaLink.status, 0);
+    assert.match(viaLink.stderr, /release tag must match the desktop version/);
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
 });
