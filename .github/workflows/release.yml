@@ -105,6 +105,12 @@ jobs:
           set -euo pipefail
           oss_published=false
           github_published=false
+          channel=$(git log -1 --format='%(trailers:key=Release-Channel,valueonly)' HEAD)
+          case "$channel" in
+            oss) ;;
+            "") channel=both ;;
+            *) echo "Unsupported Release-Channel" >&2; exit 1 ;;
+          esac
 
           if [[ "${FORCE_PUBLISH}" != "true" ]]; then
             set +e
@@ -117,12 +123,14 @@ jobs:
               exit "${oss_status}"
             fi
 
-            github_states=$(
-              gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
-                --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end'
-            )
-            if grep -qx "published" <<< "${github_states}"; then
-              github_published=true
+            if [[ "$channel" == both ]]; then
+              github_states=$(
+                gh api --paginate "repos/${GITHUB_REPOSITORY}/releases?per_page=100" \
+                  --jq '.[] | select(.tag_name == env.RELEASE_TAG) | if .draft then "draft" else "published" end'
+              )
+              if grep -qx "published" <<< "${github_states}"; then
+                github_published=true
+              fi
             fi
           fi
 
@@ -134,15 +142,19 @@ jobs:
             [[ "${github_published}" == "false" ]] && should_publish_github=true || should_publish_github=false
           fi
 
+          if [[ "$channel" == oss ]]; then
+            should_publish_github=false
+          fi
+
           if [[ "${should_publish_oss}" == "false" && "${should_publish_github}" == "false" ]]; then
             if [[ "${EVENT_NAME}" == "push" ]]; then
-              echo "Version ${VERSION} is already published on both OSS and GitHub Releases; skipping duplicate tag run."
+              echo "Version ${VERSION} is already published on the selected channel(s); skipping duplicate tag run."
               echo "should_publish=false" >> "${GITHUB_OUTPUT}"
               echo "should_publish_oss=false" >> "${GITHUB_OUTPUT}"
               echo "should_publish_github=false" >> "${GITHUB_OUTPUT}"
               exit 0
             fi
-            echo "Version ${VERSION} is already published on both OSS and GitHub Releases; pass force_publish=true to replace." >&2
+            echo "Version ${VERSION} is already published on the selected channel(s); pass force_publish=true to replace." >&2
             exit 1
           fi
 
@@ -227,6 +239,10 @@ jobs:
           cargo tree --locked --manifest-path apps/desktop/Cargo.toml \
             --package nsh-app-cursor-byok --target "$TARGET" --edges normal,build --prefix none >/dev/null
 
+      - name: Test the Intel desktop library on macOS
+        if: matrix.target == 'x86_64-apple-darwin'
+        run: cargo test --locked -p nsh-app-cursor-byok --lib --target x86_64-apple-darwin
+
       - name: Stage macOS NSH app & DMG
         shell: bash
         env:
@@ -246,29 +262,33 @@ jobs:
           chmod 700 "${KEY_DIR}"
           umask 077
 
-          if [[ -n "${APPLE_CERT_P12_BASE64}" && -n "${APPLE_CERT_PASSWORD}" ]]; then
-            mkdir -p signing
-            KEYCHAIN_PATH="${PWD}/signing/build.keychain-db"
-            KEYCHAIN_PW=$(python -c 'import secrets; print(secrets.token_hex(24))')
-            printf '%s\n' "${KEYCHAIN_PW}" > signing/keychain.password
-            P12_FILE="${KEY_DIR}/cert.p12"
-            python -c 'import base64, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(os.environ["APPLE_CERT_P12_BASE64"]))' "${P12_FILE}"
-            security create-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
-            security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
-            security unlock-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
-            security import "${P12_FILE}" -k "${KEYCHAIN_PATH}" -P "${APPLE_CERT_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
-            security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}" >/dev/null
-            if [[ -n "${APPLE_ID}" && -n "${APPLE_APP_SPECIFIC_PASSWORD}" && -n "${APPLE_TEAM_ID}" ]]; then
-              {
-                printf 'APPLE_ID=%s\n' "${APPLE_ID}"
-                printf 'APPLE_APP_SPECIFIC_PASSWORD=%s\n' "${APPLE_APP_SPECIFIC_PASSWORD}"
-                printf 'APPLE_TEAM_ID=%s\n' "${APPLE_TEAM_ID}"
-              } > signing/notary.env
-            fi
-            python -B support/release/release.py build-macos --target "${TARGET}"
-          else
-            APPLE_SIGNING_IDENTITY="-" python -B support/release/release.py build-macos --target "${TARGET}"
+          if [[ -z "${APPLE_CERT_P12_BASE64}" || -z "${APPLE_CERT_PASSWORD}" ||
+                -z "${APPLE_ID}" || -z "${APPLE_APP_SPECIFIC_PASSWORD}" || -z "${APPLE_TEAM_ID}" ]]; then
+            echo "Developer ID signing and Apple notarization are required" >&2
+            exit 1
           fi
+          mkdir -p signing
+          KEYCHAIN_PATH="${PWD}/signing/build.keychain-db"
+          KEYCHAIN_PW=$(python -c 'import secrets; print(secrets.token_hex(24))')
+          printf '%s\n' "${KEYCHAIN_PW}" > signing/keychain.password
+          P12_FILE="${KEY_DIR}/cert.p12"
+          python -c 'import base64, os, pathlib, sys; pathlib.Path(sys.argv[1]).write_bytes(base64.b64decode(os.environ["APPLE_CERT_P12_BASE64"]))' "${P12_FILE}"
+          security create-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+          security set-keychain-settings -lut 21600 "${KEYCHAIN_PATH}"
+          security unlock-keychain -p "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}"
+          security import "${P12_FILE}" -k "${KEYCHAIN_PATH}" -P "${APPLE_CERT_PASSWORD}" -T /usr/bin/codesign -T /usr/bin/security
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "${KEYCHAIN_PW}" "${KEYCHAIN_PATH}" >/dev/null
+          {
+            printf 'APPLE_ID=%s\n' "${APPLE_ID}"
+            printf 'APPLE_APP_SPECIFIC_PASSWORD=%s\n' "${APPLE_APP_SPECIFIC_PASSWORD}"
+            printf 'APPLE_TEAM_ID=%s\n' "${APPLE_TEAM_ID}"
+          } > signing/notary.env
+          python -B support/release/release.py build-macos --target "${TARGET}"
+          app="target/$TARGET/release/bundle/macos/Cursor BYOK.app"
+          binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
+          arch=${TARGET%%-*}
+          if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
+          lipo -verify_arch "$arch" "$app/Contents/MacOS/$binary"
 
       - name: Check staged NSH files and record Cargo declarations and SHA-256
         id: evidence
@@ -463,11 +483,40 @@ jobs:
           name: release-windows-x86_64
           path: target/publish/${{ needs.prepare.outputs.version }}
 
+      - name: Download macOS arm64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-macos-aarch64
+          path: evidence/macos-aarch64
+
+      - name: Download macOS x86_64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-macos-x86_64
+          path: evidence/macos-x86_64
+
+      - name: Download Windows x86_64 evidence
+        uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: evidence-windows-x86_64
+          path: evidence/windows-x86_64
+
       - name: Verify staged manifests and upload plan
         shell: bash
+        env:
+          VERSION: ${{ needs.prepare.outputs.version }}
+          EXPECTED_COMMIT: ${{ needs.prepare.outputs.commit }}
         run: |
           set -euo pipefail
-          ls -la "target/publish/${{ needs.prepare.outputs.version }}"
+          test "$(git rev-parse HEAD)" = "$EXPECTED_COMMIT"
+          for platform in macos-aarch64 macos-x86_64 windows-x86_64; do
+            evidence="$PWD/evidence/$platform"
+            jq -e --arg sha "$EXPECTED_COMMIT" --arg version "$VERSION" '
+              .mode == "staged" and .source.commit == $sha and .source.dirty == false and
+              .app_version == $version and (.artifacts | length) == 2
+            ' "$evidence/evidence.json" > /dev/null
+            (cd "target/publish/$VERSION" && sha256sum --strict -c "$evidence/SHA256SUMS")
+          done
           python -B support/release/release.py plan
 
       - name: Sign manifest & publish artifacts to Aliyun OSS
