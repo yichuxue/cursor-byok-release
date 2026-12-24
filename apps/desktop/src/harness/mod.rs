@@ -3017,6 +3017,7 @@ mod tests {
         entries
     }
 
+    #[cfg(unix)]
     fn harness_with_launcher<F>(
         dir: &tempfile::TempDir,
         auto_restore: AutoRestore,

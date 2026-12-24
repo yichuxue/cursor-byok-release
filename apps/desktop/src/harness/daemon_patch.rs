@@ -298,7 +298,7 @@ impl CursorDaemonPatcher {
     }
 
     /// Replaces the platform elevation launcher in tests without spawning OS prompts.
-    #[cfg(test)]
+    #[cfg(all(test, unix))]
     pub(super) fn with_test_launcher<F>(mut self, launcher: F) -> Self
     where
         F: Fn(AgentsWindowAction, &Path) -> Result<()> + Send + Sync + 'static,
