@@ -288,7 +288,7 @@ jobs:
           binary=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           arch=${TARGET%%-*}
           if [[ "$arch" == aarch64 ]]; then arch=arm64; fi
-          lipo -verify_arch "$arch" "$app/Contents/MacOS/$binary"
+          lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch"
 
       - name: Check staged NSH files and record Cargo declarations and SHA-256
         id: evidence
