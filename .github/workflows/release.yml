@@ -42,7 +42,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           fetch-depth: 0
-          ref: ${{ inputs.tag || github.ref_name }}
+          ref: refs/tags/${{ inputs.tag || github.ref_name }}
 
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
         with:
@@ -85,6 +85,18 @@ jobs:
           commit=$(git rev-parse HEAD)
           test "$(git rev-parse "refs/tags/${RELEASE_TAG}^{commit}")" = "${commit}"
           git fetch origin main:refs/remotes/origin/main
+          remote_tag_sha=$(
+            git ls-remote --tags origin "refs/tags/${RELEASE_TAG}" "refs/tags/${RELEASE_TAG}^{}" |
+              awk -v tag="refs/tags/${RELEASE_TAG}" '
+                $2 == tag "^{}" { peeled = $1 }
+                $2 == tag { direct = $1 }
+                END { print (peeled != "" ? peeled : direct) }
+              '
+          )
+          if [[ -z "${remote_tag_sha}" || "${remote_tag_sha}" != "${commit}" ]]; then
+            echo "Remote origin refs/tags/${RELEASE_TAG} (${remote_tag_sha:-missing}) does not match commit ${commit}" >&2
+            exit 1
+          fi
           if ! git merge-base --is-ancestor "${commit}" origin/main; then
             echo "Release tag must point to a commit contained in origin/main" >&2
             exit 1
@@ -173,13 +185,14 @@ jobs:
 
   build-macos:
     name: Build (${{ matrix.platform }})
-    needs: [prepare]
+    needs: [prepare, checks]
     permissions:
       contents: read
     timeout-minutes: 90
     if: needs.prepare.outputs.should_publish == 'true'
     strategy:
       fail-fast: false
+      max-parallel: 1
       matrix:
         include:
           - platform: macos-aarch64

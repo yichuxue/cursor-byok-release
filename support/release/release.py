@@ -8,7 +8,7 @@ OSS_ACCESS_KEY_ID and OSS_ACCESS_KEY_SECRET; nothing secret is kept in this repo
 Publishing needs the oss2 package and signatures are created/checked with the cryptography
 package.
 
-Commands: keycheck, keygen, check-published, build-macos, build-windows, plan, publish.
+Commands: keycheck, keygen, check-published, check-sync, build-macos, build-windows, plan, publish.
 """
 from __future__ import annotations
 
@@ -1239,6 +1239,116 @@ def check_not_published(
     print(f"version {version} is not published on {channel.base_url}")
 
 
+def _git_readonly(repo: Path, *args: str) -> subprocess.CompletedProcess[str]:
+    try:
+        return subprocess.run(["git", *args], cwd=repo, capture_output=True, text=True)
+    except FileNotFoundError as error:
+        raise ReleaseError("git is not installed") from error
+
+
+def _ls_remote_refs(repo: Path, remote: str, *patterns: str) -> dict[str, str]:
+    result = _git_readonly(repo, "ls-remote", remote, *patterns)
+    if result.returncode != 0:
+        detail = (result.stderr or result.stdout).strip()
+        raise ReleaseError(
+            f"git ls-remote failed for {remote}: {detail or f'exit {result.returncode}'}"
+        )
+    refs: dict[str, str] = {}
+    for line in result.stdout.splitlines():
+        if "\t" not in line:
+            continue
+        sha, ref = line.split("\t", 1)
+        refs[ref.strip()] = sha.strip()
+    return refs
+
+
+def check_sync(
+    repo: Path | None = None,
+    mirror: str = "upstream",
+    tag: str | None = None,
+    require_tag: bool = False,
+) -> str:
+    """Read-only check that origin/mirror main and tag state match HEAD."""
+    repo_path = (repo or ROOT).expanduser().resolve()
+    if not repo_path.is_dir():
+        raise ReleaseError(f"--repo: no such directory: {repo_path}")
+    tag_name = (
+        f"v{app_version(repo_path / 'apps/desktop/nsh.json')}" if tag is None else tag.strip()
+    )
+    if not tag_name:
+        raise ReleaseError("--tag must not be empty")
+
+    resolved = _git_readonly(repo_path, "rev-parse", "--verify", "HEAD^{commit}")
+    target_sha = resolved.stdout.strip()
+    if resolved.returncode != 0 or not target_sha:
+        detail = (resolved.stderr or resolved.stdout).strip()
+        raise ReleaseError(
+            f"cannot resolve HEAD^{{commit}} in {repo_path}: {detail or 'invalid ref'}"
+        )
+
+    branch_ref = "refs/heads/main"
+    tag_ref = f"refs/tags/{tag_name}"
+    peeled_ref = f"{tag_ref}^{{}}"
+
+    local_tag = _git_readonly(repo_path, "rev-parse", "--verify", "--quiet", tag_ref)
+    if local_tag.returncode == 0:
+        local_commit = _git_readonly(
+            repo_path, "rev-parse", "--verify", "--quiet", f"{tag_ref}^{{commit}}"
+        )
+        local_sha = local_commit.stdout.strip()
+        if local_commit.returncode != 0 or local_sha != target_sha:
+            raise ReleaseError(
+                f"local {tag_ref} mismatch: expected {target_sha}, actual {local_sha or 'non-commit'}"
+            )
+    elif require_tag:
+        raise ReleaseError(
+            f"local repository is missing {tag_ref} (expected {target_sha}, actual missing)"
+        )
+
+    remotes = ["origin"]
+    if mirror.strip():
+        remotes.append(mirror.strip())
+
+    for remote in remotes:
+        refs = _ls_remote_refs(repo_path, remote, branch_ref, tag_ref, peeled_ref)
+        actual_branch = refs.get(branch_ref)
+        if actual_branch is None:
+            raise ReleaseError(
+                f"{remote} is missing {branch_ref} (expected {target_sha}, actual missing)"
+            )
+        if actual_branch != target_sha:
+            raise ReleaseError(
+                f"{remote} {branch_ref} mismatch: expected {target_sha}, actual {actual_branch}"
+            )
+        remote_tag_sha = refs.get(peeled_ref) or refs.get(tag_ref)
+        if require_tag:
+            if remote_tag_sha is None:
+                raise ReleaseError(
+                    f"{remote} is missing {tag_ref} (expected {target_sha}, actual missing)"
+                )
+            if remote_tag_sha != target_sha:
+                raise ReleaseError(
+                    f"{remote} {tag_ref} mismatch: expected {target_sha}, actual {remote_tag_sha}"
+                )
+        elif remote_tag_sha is not None:
+            raise ReleaseError(
+                f"{remote} already has {tag_ref} pointing to {remote_tag_sha}; "
+                "expected absent before tagging"
+            )
+
+    remote_list = ", ".join(remotes)
+    if require_tag:
+        print(
+            f"sync verified: local and {remote_list} {branch_ref} and {tag_ref} == {target_sha}"
+        )
+    else:
+        print(
+            f"sync verified: {remote_list} {branch_ref} == {target_sha}; "
+            f"{tag_ref} absent on remotes"
+        )
+    return target_sha
+
+
 def publish(
     stage: Path | None = None,
     force: bool = False,
@@ -1342,6 +1452,23 @@ def main(argv=None) -> int:
     )
     published.add_argument("--version", default=None, help="release version (defaults to nsh.json)")
 
+    sync = commands.add_parser(
+        "check-sync",
+        help="verify origin and mirror main/tag sync against HEAD without writing refs",
+    )
+    sync.add_argument("--repo", type=Path, default=None, help="Git repository path (defaults to repo root)")
+    sync.add_argument(
+        "--mirror",
+        default="upstream",
+        help="mirror remote name or path; pass empty string to skip (default: upstream)",
+    )
+    sync.add_argument("--tag", default=None, help="release tag (defaults to v<nsh.json version>)")
+    sync.add_argument(
+        "--require-tag",
+        action="store_true",
+        help="require local, origin, and mirror tags to exist and point to HEAD",
+    )
+
     macos = commands.add_parser("build-macos", help="build, code-sign and stage the macOS update")
     macos.add_argument("--target", default=MACOS_TARGET, help="Rust target triple")
     macos.add_argument(
@@ -1386,6 +1513,13 @@ def main(argv=None) -> int:
             )
         elif args.command == "check-published":
             check_not_published(args.version)
+        elif args.command == "check-sync":
+            check_sync(
+                repo=args.repo,
+                mirror=args.mirror,
+                tag=args.tag,
+                require_tag=args.require_tag,
+            )
         elif args.command == "build-macos":
             build_macos(args.target, None if args.no_installer else MACOS_INSTALLER)
         elif args.command == "build-windows":

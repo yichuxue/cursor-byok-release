@@ -129,11 +129,15 @@ signing/                        # 已由 .gitignore 忽略，绝不提交
    npm run preflight
    ```
 
-3. **推送并打标签**：将提交推送到 `main` 且 CI 通过后，创建并推送注解标签：
+3. **推送 `main`、核对同步并打标签**：将提交推送到 `origin/main` 后，先运行 `check-sync` 确认主远端与镜像（`upstream`）的 `main` 已同步到同一提交且尚无冲突标签，等待该提交的 `main` CI 通过后，再创建并推送注解标签，推标后可用 `check-sync --require-tag` 核对本地与双远端标签一致：
 
    ```bash
+   git push origin main
+   python3 -B support/release/release.py check-sync
+   # 等待该提交的 main CI 通过后再打注解标签并推送：
    git tag -a v<版本> -m "Cursor BYOK <版本>"
    git push origin v<版本>
+   python3 -B support/release/release.py check-sync --require-tag
    ```
 
    标签推送会自动触发 [`.github/workflows/release.yml`](.github/workflows/release.yml)：依次完成版本与双通道未发布校验、全套 CI、macOS arm64/x64 签名公证打包、Windows x64 zip + NSIS 安装程序打包、签名并发布到阿里云 OSS，以及将全平台安装包、`SHA256SUMS.txt` 与版本更新记录同步发布到 GitHub Releases。若需补发或重跑未完成发布的标签，可在 GitHub Actions 中手动触发 `workflow_dispatch` 并传入 `tag`。

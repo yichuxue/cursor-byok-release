@@ -8,7 +8,9 @@ import io
 import json
 import os
 import plistlib
+import re
 import struct
+import subprocess
 import tarfile
 import tempfile
 import threading
@@ -961,6 +963,129 @@ class CheckPublishedTests(ReleaseTestCase):
             with contextlib.redirect_stderr(stderr):
                 self.assertEqual(release.main(["check-published", "--version", "1.2.4"]), 1)
         self.assertIn("already published", stderr.getvalue())
+
+
+class CheckSyncTests(ReleaseTestCase):
+    def setUp(self):
+        super().setUp()
+        self.origin_bare = self.root / "remotes/origin.git"
+        self.mirror_bare = self.root / "remotes/mirror.git"
+        self.work = self.root / "work"
+        self.origin_bare.parent.mkdir(parents=True, exist_ok=True)
+        self.work.mkdir(parents=True, exist_ok=True)
+        self._git(self.origin_bare.parent, "init", "--bare", str(self.origin_bare))
+        self._git(self.mirror_bare.parent, "init", "--bare", str(self.mirror_bare))
+        self._git(self.work, "init")
+        self._git(self.work, "checkout", "-B", "main")
+        self._git(self.work, "config", "user.name", "Release Test")
+        self._git(self.work, "config", "user.email", "release@example.com")
+        self._git(self.work, "config", "commit.gpgsign", "false")
+        self._git(self.work, "config", "tag.gpgsign", "false")
+        self._git(self.work, "remote", "add", "origin", str(self.origin_bare))
+        self._git(self.work, "remote", "add", "upstream", str(self.mirror_bare))
+        write(self.work / "apps/desktop/nsh.json", nsh_manifest_json("1.2.3"))
+        self._git(self.work, "add", ".")
+        self._git(self.work, "commit", "-m", "initial release")
+        self.commit1 = self._git(self.work, "rev-parse", "HEAD")
+        self._git(self.work, "push", "origin", "main")
+        self._git(self.work, "push", "upstream", "main")
+
+    def _git(self, cwd: Path, *args: str) -> str:
+        result = subprocess.run(["git", *args], cwd=cwd, capture_output=True, text=True, check=True)
+        return result.stdout.strip()
+
+    def _commit(self, content: str, message: str) -> str:
+        write(self.work / "notes.txt", content)
+        self._git(self.work, "add", "notes.txt")
+        self._git(self.work, "commit", "-m", message)
+        return self._git(self.work, "rev-parse", "HEAD")
+
+    def test_pre_tag_sync_succeeds_and_ignores_sibling_or_namespaced_tags(self):
+        for other_tag in ("v1.2.30", "archive/v1.2.3"):
+            self._git(self.work, "tag", other_tag)
+            self._git(self.work, "push", "origin", f"refs/tags/{other_tag}")
+            self._git(self.work, "push", "upstream", f"refs/tags/{other_tag}")
+        self.assertEqual(release.main(["check-sync", "--repo", str(self.work)]), 0)
+        self.assertIn(f"refs/heads/main == {self.commit1}", self.stdout.getvalue())
+        self.assertEqual(
+            release.check_sync(repo=self.work, mirror="", tag="v1.2.3"),
+            self.commit1,
+        )
+        with self.assertRaisesRegex(release.ReleaseError, r"local repository is missing refs/tags/v1\.2\.3"):
+            release.check_sync(repo=self.work, tag="v1.2.3", require_tag=True)
+
+    def test_require_tag_succeeds_for_annotated_and_lightweight_tags(self):
+        self._git(self.work, "tag", "-a", "v1.2.3", "-m", "Cursor BYOK 1.2.3")
+        self._git(self.work, "push", "origin", "refs/tags/v1.2.3")
+        self._git(self.work, "push", "upstream", "refs/tags/v1.2.3")
+        self.assertEqual(
+            release.main(["check-sync", "--repo", str(self.work), "--require-tag"]),
+            0,
+        )
+        # Lightweight tag is also supported when peeled ^{} is absent.
+        self._git(self.work, "tag", "v1.2.4")
+        self._git(self.work, "push", "origin", "refs/tags/v1.2.4")
+        self._git(self.work, "push", "upstream", "refs/tags/v1.2.4")
+        self.assertEqual(
+            release.check_sync(repo=self.work, tag="v1.2.4", require_tag=True),
+            self.commit1,
+        )
+
+    def test_blocks_when_mirror_main_is_behind_or_missing(self):
+        commit2 = self._commit("v2", "second commit")
+        self._git(self.work, "push", "origin", "main")
+        with self.assertRaisesRegex(
+            release.ReleaseError,
+            rf"upstream refs/heads/main mismatch: expected {commit2}, actual {self.commit1}",
+        ):
+            release.check_sync(repo=self.work, tag="v1.2.3")
+
+        # Empty bare repo passed directly as --mirror path reports missing branch.
+        empty_bare = self.root / "remotes/empty.git"
+        self._git(empty_bare.parent, "init", "--bare", str(empty_bare))
+        with self.assertRaisesRegex(
+            release.ReleaseError,
+            rf"{re.escape(str(empty_bare))} is missing refs/heads/main \(expected {commit2}, actual missing\)",
+        ):
+            release.check_sync(repo=self.work, mirror=str(empty_bare), tag="v1.2.3")
+
+    def test_blocks_mirror_dropped_tag_and_pre_existing_remote_tag(self):
+        self._git(self.work, "tag", "-a", "v1.2.3", "-m", "Cursor BYOK 1.2.3")
+        self._git(self.work, "push", "origin", "refs/tags/v1.2.3")
+        # Pre-tag mode blocks when origin already has the tag.
+        with self.assertRaisesRegex(release.ReleaseError, r"origin already has refs/tags/v1\.2\.3"):
+            release.check_sync(repo=self.work, tag="v1.2.3")
+        # --require-tag blocks when mirror lost/missing the tag in a race.
+        stderr = io.StringIO()
+        with contextlib.redirect_stderr(stderr):
+            status = release.main(
+                ["check-sync", "--repo", str(self.work), "--tag", "v1.2.3", "--require-tag"]
+            )
+        self.assertEqual(status, 1)
+        self.assertIn("upstream is missing refs/tags/v1.2.3", stderr.getvalue())
+
+    def test_blocks_when_local_or_remote_tag_points_to_wrong_commit(self):
+        self._git(self.work, "tag", "-a", "v1.2.3", "-m", "stale tag")
+        commit2 = self._commit("v2", "advance main")
+        self._git(self.work, "push", "origin", "main")
+        self._git(self.work, "push", "upstream", "main")
+
+        # Pre-tag mode rejects stale local tag pointing to commit1 instead of commit2.
+        with self.assertRaisesRegex(
+            release.ReleaseError,
+            rf"local refs/tags/v1\.2\.3 mismatch: expected {commit2}, actual {self.commit1}",
+        ):
+            release.check_sync(repo=self.work, tag="v1.2.3")
+
+        # Push stale tag to upstream, then move local + origin tags to commit2 -> upstream mismatch.
+        self._git(self.work, "push", "upstream", "refs/tags/v1.2.3")
+        self._git(self.work, "tag", "-f", "-a", "v1.2.3", "-m", "fixed tag", commit2)
+        self._git(self.work, "push", "origin", "refs/tags/v1.2.3")
+        with self.assertRaisesRegex(
+            release.ReleaseError,
+            rf"upstream refs/tags/v1\.2\.3 mismatch: expected {commit2}, actual {self.commit1}",
+        ):
+            release.check_sync(repo=self.work, tag="v1.2.3", require_tag=True)
 
 
 if __name__ == "__main__":

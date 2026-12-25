@@ -82,8 +82,13 @@ const localTag = spawnSync("git", ["rev-parse", "--verify", "--quiet", `refs/tag
 if (localTag.status === 0) {
   fail(`${tag} already exists locally; bump the version instead of reusing a tag`);
 }
-if (capture("git", ["ls-remote", "--tags", "origin", tag]) !== "") {
+if (capture("git", ["ls-remote", "--tags", "origin", `refs/tags/${tag}`]) !== "") {
   fail(`${tag} already exists on origin; bump the version instead of reusing a tag`);
+}
+const hasUpstream =
+  spawnSync("git", ["remote", "get-url", "upstream"], { cwd: REPO_ROOT }).status === 0;
+if (hasUpstream && capture("git", ["ls-remote", "--tags", "upstream", `refs/tags/${tag}`]) !== "") {
+  fail(`${tag} already exists on upstream; bump the version instead of reusing a tag`);
 }
 pass(`${app.name} ${version} build ${app.build}, ${tag} does not exist`);
 
@@ -163,8 +168,11 @@ console.log(`
 
 Next, and only after this passes:
   1. git push origin main
-  2. wait for CI on that commit to pass
+  2. python3 -B support/release/release.py check-sync
+     (confirm origin and mirror main match this commit, then wait for main CI to pass)
   3. git tag -a ${tag} -m "${app.name} ${version}" && git push origin ${tag}
+  4. python3 -B support/release/release.py check-sync --require-tag
+     (verify local, origin, and mirror tags all point to this commit)
 
 This gate only proves this host. Cross-platform clippy, macOS arm64/x64 DMG
 notarization, Windows x64 NSIS packaging, and Aliyun OSS publication run in CI

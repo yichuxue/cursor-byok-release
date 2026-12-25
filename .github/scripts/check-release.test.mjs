@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
-import { mkdtempSync, readFileSync, rmSync, symlinkSync } from "node:fs";
+import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -156,5 +156,61 @@ test("check-release CLI executes unconditionally directly and via symlink", () =
     assert.match(viaLink.stderr, /release tag must match the desktop version/);
   } finally {
     rmSync(tempDir, { recursive: true, force: true });
+  }
+});
+
+function runCheckReleaseWithWorkflow(workflowName, content) {
+  const tempDir = mkdtempSync(join(tmpdir(), "cursor-byok-workflow-guard-"));
+  const dirLinkType = process.platform === "win32" ? "junction" : "dir";
+  try {
+    for (const dir of ["apps", "protocols", "support"]) {
+      symlinkSync(join(rootPath, dir), join(tempDir, dir), dirLinkType);
+    }
+    for (const file of ["Cargo.lock", "LICENSE", "THIRD-PARTY-LICENSES.md"]) {
+      copyFileSync(join(rootPath, file), join(tempDir, file));
+    }
+    mkdirSync(join(tempDir, ".github/scripts"), { recursive: true });
+    mkdirSync(join(tempDir, ".github/workflows"), { recursive: true });
+    symlinkSync(join(rootPath, ".github/release-notes"), join(tempDir, ".github/release-notes"), dirLinkType);
+    for (const script of ["check-release.mjs", "desktop-identity.mjs", "workflow-lipo.mjs"]) {
+      copyFileSync(join(rootPath, ".github/scripts", script), join(tempDir, ".github/scripts", script));
+    }
+    for (const wf of ["ci.yml", "release.yml"]) {
+      const text = wf === workflowName ? content : readFileSync(join(rootPath, ".github/workflows", wf), "utf8");
+      writeFileSync(join(tempDir, ".github/workflows", wf), text);
+    }
+    return spawnSync(process.execPath, [join(tempDir, ".github/scripts/check-release.mjs")], {
+      encoding: "utf8",
+    });
+  } finally {
+    rmSync(tempDir, { recursive: true, force: true });
+  }
+}
+
+test("workflow regression guards verify ci main push trigger, macOS serialization, and oss channel skip", () => {
+  const ok = spawnSync(process.execPath, [checkReleasePath], { encoding: "utf8" });
+  assert.equal(ok.status, 0, ok.stderr);
+
+  const ciYaml = readFileSync(new URL(".github/workflows/ci.yml", root), "utf8");
+  const releaseYaml = readFileSync(new URL(".github/workflows/release.yml", root), "utf8");
+
+  const cases = [
+    ["ci.yml", ciYaml.replace("  push:\n    branches:\n      - main\n", ""), /trigger on push to main/],
+    ["release.yml", releaseYaml.replace("needs: [prepare, checks]", "needs: [prepare]"), /build-macos job must depend on checks/],
+    ["release.yml", releaseYaml.replace("      max-parallel: 1\n", ""), /strategy\.max-parallel: 1/],
+    ["release.yml", releaseYaml.replaceAll("should_publish_github=false", "should_publish_github=true"), /Release-Channel: oss/],
+    [
+      "release.yml",
+      releaseYaml.replace(
+        "needs.prepare.outputs.should_publish_github == 'true'",
+        "# needs.prepare.outputs.should_publish_github == 'true'",
+      ),
+      /Release-Channel: oss/,
+    ],
+  ];
+  for (const [workflowName, mutated, expectedError] of cases) {
+    const res = runCheckReleaseWithWorkflow(workflowName, mutated);
+    assert.notEqual(res.status, 0, `${workflowName} mutation should fail`);
+    assert.match(res.stderr, expectedError);
   }
 });

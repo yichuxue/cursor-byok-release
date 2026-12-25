@@ -80,8 +80,35 @@ for (const workflow of ["ci.yml", "release.yml"]) {
     nshVersion,
     `.github/workflows/${workflow} must pin NSH_VERSION to ${nshVersion}`,
   );
+  if (workflow === "ci.yml") {
+    assert.match(
+      yaml,
+      /^on:\r?\n(?:[ \t].*\r?\n)*?  push:\r?\n    branches:\r?\n      - main$/m,
+      ".github/workflows/ci.yml must trigger on push to main (expected repo convention under on.push.branches; update check-release.mjs if intentionally changed)",
+    );
+  }
   if (workflow === "release.yml") {
     checkWorkflowLipoVerifyArch(yaml, ".github/workflows/release.yml");
+    const jobBlock = (job) =>
+      yaml.match(new RegExp(`^  ${job}:\\r?\\n(?: {4,}[^\\r\\n]*(?:\\r?\\n|$)|\\r?\\n)*`, "m"))?.[0] ?? "";
+    const buildMacosBlock = jobBlock("build-macos");
+    const publishGithubBlock = jobBlock("publish-github");
+    assert.match(
+      buildMacosBlock,
+      /^    needs:\s*\[[^\]]*\bchecks\b[^\]]*\]$/m,
+      ".github/workflows/release.yml build-macos job must depend on checks (update check-release.mjs if intentionally changed)",
+    );
+    assert.match(
+      buildMacosBlock,
+      /^    strategy:\r?\n(?:      [^\r\n]*\r?\n)*?      max-parallel:\s*1$/m,
+      ".github/workflows/release.yml build-macos job must set strategy.max-parallel: 1 (update check-release.mjs if intentionally changed)",
+    );
+    assert.ok(
+      /^[ \t]+channel=.*trailers:key=Release-Channel,valueonly/m.test(yaml) &&
+        /^[ \t]+if \[\[ "\$channel" == oss \]\]; then\r?\n[ \t]+should_publish_github=false$/m.test(yaml) &&
+        /^[ \t]+needs\.prepare\.outputs\.should_publish_github == 'true'$/m.test(publishGithubBlock),
+      ".github/workflows/release.yml must preserve Release-Channel: oss skipping publish-github (update check-release.mjs if intentionally changed)",
+    );
   }
 }
 
