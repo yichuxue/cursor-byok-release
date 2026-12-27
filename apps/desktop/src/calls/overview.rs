@@ -283,12 +283,14 @@ fn token_usage_buckets(
         } else {
             MAX_RANGE_BUCKETS
         };
-        let last_bucket_ms = end_ms.saturating_sub(1).div_euclid(bucket_ms) * bucket_ms;
-        let first_bucket_ms = start_ms.div_euclid(bucket_ms) * bucket_ms;
-        let bucket_count =
-            ((last_bucket_ms - first_bucket_ms).div_euclid(bucket_ms) + 1).clamp(1, max_buckets);
-        let series_start_ms =
-            last_bucket_ms.saturating_sub((bucket_count - 1).saturating_mul(bucket_ms));
+        let first_bucket = start_ms.div_euclid(bucket_ms);
+        let last_bucket = end_ms.saturating_sub(1).div_euclid(bucket_ms);
+        let bucket_count = last_bucket
+            .saturating_sub(first_bucket)
+            .saturating_add(1)
+            .clamp(1, max_buckets);
+        let series_start_bucket = last_bucket.saturating_sub(bucket_count - 1);
+        let series_start_ms = series_start_bucket.saturating_mul(bucket_ms);
         return (granularity, bucket_ms, series_start_ms, bucket_count);
     }
 
@@ -417,6 +419,32 @@ mod tests {
         assert_eq!(granularity, TokenUsageGranularity::Minute);
         assert_eq!(bucket_ms, MINUTE_MS);
         assert_eq!(count, MAX_EXPLICIT_BUCKETS);
+    }
+
+    #[test]
+    fn buckets_use_a_half_open_range_around_midnight() {
+        let start = -3 * DAY_MS + HOUR_MS;
+        for (end, count) in [(DAY_MS, 4), (DAY_MS + 1, 5)] {
+            assert_eq!(
+                token_usage_buckets(Some(start), Some(end), None),
+                (TokenUsageGranularity::Day, DAY_MS, -3 * DAY_MS, count)
+            );
+        }
+    }
+
+    #[test]
+    fn buckets_cap_extreme_spans_before_converting_to_milliseconds() {
+        let all = token_usage_buckets(Some(i64::MIN), Some(i64::MAX), None);
+        assert_eq!(all.3, MAX_RANGE_BUCKETS);
+        assert_eq!(all.2 + (all.3 - 1) * DAY_MS, (i64::MAX / DAY_MS) * DAY_MS);
+        assert_eq!(
+            token_usage_buckets(Some(i64::MIN), Some(i64::MIN + 1), None),
+            (TokenUsageGranularity::Minute, MINUTE_MS, i64::MIN, 1)
+        );
+        assert_eq!(
+            token_usage_buckets(Some(i64::MIN), Some(i64::MAX), Some(i64::MAX)),
+            (TokenUsageGranularity::Day, i64::MAX, i64::MIN, 3)
+        );
     }
 
     #[tokio::test]
