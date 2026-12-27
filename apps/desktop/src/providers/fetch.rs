@@ -777,8 +777,8 @@ pub(super) fn parse_magpie_price(raw: &RawMagpiePrice, multiplier: f64) -> Optio
 fn accepts_images(modalities: Option<&Modalities>, architecture: Option<&RawArchitecture>) -> bool {
     let matches_media = |values: &[String]| {
         values.iter().any(|input| {
-            let input = input.to_ascii_lowercase();
-            input == "image" || input == "pdf"
+            let trimmed = input.trim();
+            trimmed.eq_ignore_ascii_case("image") || trimmed.eq_ignore_ascii_case("pdf")
         })
     };
     modalities.is_some_and(|m| matches_media(&m.input))
@@ -791,7 +791,7 @@ pub(super) fn canonical_efforts(levels: &[String]) -> Option<Vec<String>> {
         .filter(|effort| {
             levels
                 .iter()
-                .any(|level| level.eq_ignore_ascii_case(effort))
+                .any(|level| level.trim().eq_ignore_ascii_case(effort))
         })
         .map(|effort| (*effort).to_owned())
         .collect();
@@ -958,6 +958,44 @@ mod tests {
             plain.protocol, None,
             "two protocols leave the provider default"
         );
+    }
+
+    #[test]
+    fn trims_and_normalizes_media_modalities_and_canonical_efforts() {
+        let payload = br#"{"data":[
+            {"id":"m-modal-img","modalities":{"input":[" text ","  ","  Image\t","IMAGE","unknown"]},"reasoning_levels":["  MAX ","high"," HIGH\t","ultra","  ","\nLow "]},
+            {"id":"m-modal-pdf","modalities":{"input":["\nPDF "," pdf "]},"reasoning_levels":[" MAX ","xHigh"," high\t","medium"," LOW ","low","ultra"]},
+            {"id":"m-arch-img","modalities":{"input":["  ","text"]},"architecture":{"input_modalities":[" audio ","\tImAgE\n","image"]},"reasoning_levels":["   ","\t\n","none","ultra"]},
+            {"id":"m-arch-pdf","architecture":{"input_modalities":["   ","  pdf  ","unknown"]},"reasoning_levels":[]},
+            {"id":"m-plain","modalities":{"input":["   ","\t","image/png","text"]},"architecture":{"input_modalities":["  ","video","pdf-doc"]}}
+        ]}"#;
+        let models = parse_models_payload(payload).unwrap();
+        assert_eq!(models.len(), 5, "all five fixture models parse");
+        let by_id = |target: &str| models.iter().find(|entry| entry.id == target).unwrap();
+
+        let modal_image = by_id("m-modal-img");
+        assert!(modal_image.images, "modalities.input image");
+        assert_eq!(
+            modal_image.efforts,
+            Some(vec!["low".into(), "high".into(), "max".into()]),
+            "trimmed deduped canonical efforts"
+        );
+
+        let modal_pdf = by_id("m-modal-pdf");
+        assert!(modal_pdf.images, "modalities.input pdf");
+        assert_eq!(modal_pdf.efforts, None, "all five efforts -> None");
+
+        let arch_image = by_id("m-arch-img");
+        assert!(arch_image.images, "architecture image");
+        assert_eq!(arch_image.efforts, None, "blank/unknown efforts -> None");
+
+        let arch_pdf = by_id("m-arch-pdf");
+        assert!(arch_pdf.images, "architecture pdf");
+        assert_eq!(arch_pdf.efforts, None, "empty efforts -> None");
+
+        let text_only = by_id("m-plain");
+        assert!(!text_only.images, "blank/unknown modalities -> false");
+        assert_eq!(text_only.efforts, None, "missing efforts -> None");
     }
 
     #[tokio::test]
