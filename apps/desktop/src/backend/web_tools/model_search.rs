@@ -211,3 +211,92 @@ async fn collect_search_stream(
         documents,
     })
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        CallStore, ModelEvent, ModelInvocation, ModelRequest, ModelSpec, NativeWebSearch,
+        PromptSpec, SearchOutput, collect_search_stream, start_recorder,
+    };
+    use crate::calls::{CallStatus, LlmCallSummary};
+    use crate::{Error, Result, provider::FinishReason};
+
+    type Run = (std::result::Result<SearchOutput, String>, LlmCallSummary);
+    async fn run(events: Vec<Result<ModelEvent>>) -> Run {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let store = CallStore::at(dir.path().join("calls.db"));
+        let inv = ModelInvocation {
+            call_id: "c".into(),
+            run_id: "r".into(),
+            conversation_id: "c".into(),
+            provider_call_index: 0,
+            request: ModelRequest {
+                prompt: PromptSpec {
+                    instructions: String::new(),
+                    tools: Vec::new(),
+                    web_search: NativeWebSearch::Enabled,
+                },
+                model: ModelSpec::new("custom:p/m"),
+                history: Vec::new(),
+            },
+        };
+        let rec = start_recorder(&store, &inv).await;
+        let out = collect_search_stream(Box::pin(futures_util::stream::iter(events)), &rec).await;
+        (out, store.llm_call("c").await.expect("query").expect("row"))
+    }
+
+    #[tokio::test]
+    async fn collect_search_stream_handles_citations_fallback_empty_and_errors() {
+        let delta = |s: &str| Ok(ModelEvent::TextDelta(s.into()));
+        let done = || Ok(ModelEvent::Done(FinishReason::Stop));
+        let cite = |url: &str, title: &str, text: &str| {
+            let (url, title, text) = (url.into(), title.into(), text.into());
+            Ok(ModelEvent::Citation { url, title, text })
+        };
+        let (primary_res, primary_call) = run(vec![
+            delta(" See [X](https://x.test) "),
+            cite("https://a.test", "   ", "first"),
+            cite("https://a.test", "Dup", "second"),
+            cite("https://b.test", "Named", ""),
+            done(),
+        ])
+        .await;
+        let primary = primary_res.expect("primary");
+        assert_eq!(primary.answer.as_deref(), Some("See [X](https://x.test)"));
+        assert_eq!(primary.documents.len(), 2);
+        assert_eq!(primary.documents[0].title, "https://a.test");
+        assert_eq!(primary.documents[0].text, "first");
+        assert_eq!(primary.documents[1].title, "Named");
+        assert_eq!(primary_call.status, CallStatus::Completed);
+
+        let (md_res, _) = run(vec![
+            Ok(ModelEvent::ThinkingDelta("plan".into())),
+            delta(" [Docs](https://docs.rs) "),
+            delta("[ ](https://a.test) [Dup](https://docs.rs) [Bad](ftp://x)"),
+            done(),
+        ])
+        .await;
+        let links = md_res.expect("fallback").documents;
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].url, "https://docs.rs");
+        assert_eq!(links[0].title, "Docs");
+        assert_eq!(links[1].title, "https://a.test");
+
+        let (no_done, no_done_call) = run(vec![delta("  ")]).await;
+        assert!(no_done.err().expect("err").contains("ended without Done"));
+        assert_eq!(no_done_call.status, CallStatus::Error);
+        let (empty, empty_call) = run(vec![delta(" \n "), done()]).await;
+        assert!(empty.err().expect("err").contains("returned no content"));
+        assert_eq!(empty_call.status, CallStatus::Completed);
+        assert_eq!(empty_call.error_message, None);
+        let (mid, mid_call) = run(vec![
+            delta("partial"),
+            cite("https://a.test", "A", ""),
+            Err(Error::Provider("upstream reset".into())),
+        ])
+        .await;
+        assert_eq!(mid.err().expect("err"), "upstream reset");
+        assert_eq!(mid_call.status, CallStatus::Error);
+        assert_eq!(mid_call.error_message.as_deref(), Some("upstream reset"));
+    }
+}
