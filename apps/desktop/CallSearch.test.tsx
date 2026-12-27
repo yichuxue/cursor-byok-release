@@ -318,6 +318,92 @@ test("exact searches intersect overview metrics, dates, models, status and sourc
   expect(app.shows("calls-scope")).toBe(false);
 });
 
+test("round-tripping cache hit rate and clearing the metric keeps all-fields search, source and period", async () => {
+  const app = await desktop({ "fixture.metricSamples": "yes" });
+  await app.press("range-hour");
+  await app.press("overview-metric-cache_hit");
+  const scope = query(app).scope;
+  expect(scope.endMs - scope.startMs).toBe(3_600_000);
+  expect(scope.modelIds).toEqual([]);
+  await app.press("calls-source");
+  await app.press("Cursor inference");
+  await search(app, "alpha-1");
+  const kept = { source: "cursor_inference", search: "alpha-1", routes: [], status: "all", page: 1, scope };
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls included in Cache hit rate");
+  expect(app.accessibility("calls-metric-toggle")?.name).toBe("Show excluded");
+  expect(query(app)).toMatchObject({ ...kept, metric: "cache_hit" });
+  expect(query(app).searchMode).toBeUndefined();
+  expect(app.texts()).toContain("1–2 of 2");
+  for (const id of ["call-status-zero", "call-status-total-1"]) expect(app.shows(id)).toBe(false);
+  await checkExport(app, ["known", "unpriced"]);
+  await app.press("calls-metric-toggle");
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls excluded from Cache hit rate");
+  expect(app.accessibility("calls-metric-toggle")?.name).toBe("Show included");
+  expect(query(app)).toMatchObject({ ...kept, metric: "cache_hit_missing" });
+  expect(app.texts()).toContain("1–20 of 20");
+  expect(app.shows("call-status-total-1")).toBe(true);
+  for (const id of ["call-status-known", "call-status-missing"]) expect(app.shows(id)).toBe(false);
+  await app.press("calls-metric-toggle");
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls included in Cache hit rate");
+  expect(query(app)).toMatchObject({ ...kept, metric: "cache_hit" });
+  await checkExport(app, ["known", "unpriced"]);
+  await app.press("calls-metric-clear");
+  for (const id of ["calls-metric", "calls-metric-toggle", "calls-metric-clear"]) expect(app.shows(id)).toBe(false);
+  expect(app.shows("calls-scope")).toBe(true);
+  expect(app.value("calls-search")).toBe("alpha-1");
+  expect(app.accessibility("calls-source")?.value).toBe("Cursor inference");
+  expect(query(app)).toMatchObject({ ...kept, metric: null });
+  expect(app.texts()).toContain("1–20 of 22");
+  for (const id of ["call-status-known", "call-status-total-1"]) expect(app.shows(id)).toBe(true);
+  for (const id of ["call-status-zero", "call-status-missing"]) expect(app.shows(id)).toBe(false);
+  expect(app.requests()).toEqual([]);
+});
+
+test("round-tripping token usage and clearing from missing keeps exact session search, source and custom period", async () => {
+  const app = await desktop({ "fixture.metricSamples": "yes" });
+  await app.press("range-custom");
+  await app.press("range-model-beta");
+  await app.press("range-fourHours");
+  await app.press("overview-metric-tokens");
+  const scope = query(app).scope;
+  expect(scope.modelIds).toEqual(["beta"]);
+  expect(scope.endMs - scope.startMs).toBe(4 * 3_600_000);
+  await mode(app, "Exact session ID");
+  await search(app, "thread-b");
+  await app.press("calls-source");
+  await app.press("API");
+  const kept = { searchMode: "session_id", search: "thread-b", routes: [], source: "external_api", status: "all", page: 1, scope };
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls included in Token usage");
+  expect(app.accessibility("calls-metric-toggle")?.name).toBe("Show excluded");
+  expect(query(app)).toMatchObject({ ...kept, metric: "tokens" });
+  expect(app.shows("call-status-zero")).toBe(true);
+  expect(app.shows("call-status-missing")).toBe(false);
+  await checkExport(app, ["zero"]);
+  await app.press("calls-metric-toggle");
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls excluded from Token usage");
+  expect(app.accessibility("calls-metric-toggle")?.name).toBe("Show included");
+  expect(query(app)).toMatchObject({ ...kept, metric: "tokens_missing" });
+  expect(app.shows("call-status-missing")).toBe(true);
+  expect(app.shows("call-status-zero")).toBe(false);
+  await checkExport(app, ["missing"]);
+  await app.press("calls-metric-toggle");
+  expect(app.accessibility("calls-metric")?.name).toBe("Calls included in Token usage");
+  expect(query(app)).toMatchObject({ ...kept, metric: "tokens" });
+  await app.press("calls-metric-toggle");
+  expect(query(app)).toMatchObject({ ...kept, metric: "tokens_missing" });
+  await app.press("calls-metric-clear");
+  for (const id of ["calls-metric", "calls-metric-toggle", "calls-metric-clear"]) expect(app.shows(id)).toBe(false);
+  expect(app.accessibility("calls-scope")?.name).toContain("Beta");
+  expect(app.value("calls-search")).toBe("thread-b");
+  expect(app.accessibility("calls-search-mode")?.value).toBe("Exact session ID");
+  expect(app.accessibility("calls-source")?.value).toBe("API");
+  expect(query(app)).toMatchObject({ ...kept, metric: null });
+  expect(app.texts()).toContain("1–2 of 2");
+  for (const id of ["call-status-zero", "call-status-missing"]) expect(app.shows(id)).toBe(true);
+  await checkExport(app, ["zero", "missing"]);
+  expect(app.requests()).toEqual([]);
+});
+
 test("all three search modes and the ID hint fit the minimum window in every language", async () => {
   for (const [locale, label, all, call, session, hint] of [
     ["zh-CN", "搜索方式", "综合搜索", "精确匹配调用 ID", "精确匹配会话 ID", "请输入完整的会话 ID。"],
