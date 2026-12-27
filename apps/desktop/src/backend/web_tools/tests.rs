@@ -631,6 +631,66 @@ fn grok_endpoint_resolution() {
     );
 }
 
+#[test]
+fn grok_endpoint_resolution_preserves_query_and_fragment_cases() {
+    let valid_cases = [
+        (
+            "https://proxy.example/?tenant=a&tag=x&tag=y&q=a%20b%2Fc#frag",
+            GrokSearchProtocol::Responses,
+            "https://proxy.example/v1/responses?tenant=a&tag=x&tag=y&q=a%20b%2Fc#frag",
+        ),
+        (
+            "https://proxy.example?next=/responses",
+            GrokSearchProtocol::Responses,
+            "https://proxy.example/v1/responses?next=/responses",
+        ),
+        (
+            "https://proxy.example/gateway/?next=/chat/completions&tag=1&tag=2#top",
+            GrokSearchProtocol::ChatCompletions,
+            "https://proxy.example/gateway/chat/completions?next=/chat/completions&tag=1&tag=2#top",
+        ),
+        (
+            "https://proxy.example/v1#section/responses",
+            GrokSearchProtocol::Responses,
+            "https://proxy.example/v1/responses#section/responses",
+        ),
+        (
+            "https://proxy.example/v1?redirect=/foo/",
+            GrokSearchProtocol::Responses,
+            "https://proxy.example/v1/responses?redirect=/foo/",
+        ),
+        (
+            "https://proxy.example/custom/responses/?tenant=acme&raw=1%2B2#end",
+            GrokSearchProtocol::Responses,
+            "https://proxy.example/custom/responses?tenant=acme&raw=1%2B2#end",
+        ),
+        (
+            "https://proxy.example/v1/chat/completions/?k=1&k=2",
+            GrokSearchProtocol::ChatCompletions,
+            "https://proxy.example/v1/chat/completions?k=1&k=2",
+        ),
+    ];
+    for (base_url, protocol, expected) in valid_cases {
+        let actual = resolve_grok_endpoint(Some(base_url), protocol).unwrap();
+        assert_eq!(
+            actual, expected,
+            "base_url={base_url}, protocol={protocol:?}"
+        );
+    }
+
+    for (invalid_url, protocol) in [
+        ("not-a-url", GrokSearchProtocol::Responses),
+        ("://missing-scheme", GrokSearchProtocol::ChatCompletions),
+        ("https://[invalid", GrokSearchProtocol::Responses),
+    ] {
+        let err = resolve_grok_endpoint(Some(invalid_url), protocol).unwrap_err();
+        assert!(
+            err.contains("invalid Grok base URL"),
+            "invalid_url={invalid_url}, err={err}"
+        );
+    }
+}
+
 #[tokio::test]
 async fn search_grok_responses_sends_web_and_x_search_and_extracts_citations() {
     let client = reqwest::Client::builder().no_proxy().build().unwrap();

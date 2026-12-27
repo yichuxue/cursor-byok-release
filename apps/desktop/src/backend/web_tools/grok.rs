@@ -38,21 +38,21 @@ pub(crate) fn resolve_grok_endpoint(
         GrokSearchProtocol::Responses => "/responses",
         GrokSearchProtocol::ChatCompletions => "/chat/completions",
     };
-    let trimmed = base_url
+    let raw = base_url
         .map(str::trim)
         .filter(|text| !text.is_empty())
-        .unwrap_or(DEFAULT_GROK_BASE_URL)
-        .trim_end_matches('/');
-    let parsed = Url::parse(trimmed).map_err(|error| format!("invalid Grok base URL: {error}"))?;
-    if trimmed.ends_with(suffix) {
-        return Ok(trimmed.to_owned());
-    }
+        .unwrap_or(DEFAULT_GROK_BASE_URL);
+    let mut parsed = Url::parse(raw).map_err(|error| format!("invalid Grok base URL: {error}"))?;
     let path = parsed.path().trim_end_matches('/');
-    if path.is_empty() {
-        Ok(format!("{trimmed}/v1{suffix}"))
+    let resolved_path = if path.ends_with(suffix) {
+        path.to_owned()
+    } else if path.is_empty() {
+        format!("/v1{suffix}")
     } else {
-        Ok(format!("{trimmed}{suffix}"))
-    }
+        format!("{path}{suffix}")
+    };
+    parsed.set_path(&resolved_path);
+    Ok(parsed.into())
 }
 
 pub(crate) async fn search_grok(
