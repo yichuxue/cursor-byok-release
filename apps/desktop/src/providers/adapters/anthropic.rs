@@ -937,7 +937,7 @@ mod tests {
     use crate::{
         model::{
             ContentPart, ProjectedContent, ProjectedMessage, ProviderReplayState, Reasoning, Role,
-            ToolCallContent, ToolDefinition, ToolResultContent,
+            ToolCallContent, ToolDefinition, ToolResultContent, Usage,
         },
         providers::adapters::{ToolNames, collect_events, tests::invocation},
     };
@@ -1546,6 +1546,81 @@ mod tests {
                 json!({ "type": "text", "text": "first" }),
                 json!({ "type": "text", "text": "second" }),
             ]
+        );
+    }
+
+    fn assert_single_usage(payloads: &[&str], expected: Usage, cache_write_1h: Option<u64>) {
+        let mut parser = Parser::new(names(&invocation()));
+        let events = collect_events(&mut parser, payloads).expect("valid Anthropic SSE stream");
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::Usage(expected),
+                ModelEvent::Done(FinishReason::Stop),
+            ],
+            "stream must emit exactly one Usage before Done"
+        );
+        assert_eq!(
+            parser.usage.cache_write_1h, cache_write_1h,
+            "1h cache-write tokens must match expected value"
+        );
+    }
+
+    #[test]
+    fn merges_cache_creation_tiers_once_across_repeated_and_decreasing_deltas() {
+        assert_single_usage(
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":100,"cache_read_input_tokens":200,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":70},"output_tokens":4}}}"#,
+                r#"{"type":"message_delta","usage":{"input_tokens":100,"cache_read_input_tokens":200,"cache_creation":{"ephemeral_5m_input_tokens":30,"ephemeral_1h_input_tokens":70},"output_tokens":25}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"input_tokens":40,"cache_read_input_tokens":50,"cache_creation":{"ephemeral_5m_input_tokens":10,"ephemeral_1h_input_tokens":20},"output_tokens":12}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+            Usage::new(Some(100), Some(25), Some(425))
+                .with_context_input(Some(400))
+                .with_cache_read(Some(200))
+                .with_cache_write(Some(100)),
+            Some(70),
+        );
+    }
+
+    #[test]
+    fn prefers_explicit_cache_creation_tokens_and_saturates_usage_sums() {
+        assert_single_usage(
+            &[
+                r#"{"type":"message_start","message":{"usage":{"input_tokens":10,"cache_read_input_tokens":20,"cache_creation_input_tokens":25,"cache_creation":{"ephemeral_5m_input_tokens":40,"ephemeral_1h_input_tokens":60}}}}"#,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":5}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+            Usage::new(Some(10), Some(5), Some(60))
+                .with_context_input(Some(55))
+                .with_cache_read(Some(20))
+                .with_cache_write(Some(25)),
+            Some(60),
+        );
+        assert_eq!(
+            anthropic_usage(&json!({
+                "cache_creation_input_tokens": 0,
+                "cache_creation": { "ephemeral_5m_input_tokens": 4, "ephemeral_1h_input_tokens": 6 },
+            }))
+            .cache_write,
+            Some(0)
+        );
+
+        let near_max = u64::MAX - 5;
+        let start = format!(
+            r#"{{"type":"message_start","message":{{"usage":{{"input_tokens":{near_max},"cache_read_input_tokens":10,"cache_creation":{{"ephemeral_5m_input_tokens":{near_max},"ephemeral_1h_input_tokens":10}}}}}}}}"#
+        );
+        assert_single_usage(
+            &[
+                &start,
+                r#"{"type":"message_delta","delta":{"stop_reason":"end_turn"},"usage":{"output_tokens":20}}"#,
+                r#"{"type":"message_stop"}"#,
+            ],
+            Usage::new(Some(near_max), Some(20), Some(u64::MAX))
+                .with_context_input(Some(u64::MAX))
+                .with_cache_read(Some(10))
+                .with_cache_write(Some(u64::MAX)),
+            Some(10),
         );
     }
 }
