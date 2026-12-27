@@ -371,4 +371,97 @@ mod tests {
         );
         assert!(decode_end_stream(br#"{"error":{"code":"  "}}"#).is_err());
     }
+
+    type DecodedFrame = (u8, Bytes, Bytes);
+
+    fn frame(flags: u8, payload: &'static [u8]) -> DecodedFrame {
+        let env = encode_connect_frame(flags, payload).unwrap();
+        (flags, Bytes::from_static(payload), env)
+    }
+
+    fn decode_all(chunks: impl IntoIterator<Item = Bytes>) -> (Vec<usize>, Vec<DecodedFrame>) {
+        let mut decoder = FrameDecoder::new();
+        let (mut counts, mut output) = (Vec::new(), Vec::new());
+        for chunk in chunks {
+            let frames = decoder.push(chunk).unwrap();
+            counts.push(frames.len());
+            output.extend(frames);
+        }
+        decoder.finish().unwrap();
+        (counts, output)
+    }
+
+    #[test]
+    fn frame_decoder_streams_multi_chunk_coalesced_and_empty_frames() {
+        let expected = [
+            frame(0, b"alpha-012345"),
+            frame(0, b""),
+            frame(0, b"beta"),
+            frame(0, b""),
+            frame(END_STREAM_FLAG, b"{}"),
+        ];
+        let mut wire = BytesMut::new();
+        for (_, _, env) in &expected {
+            wire.extend_from_slice(env);
+        }
+        let wire = wire.freeze();
+
+        let (counts, frames) = decode_all([wire.clone()]);
+        assert_eq!(counts, [5]);
+        assert_eq!(frames, expected);
+
+        let mixed = [
+            wire.slice(0..2),
+            Bytes::new(),
+            wire.slice(2..8),
+            wire.slice(8..12),
+            wire.slice(12..19),
+            wire.slice(19..),
+        ];
+        let (counts, frames) = decode_all(mixed);
+        assert_eq!(counts, [0, 0, 0, 0, 1, 4]);
+        assert_eq!(frames, expected);
+
+        let (_, frames) = decode_all(wire.chunks(1).map(Bytes::copy_from_slice));
+        assert_eq!(frames, expected);
+    }
+
+    #[test]
+    fn frame_decoder_handles_incomplete_trailing_frames() {
+        let (ok, empty, tail) = (frame(0, b"ok"), frame(0, b""), frame(0, b"tail"));
+        for (cut, expected_err) in [
+            (3, "truncated Connect envelope"),
+            (ENVELOPE_BYTES, "truncated Connect payload"),
+            (ENVELOPE_BYTES + 2, "truncated Connect payload"),
+        ] {
+            let mut chunk = BytesMut::new();
+            chunk.extend_from_slice(&ok.2);
+            chunk.extend_from_slice(&empty.2);
+            chunk.extend_from_slice(&tail.2[..cut]);
+            let mut decoder = FrameDecoder::new();
+            let got = decoder.push(chunk.freeze()).unwrap();
+            assert_eq!(got, [ok.clone(), empty.clone()]);
+            assert_eq!(decoder.finish().unwrap_err().to_string(), expected_err);
+            assert_eq!(
+                decoder.push(tail.2.slice(cut..)).unwrap(),
+                std::slice::from_ref(&tail)
+            );
+            decoder.finish().unwrap();
+        }
+    }
+
+    #[test]
+    fn frame_decoder_rejects_unsupported_flags_and_oversized_frames() {
+        let bad_flags = encode_connect_frame(0x04, b"x").unwrap();
+        let mut decoder = FrameDecoder::new();
+        assert_eq!(decoder.push(bad_flags.slice(..2)).unwrap().len(), 0);
+        let err = decoder.push(bad_flags.slice(2..)).unwrap_err();
+        assert_eq!(err.to_string(), "unsupported Connect stream flags: 0x4");
+
+        let mut oversized = BytesMut::with_capacity(ENVELOPE_BYTES);
+        oversized.put_u8(0);
+        oversized.put_u32(u32::try_from(STREAM_PAYLOAD_LIMIT + 1).unwrap());
+        let err = FrameDecoder::new().push(oversized.freeze()).unwrap_err();
+        assert_eq!(err.to_string(), "Connect stream frame exceeds size limit");
+    }
 }
