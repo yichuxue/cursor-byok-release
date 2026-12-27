@@ -42,6 +42,7 @@ import type {
   UsageBucket,
   UsageDay,
 } from "./GatewayTypes";
+import { callExportMetadata } from "./CallExportMetadata";
 import { credentialIssue } from "../ui/GatewayError";
 
 const POLL_INTERVAL_MS = 3_000;
@@ -1882,10 +1883,7 @@ export function createNativeGateway(): DesktopGateway {
       const payload = {
         exportedAt: new Date().toISOString(),
         totalCalls: matched.length,
-        calls: matched.map(({ record, row }) => ({
-          ...row,
-          record,
-        })),
+        calls: matched.map(callExportMetadata),
       };
       const fileName = await getCalls().exportJson(
         formatExportFilename(new Date()),

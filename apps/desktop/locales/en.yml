@@ -126,8 +126,8 @@ log:
   export: Export JSON
   exportTitle: Export call metadata
   exportSave: Save export
-  exportHint: Exports every page matching the filters at the time you click. Includes call and attempt metadata with null for unknown usage. Excludes content, attachments, keys, headers, and raw errors.
-  exportLimits: Up to 100,000 calls, 100 attempts per call, 64 MiB total, and 256 KiB per record. Any omissions are counted.
+  exportHint: Exports call and attempt metadata across all pages matching the current filters. Unknown usage is null. Excludes content, attachments, keys, headers, URLs, destinations, and raw errors.
+  exportLimits: The request log keeps up to 1,000 of the most recent calls.
   exportRunning: Choosing a location or exporting…
   exportStopping: Canceling export…
   exportCancelled: Export canceled. The destination file is unchanged.

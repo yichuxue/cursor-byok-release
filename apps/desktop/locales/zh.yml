@@ -126,8 +126,8 @@ log:
   export: 导出 JSON
   exportTitle: 导出调用元数据
   exportSave: 保存导出
-  exportHint: 按点击时的筛选导出全部页面。仅包含调用与尝试元数据，未知用量写为 null，不含正文、附件、密钥、请求头或错误原文。
-  exportLimits: 每次最多 100,000 次调用，每次调用最多 100 次尝试，总计 64 MiB，单条最多 256 KiB。达到上限会显示省略计数。
+  exportHint: 按当前筛选条件导出所有页面的调用与尝试元数据。未知用量写为 null，不含正文、附件、密钥、请求头、URL、目标地址或错误原文。
+  exportLimits: 调用明细最多保留最近 1,000 条记录。
   exportRunning: 正在选择保存位置或导出…
   exportStopping: 正在取消导出…
   exportCancelled: 已取消导出，目标文件保持原样。
