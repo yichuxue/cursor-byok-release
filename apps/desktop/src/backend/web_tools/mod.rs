@@ -151,6 +151,42 @@ pub(crate) async fn read_json_response(
         .map_err(|error| format!("{label} response parse failed: {error}"))
 }
 
+fn find_markdown_url_close(after_mid: &str) -> Option<usize> {
+    let mut depth: usize = 0;
+    let mut started = false;
+    let mut trailing_ws = false;
+
+    for (idx, ch) in after_mid.char_indices() {
+        if matches!(ch, '\n' | '\r') || (ch == ']' && after_mid[idx..].starts_with("](")) {
+            return None;
+        }
+        if ch.is_whitespace() {
+            if started {
+                if depth > 0 {
+                    return None;
+                }
+                trailing_ws = true;
+            }
+            continue;
+        }
+        if trailing_ws {
+            return (ch == ')').then_some(idx);
+        }
+        started = true;
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                if depth == 0 {
+                    return Some(idx);
+                }
+                depth -= 1;
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
 pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<WebSearchDocument> {
     let mut docs = Vec::new();
     let mut seen = HashSet::new();
@@ -163,25 +199,29 @@ pub(crate) fn extract_markdown_links(markdown: &str) -> Vec<WebSearchDocument> {
         };
         let title = after_open[..mid].trim();
         let after_mid = &after_open[mid + 2..];
-        let Some(close) = after_mid.find(')') else {
-            break;
+        let Some(close) = find_markdown_url_close(after_mid) else {
+            rest = after_mid;
+            continue;
         };
         let url = after_mid[..close].trim();
         if (url.starts_with("https://") || url.starts_with("http://"))
             && !url.contains(char::is_whitespace)
-            && seen.insert(url.to_owned())
         {
-            docs.push(WebSearchDocument {
-                url: url.to_owned(),
-                title: if title.is_empty() {
-                    url.to_owned()
-                } else {
-                    title.to_owned()
-                },
-                text: String::new(),
-            });
+            if seen.insert(url) {
+                docs.push(WebSearchDocument {
+                    url: url.to_owned(),
+                    title: if title.is_empty() {
+                        url.to_owned()
+                    } else {
+                        title.to_owned()
+                    },
+                    text: String::new(),
+                });
+            }
+            rest = &after_mid[close + 1..];
+        } else {
+            rest = after_mid;
         }
-        rest = &after_mid[close + 1..];
     }
     docs
 }

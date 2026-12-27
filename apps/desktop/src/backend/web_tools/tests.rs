@@ -23,6 +23,7 @@ use crate::{
                 FetchProviderKind, GrokSearchProtocol, SearchProviderConfig, SearchProviderKind,
                 SearchProviderPatch, WebToolMode, WebToolsPatch, WebToolsSettings,
             },
+            extract_markdown_links,
             fetch::{HostPolicy, fetch_andi, fetch_builtin_inner, validate_public_url},
             grok::{GrokSearchParams, resolve_grok_endpoint, search_grok},
             html::{html_to_markdown, parse_duckduckgo_html},
@@ -733,4 +734,154 @@ async fn search_grok_chat_completions_parses_json_and_sse_and_markdown_links() {
     assert_eq!(out2.documents.len(), 1);
     assert_eq!(out2.documents[0].title, "Rust Docs");
     assert_eq!(out2.documents[0].url, "https://doc.rust-lang.org/");
+}
+
+fn assert_markdown_links(markdown: &str, expected: &[(&str, &str)]) {
+    let docs = extract_markdown_links(markdown);
+    let actual: Vec<(&str, &str)> = docs
+        .iter()
+        .map(|doc| (doc.title.as_str(), doc.url.as_str()))
+        .collect();
+    assert_eq!(actual.as_slice(), expected, "markdown={markdown}");
+    assert!(
+        docs.iter().all(|doc| doc.text.is_empty()),
+        "extracted markdown link text must be empty: markdown={markdown}"
+    );
+}
+
+#[test]
+fn extract_markdown_links_handles_balanced_nested_and_consecutive_parens() {
+    let markdown = concat!(
+        "See [Rust](https://en.wikipedia.org/wiki/Rust_(programming_language)), ",
+        "[Nested](https://example.com/wiki/Foo_(bar_(baz)_qux)), ",
+        "[Multi](https://example.com/a_(1)/b_(2)#new())[Plain](http://example.com/plain), ",
+        "(and [Spaced]( https://example.com/c_(d) ) plus [Tail](https://example.com/tail_(end))).",
+    );
+    assert_markdown_links(
+        markdown,
+        &[
+            (
+                "Rust",
+                "https://en.wikipedia.org/wiki/Rust_(programming_language)",
+            ),
+            ("Nested", "https://example.com/wiki/Foo_(bar_(baz)_qux)"),
+            ("Multi", "https://example.com/a_(1)/b_(2)#new()"),
+            ("Plain", "http://example.com/plain"),
+            ("Spaced", "https://example.com/c_(d)"),
+            ("Tail", "https://example.com/tail_(end)"),
+        ],
+    );
+}
+
+#[test]
+fn extract_markdown_links_preserves_order_deduplication_and_title_fallback() {
+    let markdown = concat!(
+        "[First](https://en.wikipedia.org/wiki/Foo_(bar)) ",
+        "[](https://en.wikipedia.org/wiki/Empty_(title)) ",
+        "[   ](http://example.com/blank_(title)) ",
+        "[Duplicate]( https://en.wikipedia.org/wiki/Foo_(bar) ) ",
+        "[Last](https://example.com/last_(item))",
+    );
+    assert_markdown_links(
+        markdown,
+        &[
+            ("First", "https://en.wikipedia.org/wiki/Foo_(bar)"),
+            (
+                "https://en.wikipedia.org/wiki/Empty_(title)",
+                "https://en.wikipedia.org/wiki/Empty_(title)",
+            ),
+            (
+                "http://example.com/blank_(title)",
+                "http://example.com/blank_(title)",
+            ),
+            ("Last", "https://example.com/last_(item)"),
+        ],
+    );
+}
+
+#[test]
+fn extract_markdown_links_recovers_from_malformed_inputs_and_rejects_invalid_targets() {
+    for invalid in [
+        "[Truncated](https://en.wikipedia.org/wiki/Foo_(bar)",
+        "[UnclosedInner](https://example.com/Foo_(bar",
+        "[NoClose](https://example.com/unclosed",
+        "[Whitespace](https://example.com/Foo (bar))",
+        "[Newline](https://example.com/Foo_(bar)\n)",
+        "[Relative](/wiki/Foo_(bar))",
+        "[Script](javascript:alert(1))",
+        "[Empty]()",
+        "[Blank](   )",
+        "https://en.wikipedia.org/wiki/Foo_(bar)",
+    ] {
+        let docs = extract_markdown_links(invalid);
+        assert_eq!(
+            docs.len(),
+            0,
+            "invalid input should yield no links: {invalid}"
+        );
+    }
+
+    assert_markdown_links(
+        "[Broken](https://en.wikipedia.org/wiki/Foo_(bar) and [Good](https://example.com/good_(1))",
+        &[("Good", "https://example.com/good_(1)")],
+    );
+    assert_markdown_links(
+        "(see [Broken](https://example.com/Foo_(bar and [Good](https://example.com/good_(2))))",
+        &[("Good", "https://example.com/good_(2)")],
+    );
+    assert_markdown_links(
+        "[Broken](https://example.com/Foo_(bar)[Good](https://example.com/good_(3))",
+        &[("Good", "https://example.com/good_(3)")],
+    );
+    assert_markdown_links(
+        "[Broken](https://example.com/Foo_(bar)\n[Good](https://example.com/good_(4))",
+        &[("Good", "https://example.com/good_(4)")],
+    );
+    assert_markdown_links(
+        "[Hover](https://example.com/Foo_(bar) \"tip\") [Good](https://example.com/good_(5))",
+        &[("Good", "https://example.com/good_(5)")],
+    );
+    assert_markdown_links(
+        "[First](https://example.com/a_(1))) [Second](https://example.com/b_(2))",
+        &[
+            ("First", "https://example.com/a_(1)"),
+            ("Second", "https://example.com/b_(2)"),
+        ],
+    );
+    assert_markdown_links(
+        "[Outer]([Inner](https://example.com/nested_(link)))",
+        &[("Inner", "https://example.com/nested_(link)")],
+    );
+}
+
+#[test]
+fn extract_markdown_links_handles_utf8_titles_urls_and_broken_prefixes() {
+    let markdown = concat!(
+        "参考：[维基：Rust（语言）](https://zh.wikipedia.org/wiki/Rust_(编程语言))、",
+        "[🦀 示例](https://example.com/路径_(a_（b）))，以及",
+        "[](https://example.com/函数_(数学))。",
+    );
+    assert_markdown_links(
+        markdown,
+        &[
+            (
+                "维基：Rust（语言）",
+                "https://zh.wikipedia.org/wiki/Rust_(编程语言)",
+            ),
+            ("🦀 示例", "https://example.com/路径_(a_（b）)"),
+            (
+                "https://example.com/函数_(数学)",
+                "https://example.com/函数_(数学)",
+            ),
+        ],
+    );
+    assert_markdown_links(
+        "[残缺](https://example.com/文档_(未闭合)\u{3000}[正常](https://example.com/文档_(完整))",
+        &[("正常", "https://example.com/文档_(完整)")],
+    );
+    assert_eq!(
+        extract_markdown_links("[未闭合](https://zh.wikipedia.org/wiki/函数_(数学)").len(),
+        0,
+        "unclosed UTF-8 markdown link should yield no links"
+    );
 }
