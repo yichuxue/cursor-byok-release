@@ -140,3 +140,80 @@ test("release notes dialog renders Markdown cleanly for the active locale withou
     }
   }
 });
+
+function deferred<Value>() {
+  let resolve!: (value: Value) => void;
+  const promise = new Promise<Value>(complete => { resolve = complete; });
+  return { promise, resolve };
+}
+
+test("download failure recovers dialog without restarting or retriggering and allows explicit retry", async () => {
+  let downloadChecks = 0;
+  let recordedOps: string[] = [];
+  const firstDownload = deferred<string | null>();
+  const updaterConfig = JSON.stringify({
+    installed: true,
+    version: "2.0.4",
+    update: {
+      version: "2.0.5",
+      notes: "修复下载重试与状态恢复",
+      url: "https://example.invalid/cursor-byok-2.0.5-macos-aarch64.app.tar.gz",
+      canInstall: true,
+    },
+  });
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 960, height: 760, locale: "zh-CN", clock: {}, clipboard: "unchanged",
+    modules: { nsh: {
+      "Storage.getItem": async (key: string) => {
+        if (key === "fixture.updater") return updaterConfig;
+        if (key === "fixture.updaterDownloadError" && ++downloadChecks === 1) {
+          return firstDownload.promise;
+        }
+        return null;
+      },
+      "Storage.setItem": (key: string, value: string) => {
+        if (key === "fixture.updaterOps") recordedOps = JSON.parse(value) as string[];
+        return null;
+      },
+    } },
+  });
+
+  await app.waitFor("status-version");
+  await app.press("status-version");
+  await app.waitFor("updater-dialog");
+
+  const firstInstall = app.press("updater-dialog-install");
+  await app.waitUntil(() => downloadChecks === 1);
+  await app.waitFor("updater-dialog-progress");
+  await app.waitUntil(() => recordedOps.length >= 2);
+  expect(app.shows("updater-dialog-cancel")).toBe(true);
+  expect(app.shows("updater-dialog-later")).toBe(false);
+  expect(app.enabled("updater-dialog-install")).toBe(false);
+  await expect(app.press("updater-dialog-install")).rejects.toMatchObject({ code: "ERR_NSH_TEST_DISABLED" });
+  expect(recordedOps).toEqual(["check", "download"]);
+
+  firstDownload.resolve("yes");
+  await firstInstall;
+  await app.waitFor("updater-error-toast");
+  expect(app.shows("updater-dialog")).toBe(true);
+  expect(app.shows("status-update-available")).toBe(true);
+  expect(app.shows("updater-dialog-progress")).toBe(false);
+  expect(app.shows("updater-dialog-installing")).toBe(false);
+  expect(app.shows("updater-dialog-cancel")).toBe(false);
+  expect(app.shows("updater-dialog-later")).toBe(true);
+  expect(app.enabled("updater-dialog-install")).toBe(true);
+  expect(app.accessibility("updater-error-toast")).toMatchObject({ role: "alert", name: "下载或安装更新失败，请重试。" });
+  expect(recordedOps).toEqual(["check", "download"]);
+
+  await app.wait(500);
+  expect(recordedOps).toEqual(["check", "download"]);
+  expect(app.shows("updater-dialog-installing")).toBe(false);
+
+  await app.press("updater-dialog-install");
+  await app.waitFor("updater-dialog-installing");
+  await app.waitUntil(() => recordedOps.includes("installAndRestart"));
+  expect(app.enabled("updater-dialog-install")).toBe(false);
+  expect(app.enabled("updater-dialog-close")).toBe(false);
+  expect(app.enabled("updater-dialog-later")).toBe(false);
+  expect(recordedOps).toEqual(["check", "download", "download", "installAndRestart"]);
+});
