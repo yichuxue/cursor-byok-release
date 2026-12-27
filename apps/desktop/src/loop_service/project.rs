@@ -222,10 +222,10 @@ fn apply_model_config(model: &mut ModelSpec, config: &pb::InferenceModelConfig) 
         .and_then(|value| u64::try_from(value).ok());
     model.stop_sequences.clone_from(&config.stop_sequences);
     let mut extra = Map::new();
-    if let Some(value) = config.temperature {
+    if let Some(value) = config.temperature.filter(|value| value.is_finite()) {
         extra.insert("temperature".into(), Value::from(value));
     }
-    if let Some(value) = config.top_p {
+    if let Some(value) = config.top_p.filter(|value| value.is_finite()) {
         extra.insert("top_p".into(), Value::from(value));
     }
     model.extra_params = Value::Object(extra);
@@ -1045,6 +1045,52 @@ mod tests {
         assert_eq!(request.model.extra_params["temperature"], 0.3_f32);
         assert_eq!(request.model.extra_params["top_p"], 0.7_f32);
         assert!(request.model.extra_params.get("stop").is_none());
+    }
+
+    #[test]
+    fn sampling_config_skips_non_finite_values_and_keeps_valid_fields() {
+        use serde_json::json;
+
+        for (temperature, top_p, expected_extra) in [
+            (f32::NAN, 0.7_f32, json!({ "top_p": 0.7_f32 })),
+            (f32::INFINITY, 0.0_f32, json!({ "top_p": 0.0_f32 })),
+            (f32::NEG_INFINITY, 0.5_f32, json!({ "top_p": 0.5_f32 })),
+            (0.0_f32, f32::NAN, json!({ "temperature": 0.0_f32 })),
+            (0.3_f32, f32::INFINITY, json!({ "temperature": 0.3_f32 })),
+            (
+                0.0_f32,
+                f32::NEG_INFINITY,
+                json!({ "temperature": 0.0_f32 }),
+            ),
+            (f32::NAN, f32::INFINITY, json!({})),
+            (f32::NEG_INFINITY, f32::NAN, json!({})),
+            (
+                0.0_f32,
+                0.0_f32,
+                json!({ "temperature": 0.0_f32, "top_p": 0.0_f32 }),
+            ),
+        ] {
+            let input = pb::InferenceStreamRequest {
+                messages: vec![text(1, "hello")],
+                model_config: Some(pb::InferenceModelConfig {
+                    max_tokens: Some(256),
+                    temperature: Some(temperature),
+                    top_p: Some(top_p),
+                    stop_sequences: vec!["STOP".into(), "END".into()],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            };
+            let request =
+                project_with_run_model(&input, "test-model", None, &[], SubagentMode::Sync)
+                    .unwrap();
+            assert_eq!(
+                request.model.extra_params, expected_extra,
+                "temperature={temperature:?} top_p={top_p:?}"
+            );
+            assert_eq!(request.model.max_output_tokens, Some(256));
+            assert_eq!(request.model.stop_sequences, vec!["STOP", "END"]);
+        }
     }
 
     #[test]
