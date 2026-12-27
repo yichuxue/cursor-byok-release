@@ -265,13 +265,7 @@ impl ProtocolParser for Parser {
                 self.function_call_arguments_done(&value, emit)?;
             }
             Some("response.completed") => {
-                if let Some(usage) = value
-                    .get("response")
-                    .and_then(Value::as_object)
-                    .and_then(|response| response.get("usage"))
-                {
-                    emit(responses_usage(usage));
-                }
+                emit_response_usage(&value, emit);
                 self.close_thinking(emit);
                 self.close_text(emit);
                 self.end_started_tools(emit);
@@ -286,6 +280,7 @@ impl ProtocolParser for Parser {
                 return Ok(true);
             }
             Some("response.incomplete") => {
+                emit_response_usage(&value, emit);
                 self.close_thinking(emit);
                 self.close_text(emit);
                 self.end_started_tools(emit);
@@ -589,6 +584,15 @@ fn required_index(value: &Value) -> Result<usize> {
         .ok_or_else(|| Error::Provider("OpenAI Responses event is missing output_index".into()))
 }
 
+fn emit_response_usage(value: &Value, emit: &mut dyn FnMut(ModelEvent)) {
+    if let Some(usage) = value.pointer("/response/usage") {
+        let event = responses_usage(usage);
+        if event != ModelEvent::Usage(Usage::default()) {
+            emit(event);
+        }
+    }
+}
+
 fn responses_usage(value: &Value) -> ModelEvent {
     let usage = value.as_object();
     let input_details = usage
@@ -832,6 +836,61 @@ mod tests {
             event,
             ModelEvent::ToolCallStart { call_id, name, .. } if call_id == "call-1" && name == "lookup"
         )));
+    }
+
+    #[test]
+    fn emits_usage_with_details_on_incomplete() {
+        let events = collect_events(
+            &mut Parser::new(ToolNames::default()),
+            &[
+                r#"{"type":"response.output_text.delta","delta":"partial"}"#,
+                r#"{"type":"response.incomplete","response":{"status":"incomplete","incomplete_details":{"reason":"max_output_tokens"},"usage":{"input_tokens":120,"output_tokens":45,"total_tokens":165,"input_tokens_details":{"cached_tokens":80},"output_tokens_details":{"reasoning_tokens":20}}}}"#,
+            ],
+        )
+        .unwrap();
+        assert_eq!(
+            events,
+            vec![
+                ModelEvent::TextStart,
+                ModelEvent::TextDelta("partial".into()),
+                ModelEvent::Usage(Usage {
+                    input_tokens: Some(120),
+                    context_input_tokens: Some(120),
+                    output_tokens: Some(45),
+                    total_tokens: Some(165),
+                    cache_read_tokens: Some(80),
+                    cache_write_tokens: None,
+                    reasoning_tokens: Some(20),
+                }),
+                ModelEvent::TextEnd,
+                ModelEvent::Done(FinishReason::Length),
+            ]
+        );
+    }
+
+    #[test]
+    fn omits_usage_on_incomplete_without_usage() {
+        for terminal in [
+            r#"{"type":"response.incomplete"}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete"}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":null}}"#,
+            r#"{"type":"response.incomplete","response":{"status":"incomplete","usage":{}}}"#,
+        ] {
+            let events = collect_events(
+                &mut Parser::new(ToolNames::default()),
+                &[
+                    r#"{"type":"response.output_text.delta","delta":"cut"}"#,
+                    terminal,
+                ],
+            )
+            .unwrap();
+            assert!(
+                !events
+                    .iter()
+                    .any(|event| matches!(event, ModelEvent::Usage(_)))
+            );
+            assert_eq!(events.last(), Some(&ModelEvent::Done(FinishReason::Length)));
+        }
     }
 
     #[test]
