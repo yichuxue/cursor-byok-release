@@ -6,6 +6,7 @@
 
 use std::{
     fs,
+    io::{self, Read},
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -79,19 +80,33 @@ impl FontCache {
         }
     }
 
-    /// Reads the cached font file if present and valid; deletes any corrupt
-    /// cache file so the user can re-download cleanly.
+    /// Reads the cached font file if present and valid; deletes any corrupt or
+    /// oversized cache file so the user can re-download cleanly.
     ///
     /// # Errors
     ///
     /// Fails when an existing file cannot be read from disk.
     pub fn read_valid(&self) -> Result<Option<Vec<u8>>> {
-        let bytes = match fs::read(&self.path) {
-            Ok(bytes) => bytes,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        self.read_valid_within(ENHANCED_FONT_MAX_BYTES)
+    }
+
+    fn read_valid_within(&self, max_bytes: usize) -> Result<Option<Vec<u8>>> {
+        let file = match fs::File::open(&self.path) {
+            Ok(file) => file,
+            Err(error) if error.kind() == io::ErrorKind::NotFound => return Ok(None),
             Err(error) => return Err(Error::Io(error)),
         };
-        if validate_font_bytes(&bytes, 1).is_ok() {
+        let meta = file.metadata()?;
+        if !meta.is_file() {
+            return Err(Error::Io(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "cached font is not a regular file",
+            )));
+        }
+        let size = meta.len();
+        if let Some(bytes) = read_bounded(file, max_bytes, size)?
+            && validate_font_bytes(&bytes, 1).is_ok()
+        {
             return Ok(Some(bytes));
         }
         tracing::warn!(
@@ -149,6 +164,19 @@ impl FontCache {
             Error::Storage("no mirror URLs configured for enhanced font download".into())
         }))
     }
+}
+
+fn read_bounded(reader: impl Read, max_bytes: usize, size: u64) -> io::Result<Option<Vec<u8>>> {
+    let limit = u64::try_from(max_bytes).unwrap_or(u64::MAX);
+    if size > limit {
+        return Ok(None);
+    }
+    // The file can grow after metadata(). Read at most one extra byte to detect overflow.
+    let mut bytes = Vec::with_capacity(usize::try_from(size).unwrap_or(0).saturating_add(1));
+    reader
+        .take(limit.saturating_add(1))
+        .read_to_end(&mut bytes)?;
+    Ok((bytes.len() <= max_bytes).then_some(bytes))
 }
 
 fn write_validated_font(path: &Path, bytes: &[u8], min_bytes: usize) -> Result<()> {
@@ -307,6 +335,57 @@ mod tests {
         assert_eq!(cache.read_valid().unwrap(), None);
         assert!(!path.exists());
         assert_eq!(cache.status(), (false, 0));
+    }
+
+    #[test]
+    fn read_valid_enforces_cache_size_limit_boundaries() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fonts").join("NotoSansSC[wght].ttf");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        let ttf = minimal_ttf("Noto Sans SC");
+        fs::write(&path, &ttf).unwrap();
+
+        let cache = FontCache::at(path.clone());
+        assert_eq!(
+            cache.read_valid_within(ttf.len() + 1).unwrap().as_deref(),
+            Some(ttf.as_slice())
+        );
+        assert!(path.exists());
+
+        assert_eq!(
+            cache.read_valid_within(ttf.len()).unwrap().as_deref(),
+            Some(ttf.as_slice())
+        );
+        assert!(path.exists());
+
+        assert_eq!(cache.read_valid_within(ttf.len() - 1).unwrap(), None);
+        assert!(!path.exists());
+        assert_eq!(cache.status(), (false, 0));
+        assert_eq!(cache.read_valid_within(ttf.len()).unwrap(), None);
+    }
+
+    #[test]
+    fn read_valid_propagates_io_error_without_removing_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("fonts").join("not-a-file");
+        fs::create_dir_all(&path).unwrap();
+
+        let cache = FontCache::at(path.clone());
+        let error = cache.read_valid_within(16).unwrap_err();
+        assert!(
+            matches!(error, Error::Io(_)),
+            "expected io error, got {error}"
+        );
+        assert!(path.is_dir());
+    }
+
+    #[test]
+    fn bounded_read_limits_a_growing_file_and_skips_an_oversized_one() {
+        let mut source = io::Cursor::new(b"font-and-extra-data");
+        assert_eq!(read_bounded(&mut source, 4, 5).unwrap(), None);
+        assert_eq!(source.position(), 0);
+        assert_eq!(read_bounded(&mut source, 4, 3).unwrap(), None);
+        assert_eq!(source.position(), 5);
     }
 
     #[tokio::test]
