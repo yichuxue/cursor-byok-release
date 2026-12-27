@@ -10,7 +10,7 @@
 //! (embedding, rerank, image, speech) is given its reason without a request.
 
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     time::{Duration, Instant},
 };
 
@@ -289,14 +289,18 @@ fn pick_model(ids: &[String], protocol: ProtocolKind) -> String {
 }
 
 fn clean_ids(models: &[String]) -> Vec<String> {
-    let mut ids = Vec::new();
+    let cap = models.len().min(DETECT_MAX_MODELS);
+    let mut ids = Vec::with_capacity(cap);
+    let mut seen = HashSet::with_capacity(cap);
     for model in models {
         let id = model.trim();
-        if !id.is_empty() && !ids.iter().any(|existing: &String| existing == id) {
+        if !id.is_empty() && seen.insert(id) {
             ids.push(id.to_owned());
+            if ids.len() == DETECT_MAX_MODELS {
+                break;
+            }
         }
     }
-    ids.truncate(DETECT_MAX_MODELS);
     ids
 }
 
@@ -980,6 +984,42 @@ mod tests {
             detect_base("https://relay.example", ProtocolKind::Gemini).unwrap(),
             "https://relay.example/v1beta"
         );
+    }
+
+    #[test]
+    fn clean_ids_trims_dedups_and_stops_at_max_models() {
+        assert_eq!(clean_ids(&[]).len(), 0);
+        assert_eq!(clean_ids(&ids(&["", "   ", "\t\n"])).len(), 0);
+
+        let mixed = ids(&[
+            "",
+            "  ",
+            "  gpt-5 ",
+            "GPT-5",
+            "gpt-5",
+            "\tclaude-opus-4-1\n",
+            "GPT-5 ",
+        ]);
+        assert_eq!(
+            clean_ids(&mixed),
+            ids(&["gpt-5", "GPT-5", "claude-opus-4-1"])
+        );
+
+        let expected: Vec<String> = (0..DETECT_MAX_MODELS)
+            .map(|n| format!("model-{n}"))
+            .collect();
+        assert_eq!(clean_ids(&expected), expected);
+
+        let mut at_limit = ids(&["", "  ", "model-0", " model-0 "]);
+        at_limit.extend((1..DETECT_MAX_MODELS).map(|n| format!("  model-{n}  ")));
+        at_limit.push("model-1".to_owned());
+        assert_eq!(clean_ids(&at_limit), expected);
+
+        let mut overflow = ids(&["", "\t", "model-0", "  model-0"]);
+        overflow.extend((1..DETECT_MAX_MODELS + 20).map(|n| format!("model-{n}")));
+        let capped = clean_ids(&overflow);
+        assert_eq!(capped.len(), DETECT_MAX_MODELS);
+        assert_eq!(capped, expected);
     }
 
     #[test]
