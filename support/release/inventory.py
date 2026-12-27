@@ -14,6 +14,20 @@ LICENSE_TERM = r"\(*[A-Za-z0-9][A-Za-z0-9.+-]*\)*"
 LICENSE = re.compile(rf"{LICENSE_TERM}(?:(?: +(?:OR|AND|WITH|/) +|/){LICENSE_TERM})*")
 
 
+def _valid_license(text: str) -> bool:
+    if not LICENSE.fullmatch(text):
+        return False
+    depth = 0
+    for ch in text:
+        if ch == "(":
+            depth += 1
+        elif ch == ")":
+            depth -= 1
+            if depth < 0:
+                return False
+    return depth == 0
+
+
 def _tree(root: Path, manifest: Path, package: str, target: str) -> str:
     command = [
         "cargo", "tree", "--frozen", "--color", "never",
@@ -60,7 +74,7 @@ def dependencies(root: Path, manifest: Path, package: str, target: str) -> list[
             source = "crates.io"
         else:
             raise ValueError("Non-public dependency source is not allowed")
-        if license_text and not LICENSE.fullmatch(license_text):
+        if license_text and not _valid_license(license_text):
             raise ValueError("Invalid dependency license expression")
         key = name, version, source
         entry = dict(name=name, version=version, source=source, license=license_text or None)

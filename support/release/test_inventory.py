@@ -102,6 +102,53 @@ class InventoryTests(unittest.TestCase):
             self.assertNotIn("private", str(error.exception))
             self.assertNotIn(str(self.root), str(error.exception))
 
+    def test_accepts_nested_license_groups_and_legacy_slash_expressions(self):
+        expressions = [
+            ("wrapped", "(MIT)"),
+            ("nested_left", "((MIT OR Apache-2.0) AND Unicode-3.0)"),
+            ("nested_right", "(MIT OR (Apache-2.0 WITH LLVM-exception))"),
+            ("nested_both", "((MIT OR Apache-2.0) AND (BSD-3-Clause OR Zlib))"),
+            ("slash_compact", "MIT/Apache-2.0/BSD-3-Clause"),
+            ("slash_spaced", "MIT / Apache-2.0"),
+            ("slash_grouped", "(MIT/Apache-2.0)"),
+            ("slash_pair_grouped", "(MIT)/(Apache-2.0)"),
+            ("slash_nested", "((MIT / Apache-2.0) OR (BSD-3-Clause WITH LLVM-exception))"),
+        ]
+        rows = "".join(f"{name} v1.0.0\t{expression}\n" for name, expression in expressions)
+        records = self.collect(self.header + rows)
+        by_name = {record["name"]: record["license"] for record in records}
+        for name, expression in expressions:
+            self.assertEqual(by_name[name], expression)
+
+    def test_rejects_unbalanced_or_malformed_license_groups(self):
+        for expression in [
+            "(MIT",
+            "MIT)",
+            "(MIT OR Apache-2.0",
+            "MIT OR Apache-2.0)",
+            "((MIT OR Apache-2.0)",
+            "(MIT OR Apache-2.0))",
+            "MIT OR (Apache-2.0",
+            "MIT) OR (Apache-2.0",
+            "(MIT)) OR ((Apache-2.0)",
+            "MIT/(Apache-2.0",
+            "MIT)/Apache-2.0",
+            "MIT)/(Apache-2.0",
+            "()",
+            "() OR MIT",
+            "MIT OR ()",
+            ")MIT(",
+            "(MIT)(Apache-2.0)",
+            "(MIT) (Apache-2.0)",
+            "MIT /Apache-2.0",
+            "MIT/ Apache-2.0",
+            "MIT//Apache-2.0",
+        ]:
+            with self.subTest(expression=expression):
+                with self.assertRaises(ValueError) as error:
+                    self.collect(self.header + f"pkg v1.0.0\t{expression}\n")
+                self.assertEqual(str(error.exception), "Invalid dependency license expression")
+
     def test_empty_or_wrong_tree_rejected(self):
         for rows in ["", "wrong v0.1.0\tMIT\n", "nsh-app-cursor-byok v3.0.0\t"]:
             with self.assertRaises(ValueError):
