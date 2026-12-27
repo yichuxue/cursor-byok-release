@@ -340,14 +340,21 @@ pub async fn pick_directory() -> Option<String> {
     }
 }
 
-/// Drops the trailing newline and directory separator the platform may
-/// append. Empty output is treated as a cancel.
+/// Trims whitespace and trailing separators, keeping one separator for roots.
+/// Empty output is treated as a cancel.
 fn normalize_picked_path(raw: &str) -> Option<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
         return None;
     }
-    Some(trimmed.trim_end_matches(['/', '\\']).to_owned())
+    let path = trimmed.trim_end_matches(['/', '\\']);
+    let drive = path.strip_prefix(r"\\?\").unwrap_or(path);
+    let is_drive = matches!(drive.as_bytes(), [letter, b':'] if letter.is_ascii_alphabetic());
+    if path.len() < trimmed.len() && (path.is_empty() || is_drive) {
+        // Dropping the last separator would make a drive root relative.
+        return Some(trimmed[..=path.len()].to_owned());
+    }
+    Some(path.to_owned())
 }
 
 #[cfg(target_os = "macos")]
@@ -558,6 +565,26 @@ mod tests {
         );
         assert_eq!(normalize_picked_path("  \n"), None);
         assert_eq!(normalize_picked_path(""), None);
+    }
+
+    #[test]
+    fn only_filesystem_and_drive_roots_keep_a_separator() {
+        for (raw, expected) in [
+            ("/", "/"),
+            ("///\r\n", "/"),
+            (r"\", r"\"),
+            (r"C:\", r"C:\"),
+            ("d://\\\r\n", "d:/"),
+            (r"\\?\E:\\", r"\\?\E:\"),
+            (r"\\server\share\\", r"\\server\share"),
+            (r"\\server\share\dir\/", r"\\server\share\dir"),
+            ("C:", "C:"),
+            (r"C:dir\", "C:dir"),
+            ("1:/", "1:"),
+        ] {
+            let actual = normalize_picked_path(raw);
+            assert_eq!(actual.as_deref(), Some(expected), "{raw:?}");
+        }
     }
 
     #[test]
