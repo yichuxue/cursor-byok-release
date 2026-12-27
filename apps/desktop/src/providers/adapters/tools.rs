@@ -261,4 +261,88 @@ mod tests {
         assert!(tool.extend_to_snapshot("{\"a\":1,\"b\":2}").is_ok());
         assert_eq!(tool.arguments, "{\"a\":1,\"b\":2}");
     }
+
+    fn start(index: usize, call_id: &str, name: &str) -> ModelEvent {
+        ModelEvent::ToolCallStart {
+            index,
+            call_id: call_id.into(),
+            name: name.into(),
+        }
+    }
+
+    fn delta(index: usize, text: &str) -> ModelEvent {
+        ModelEvent::ToolCallArgumentsDelta {
+            index,
+            delta: text.into(),
+        }
+    }
+
+    #[test]
+    fn pre_start_deltas_and_late_name_emit_start_and_end_once() {
+        let mut names = ToolNames::default();
+        names.insert("a.b");
+        let mut tool = ToolState::default();
+        tool.merge_call_id("");
+        tool.merge_name("");
+        tool.push_arguments("{\"q\":");
+        tool.push_arguments("1}");
+        assert!(!tool.is_started() && !tool.is_ended() && tool.name_text().is_none());
+        assert!(tool.take_start(2, &names).is_none() && tool.take_arguments_delta(2).is_none());
+
+        tool.merge_call_id("c2");
+        assert!(tool.take_start(2, &names).is_none() && tool.take_arguments_delta(2).is_none());
+
+        tool.merge_name("a_");
+        tool.merge_name("_");
+        tool.merge_name("b");
+        assert_eq!(tool.take_start(2, &names), Some(start(2, "c2", "a.b")));
+        assert!(tool.is_started() && !tool.is_ended() && tool.take_start(2, &names).is_none());
+        assert_eq!(tool.take_arguments_delta(2), Some(delta(2, "{\"q\":1}")));
+        assert!(tool.take_arguments_delta(2).is_none());
+        assert_eq!(tool.take_end(2), Some(ModelEvent::ToolCallEnd { index: 2 }));
+        assert!(tool.is_started() && tool.is_ended());
+        assert!(tool.take_start(2, &names).is_none() && tool.take_end(2).is_none());
+    }
+
+    #[test]
+    fn fill_identity_keeps_first_values_and_default_id_only_fills_missing() {
+        let names = ToolNames::default();
+        let mut late = ToolState::default();
+        late.fill_identity(None, Some("go"));
+        assert!(late.extend_to_snapshot("{\"x\":1}").is_ok());
+        assert!(late.take_start(3, &names).is_none() && late.take_arguments_delta(3).is_none());
+        late.default_call_id(3);
+        late.fill_identity(Some("other"), Some("ignored"));
+        assert_eq!(late.take_start(3, &names), Some(start(3, "call-3", "go")));
+        assert_eq!(late.take_arguments_delta(3), Some(delta(3, "{\"x\":1}")));
+
+        let mut split = ToolState::default();
+        split.fill_identity(Some("c1"), None);
+        split.default_call_id(9);
+        split.fill_identity(Some("c2"), Some("go"));
+        assert_eq!(split.take_start(1, &names), Some(start(1, "c1", "go")));
+        assert!(split.take_arguments_delta(1).is_none());
+    }
+
+    #[test]
+    fn snapshot_streams_only_unemitted_suffix_and_rejects_truncation() {
+        let names = ToolNames::default();
+        let mut tool = ToolState::default();
+        tool.fill_identity(Some("c1"), Some("go"));
+        tool.push_arguments("{\"a\":");
+        assert!(tool.take_start(0, &names).is_some());
+        assert_eq!(tool.take_arguments_delta(0), Some(delta(0, "{\"a\":")));
+        assert!(tool.extend_to_snapshot("{\"a\":1}").is_ok());
+        assert_eq!(tool.take_arguments_delta(0), Some(delta(0, "1}")));
+        assert!(tool.extend_to_snapshot("{\"a\":1}").is_ok());
+        assert!(tool.take_arguments_delta(0).is_none());
+        for bad in ["{\"a\":", ""] {
+            assert!(matches!(
+                tool.extend_to_snapshot(bad),
+                Err(Error::Provider(_))
+            ));
+        }
+        assert_eq!(tool.arguments, "{\"a\":1}");
+        assert!(tool.take_arguments_delta(0).is_none());
+    }
 }
