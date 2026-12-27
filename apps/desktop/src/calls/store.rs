@@ -1177,22 +1177,92 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lists_newest_first_and_clamps_the_limit() {
+    async fn lists_newest_first_with_equal_timestamps_and_clamps_the_limit() {
         let directory = tempfile::tempdir().unwrap();
         let store = CallStore::at(directory.path().join("calls.db"));
         store
             .start_llm_call(&sample("a", "a", PayloadStorage::Metrics))
             .await
             .unwrap();
+        store.rewrite_created_at("a", 42).await.unwrap();
         store
             .start_llm_call(&sample("b", "b", PayloadStorage::Metrics))
             .await
             .unwrap();
+        store.rewrite_created_at("b", 42).await.unwrap();
         let calls = store.llm_calls(200).await.unwrap();
         assert_eq!(calls.len(), 2);
         assert_eq!(calls[0].call_id, "b");
         assert_eq!(calls[1].call_id, "a");
         assert_eq!(store.llm_calls(0).await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn a_failed_call_summary_keeps_the_failure_details() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        store
+            .start_llm_call(&sample("failed", "model", PayloadStorage::Metrics))
+            .await
+            .unwrap();
+        store
+            .finish_llm_call(
+                "failed",
+                CallOutcome::failed("provider", "HTTP 429").with_elapsed(17),
+            )
+            .await
+            .unwrap();
+
+        let call = store.llm_calls(1).await.unwrap().pop().unwrap();
+        assert_eq!(call.status, CallStatus::Error);
+        assert_eq!(call.finish_reason, None);
+        assert_eq!(call.duration_ms, Some(17));
+        assert_eq!(call.error_kind.as_deref(), Some("provider"));
+        assert_eq!(call.error_message.as_deref(), Some("HTTP 429"));
+    }
+
+    #[tokio::test]
+    async fn a_running_call_summary_has_expected_default_fields() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        store
+            .start_llm_call(&sample("defaults", "model", PayloadStorage::Metrics))
+            .await
+            .unwrap();
+
+        let call = store.llm_call("defaults").await.unwrap().unwrap();
+        assert_eq!(call.reasoning_effort, None);
+        assert!(!call.fast);
+        assert_eq!(call.status, CallStatus::Running);
+        assert_eq!(call.finish_reason, None);
+        assert!(call.created_at_ms > 0);
+        assert!(call.request_started_at_ms.is_some());
+        assert_eq!(call.response_headers_at_ms, None);
+        assert_eq!(call.first_event_at_ms, None);
+        assert_eq!(call.first_text_at_ms, None);
+        assert_eq!(call.first_valid_response_at_ms, None);
+        assert_eq!(call.finished_at_ms, None);
+        assert_eq!(call.queue_ms, Some(0));
+        assert_eq!(call.response_headers_ms, None);
+        assert_eq!(call.ttft_ms, None);
+        assert_eq!(call.ttfr_ms, None);
+        assert_eq!(call.duration_ms, None);
+        assert_eq!(call.input_tokens, None);
+        assert_eq!(call.output_tokens, None);
+        assert_eq!(call.total_tokens, None);
+        assert_eq!(call.cache_read_tokens, None);
+        assert_eq!(call.cache_write_tokens, None);
+        assert_eq!(call.reasoning_tokens, None);
+        assert_eq!(call.usage, None);
+        assert_eq!(call.estimated_cost_usd, None);
+        assert_eq!(call.request_bytes, None);
+        assert_eq!(call.response_bytes, 0);
+        assert_eq!(call.response_chunk_count, 0);
+        assert_eq!(call.http_status, None);
+        assert_eq!(call.error_kind, None);
+        assert_eq!(call.error_message, None);
+        assert!(!call.request_truncated);
+        assert!(!call.response_truncated);
     }
 
     #[tokio::test]
@@ -1339,26 +1409,29 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn retention_keeps_the_newest_thousand_call_summaries() {
+    async fn retention_drops_the_oldest_call_deterministically() {
         let directory = tempfile::tempdir().unwrap();
         let store = CallStore::at(directory.path().join("calls.db"));
-        for index in 0..=MAX_RETAINED_CALLS {
+        for index in 0..MAX_RETAINED_CALLS {
+            let call_id = format!("call-{index}");
             store
-                .start_llm_call(&sample(
-                    &format!("call-{index}"),
-                    "model",
-                    PayloadStorage::Metrics,
-                ))
+                .start_llm_call(&sample(&call_id, "model", PayloadStorage::Metrics))
                 .await
                 .unwrap();
+            store.rewrite_created_at(&call_id, 0).await.unwrap();
         }
+        store
+            .start_llm_call(&sample("newest", "model", PayloadStorage::Metrics))
+            .await
+            .unwrap();
         let calls = store.llm_calls(500).await.unwrap();
         assert_eq!(
             store.storage().await.unwrap().call_count,
             MAX_RETAINED_CALLS
         );
-        assert_eq!(calls[0].call_id, format!("call-{MAX_RETAINED_CALLS}"));
+        assert_eq!(calls[0].call_id, "newest");
         assert!(store.llm_call("call-0").await.unwrap().is_none());
+        assert!(store.llm_call("call-999").await.unwrap().is_some());
     }
 
     #[tokio::test]
