@@ -939,4 +939,82 @@ mod tests {
             .unwrap();
         assert_eq!(end_args, raw_args);
     }
+
+    #[test]
+    fn sync_parallel_normal_and_task_sanitizes_early_end_and_done_flush() {
+        use crate::protocol::prost_struct;
+        use pb::inference_stream_response::Response;
+
+        let (shell_head, shell_tail) = (r#"{"cmd": "ls", "#, r#""run_in_background": true}"#);
+        let task_tail = r#"background":true,"meta":{"run_in_background":true}}"#;
+        let shell_json = serde_json::json!({"cmd": "ls", "run_in_background": true});
+        let task_json = serde_json::json!({"meta": {"run_in_background": true}, "prompt": "hi"});
+        let start = |index, id: &str, name: &str| ModelEvent::ToolCallStart {
+            index,
+            call_id: id.into(),
+            name: name.into(),
+        };
+        let delta = |index, text: &str| ModelEvent::ToolCallArgumentsDelta {
+            index,
+            delta: text.into(),
+        };
+
+        for early_end in [true, false] {
+            let mut encoder =
+                ResponseEncoder::with_subagent_mode("m".into(), "msg".into(), SubagentMode::Sync);
+            let mut parts = Vec::new();
+            {
+                let mut push = |event| {
+                    encoder.push(&event, None, &mut |frame| {
+                        if let Some(Response::ToolCallPart(part)) = frame.response {
+                            parts.push(part);
+                        }
+                    });
+                };
+                push(start(0, "call_shell", "Shell"));
+                push(delta(0, shell_head));
+                push(start(1, "call_task", "Task"));
+                push(delta(1, r#"{"prompt":"hi","run_in_"#));
+                push(delta(1, task_tail));
+                if early_end {
+                    push(ModelEvent::ToolCallEnd { index: 1 });
+                }
+                push(delta(0, shell_tail));
+                if early_end {
+                    push(ModelEvent::ToolCallEnd { index: 0 });
+                }
+                push(ModelEvent::Done(crate::provider::FinishReason::ToolUse));
+            }
+            assert_eq!(parts.len(), 5);
+            for (part, (name, args, done)) in parts[..4].iter().zip([
+                ("Shell", "", false),
+                ("", shell_head, false),
+                ("", shell_tail, false),
+                ("Shell", r#"{"cmd": "ls", "run_in_background": true}"#, true),
+            ]) {
+                assert_eq!(part.tool_call_id, "call_shell");
+                assert_eq!(part.tool_name, name);
+                assert_eq!((part.args.as_str(), part.is_complete), (args, done));
+            }
+            // The queued Task emits only its sanitized end frame, never the original deltas.
+            assert_eq!(parts[4].tool_call_id, "call_task");
+            assert_eq!(parts[4].tool_name, "Task");
+            assert!(parts[4].is_complete);
+            let task_wire: Value = serde_json::from_str(&parts[4].args).unwrap();
+            assert_eq!(task_wire, task_json);
+
+            let info = encoder.finish().unwrap();
+            let calls = &info.messages[0].tool_calls;
+            assert_eq!(calls.len(), 2);
+            for (call, id, name, expected) in [
+                (&calls[0], "call_shell", "Shell", &shell_json),
+                (&calls[1], "call_task", "Task", &task_json),
+            ] {
+                assert_eq!(call.tool_call_id, id);
+                assert_eq!(call.tool_name, name);
+                assert!(call.raw_tool_call_args.is_none());
+                assert_eq!(&prost_struct(call.args.as_ref().unwrap()), expected);
+            }
+        }
+    }
 }
