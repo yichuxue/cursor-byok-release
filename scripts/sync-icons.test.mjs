@@ -1,5 +1,5 @@
 import assert from "node:assert/strict";
-import { mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
+import { existsSync, mkdtempSync, mkdirSync, readFileSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import test from "node:test";
@@ -196,7 +196,38 @@ test("runSync keeps tray.svg fixture synced as a regular file and rejects symlin
   }
 });
 
-test("repository icons.generated.ts matches canonical sources", () => {
+test("repository MDI assets and desktop SVG imports pass check and sync without generating files", () => {
   const checked = runSync({ check: true });
-  assert.ok(checked.count >= 15);
+  assert.ok(checked.count > 0 && checked.imports > 0);
+  assert.deepEqual(runSync({ check: false }), { changed: false, count: checked.count, imports: checked.imports });
+  assert.equal(existsSync(new URL("../apps/desktop/src/ui/icons.generated.ts", import.meta.url)), false);
+});
+
+test("default runSync rejects missing, case-mismatched, and invalid local SVGs", () => {
+  const root = mkdtempSync(join(tmpdir(), "icons-local-test-"));
+  try {
+    const mdiDir = join(root, "assets/mdi");
+    const srcDir = join(root, "src/ui");
+    const srcFile = join(srcDir, "Sample.tsx");
+    const validSvg = '<svg viewBox="0 0 24 24"><path d="M0 0h24"/></svg>';
+    mkdirSync(mdiDir, { recursive: true });
+    mkdirSync(srcDir, { recursive: true });
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /No SVG files/);
+    writeFileSync(join(mdiDir, "check.svg"), validSvg);
+    writeFileSync(srcFile, 'import icon from "../../assets/mdi/missing.svg";\n');
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /missing or has mismatched case/);
+    writeFileSync(srcFile, 'import icon from "../../assets/mdi/Check.svg";\n');
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /missing or has mismatched case/);
+    writeFileSync(srcFile, 'import icon from "../../assets/mdi/check.svg";\n');
+    writeFileSync(join(mdiDir, "broken.svg"), '<svg viewBox="   " width="24"><path d="M0 0"/></svg>');
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /viewBox/);
+    writeFileSync(join(mdiDir, "broken.svg"), '<svg data-viewBox="0 0 24 24" aria-label="fake viewBox=\'one\'"></svg>');
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /viewBox/);
+    writeFileSync(join(mdiDir, "broken.svg"), '<div><svg viewBox="0 0 24 24"></svg></div>');
+    assert.throws(() => runSync({ check: true, mdiDir, srcDir }), /<svg>/);
+    writeFileSync(join(mdiDir, "broken.svg"), validSvg);
+    assert.deepEqual(runSync({ check: false, mdiDir, srcDir }), { changed: false, count: 2, imports: 1 });
+  } finally {
+    rmSync(root, { recursive: true, force: true });
+  }
 });
