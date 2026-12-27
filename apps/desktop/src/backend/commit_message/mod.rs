@@ -212,28 +212,43 @@ fn truncate_chars(text: &str, max_chars: usize) -> &str {
     }
 }
 
+fn push_bounded(out: &mut String, remaining: &mut usize, text: &str) {
+    for ch in text.chars().take(*remaining) {
+        out.push(ch);
+        *remaining -= 1;
+    }
+}
+
+fn push_bounded_section(out: &mut String, remaining: &mut usize, segments: &[&str]) {
+    if !out.is_empty() {
+        push_bounded(out, remaining, "\n\n");
+    }
+    for &part in segments {
+        if *remaining == 0 {
+            break;
+        }
+        push_bounded(out, remaining, part);
+    }
+}
+
 fn format_explicit_context(explicit: Option<&ExplicitContext>) -> Option<String> {
     let explicit = explicit?;
-    let mut sections: Vec<String> = Vec::new();
-    let personal = explicit.context.trim();
-    if !personal.is_empty() {
-        sections.push(personal.to_owned());
-    }
-    if let Some(repo) = explicit
-        .repo_context
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+    let mut output = String::new();
+    let mut remaining = MAX_EXPLICIT_CONTEXT_CHARS;
+    for text in [
+        Some(explicit.context.as_str()),
+        explicit.repo_context.as_deref(),
+        explicit.mode_specific_context.as_deref(),
+    ]
+    .into_iter()
+    .flatten()
+    .map(str::trim)
+    .filter(|text| !text.is_empty())
     {
-        sections.push(repo.to_owned());
-    }
-    if let Some(mode_ctx) = explicit
-        .mode_specific_context
-        .as_deref()
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
-    {
-        sections.push(mode_ctx.to_owned());
+        push_bounded_section(&mut output, &mut remaining, &[text]);
+        if remaining == 0 {
+            return Some(output);
+        }
     }
     for rule in &explicit.rules {
         if rule.always_apply != Some(true) {
@@ -254,16 +269,15 @@ fn format_explicit_context(explicit: Option<&ExplicitContext>) -> Option<String>
             .filter(|path| !path.is_empty())
             .unwrap_or(rule.name.trim());
         if label.is_empty() {
-            sections.push(body.to_owned());
+            push_bounded_section(&mut output, &mut remaining, &[body]);
         } else {
-            sections.push(format!("[{label}]\n{body}"));
+            push_bounded_section(&mut output, &mut remaining, &["[", label, "]\n", body]);
+        }
+        if remaining == 0 {
+            break;
         }
     }
-    if sections.is_empty() {
-        return None;
-    }
-    let joined = sections.join("\n\n");
-    Some(truncate_chars(&joined, MAX_EXPLICIT_CONTEXT_CHARS).to_owned())
+    (!output.is_empty()).then_some(output)
 }
 
 fn format_user_prompt(

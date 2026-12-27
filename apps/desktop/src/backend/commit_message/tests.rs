@@ -350,6 +350,67 @@ fn truncate_chars_respects_utf8_boundaries() {
     assert_eq!(truncate_chars(text, 100), text);
 }
 
+fn always_rule(name: &str, full_path: Option<&str>, body: &str) -> CursorRule {
+    CursorRule {
+        name: name.into(),
+        full_path: full_path.map(str::to_owned),
+        body: Some(body.into()),
+        always_apply: Some(true),
+        ..CursorRule::default()
+    }
+}
+
+#[test]
+fn format_explicit_context_trims_filters_and_truncates_at_boundaries() {
+    let fmt = |input: &ExplicitContext| format_explicit_context(Some(input));
+    assert_eq!(format_explicit_context(None), None);
+    let mut skipped = always_rule("skip", None, "ignored");
+    skipped.always_apply = Some(false);
+    let mut ctx = ExplicitContext {
+        context: " \n\t ".into(),
+        repo_context: Some("  ".into()),
+        mode_specific_context: Some("\n".into()),
+        rules: vec![always_rule("empty", None, "  "), skipped.clone()],
+    };
+    assert_eq!(fmt(&ctx), None);
+
+    skipped.always_apply = None;
+    ctx.context = "  personal  ".into();
+    ctx.mode_specific_context = Some("  mode  ".into());
+    ctx.rules = vec![
+        always_rule("fallback", Some("  .cursor/a.mdc  "), "  from path  "),
+        always_rule("  by-name  ", Some("  "), "  from name  "),
+        always_rule("", None, "  bare  "),
+        skipped,
+    ];
+    assert_eq!(
+        fmt(&ctx).as_deref(),
+        Some("personal\n\nmode\n\n[.cursor/a.mdc]\nfrom path\n\n[by-name]\nfrom name\n\nbare")
+    );
+
+    let near_full = "a".repeat(MAX_EXPLICIT_CONTEXT_CHARS - 1);
+    ctx.context = near_full.clone();
+    ctx.mode_specific_context = None;
+    ctx.rules = vec![always_rule("empty", None, "  ")];
+    assert_eq!(fmt(&ctx).as_deref(), Some(near_full.as_str()));
+    ctx.repo_context = Some("next".into());
+    assert_eq!(fmt(&ctx), Some(format!("{near_full}\n")));
+
+    let prefix = "b".repeat(MAX_EXPLICIT_CONTEXT_CHARS - 5);
+    ctx.context = prefix.clone();
+    ctx.repo_context = None;
+    ctx.rules = vec![
+        always_rule("", Some("🎉中文.mdc"), "body"),
+        always_rule("later", None, "never reached"),
+    ];
+    let label_out = fmt(&ctx).unwrap();
+    assert_eq!(label_out.chars().count(), MAX_EXPLICIT_CONTEXT_CHARS);
+    assert_eq!(label_out, format!("{prefix}\n\n[🎉中"));
+
+    ctx.rules = vec![always_rule("", Some("x"), "body")];
+    assert_eq!(fmt(&ctx), Some(format!("{prefix}\n\n[x]")));
+}
+
 #[test]
 fn clean_commit_message_strips_code_fences_and_cr() {
     assert_eq!(
