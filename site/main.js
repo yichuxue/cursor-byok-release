@@ -34,8 +34,14 @@ if (header && "IntersectionObserver" in window) {
 }
 
 // 在下载区标出访客当前的系统；认不出来就都不标。
-const platform = (navigator.userAgentData?.platform ?? navigator.platform ?? "").toLowerCase();
-const currentOs = /mac|iphone|ipad/.test(platform) ? "macos" : /win/.test(platform) ? "windows" : "";
+function detectDesktopOs() {
+  if (navigator.userAgentData?.mobile) return "";
+  const platform = (navigator.userAgentData?.platform?.trim() || navigator.platform?.trim() || "").toLowerCase();
+  if (platform === "macintel") return (navigator.maxTouchPoints ?? 0) > 0 ? "" : "macos";
+  if (/^(macos|macintosh|macppc|mac68k|macarm64)$/.test(platform)) return "macos";
+  return /^(windows|win32|win64)$/.test(platform) ? "windows" : "";
+}
+const currentOs = detectDesktopOs();
 if (currentOs) document.querySelector(".platforms")?.setAttribute("data-os", currentOs);
 
 // 当前版本和安装包地址跟 OSS 上的统一更新清单 latest.json 走（包含 macOS 与 Windows）。
