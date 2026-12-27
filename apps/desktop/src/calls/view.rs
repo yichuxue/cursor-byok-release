@@ -295,7 +295,11 @@ impl From<LlmCallResponseChunk> for CallChunkRecord {
 
 #[cfg(test)]
 mod tests {
-    use super::usage_context_input_tokens;
+    use super::{
+        CallRecord, CallRequestRecord, CallStatus, CallStatusView, LlmCallRequest, LlmCallSummary,
+        usage_context_input_tokens,
+    };
+    use serde_json::json;
 
     #[test]
     fn extracts_non_negative_context_input_tokens_from_usage_json() {
@@ -333,5 +337,95 @@ mod tests {
             None,
             "missing usage JSON must return None"
         );
+        for (u, exp) in [
+            (json!({"context_input_tokens": u64::MAX}), Some(i64::MAX)),
+            (json!({"context_input_tokens": 12.5}), None),
+            (json!({"context_input_tokens": "65000"}), None),
+            (json!([65_000]), None),
+        ] {
+            assert_eq!(usage_context_input_tokens(Some(&u)), exp, "{u}");
+        }
+    }
+
+    #[test]
+    fn from_summary_and_request_distinguish_missing_fields_from_zeros() {
+        let mut row = LlmCallSummary {
+            call_id: "call-1".into(),
+            run_id: "run-1".into(),
+            conversation_id: "conv-1".into(),
+            provider_call_index: 2,
+            model_hash: None,
+            provider_type: "custom".into(),
+            provider_url: "custom://prov".into(),
+            request_type: "anthropic".into(),
+            request_url: "https://api.example/v1/messages".into(),
+            model_id: "claude-sonnet".into(),
+            display_name: "Claude Sonnet".into(),
+            reasoning_effort: None,
+            fast: false,
+            status: CallStatus::Running,
+            finish_reason: None,
+            created_at_ms: 1_700_000_000_000,
+            request_started_at_ms: None,
+            response_headers_at_ms: None,
+            first_event_at_ms: None,
+            first_text_at_ms: None,
+            first_valid_response_at_ms: None,
+            finished_at_ms: None,
+            queue_ms: None,
+            response_headers_ms: None,
+            ttft_ms: None,
+            ttfr_ms: None,
+            duration_ms: None,
+            input_tokens: None,
+            output_tokens: None,
+            total_tokens: None,
+            cache_read_tokens: None,
+            cache_write_tokens: None,
+            reasoning_tokens: None,
+            usage: None,
+            estimated_cost_usd: None,
+            message_count: 3,
+            tool_count: 1,
+            request_bytes: None,
+            response_bytes: 0,
+            response_chunk_count: 0,
+            http_status: None,
+            error_kind: None,
+            error_message: None,
+            detailed: false,
+            request_truncated: false,
+            response_truncated: false,
+        };
+        let running = CallRecord::from_summary(row.clone(), None);
+        assert_eq!(running.status, CallStatusView::Running);
+        assert_eq!(running.provider_type, "custom");
+        assert_eq!(running.estimated_cost_usd, None);
+        assert_eq!(running.duration_ms, None);
+        assert_eq!(running.input_tokens, None);
+        assert_eq!(running.context_input_tokens, None);
+        assert_eq!(
+            (running.response_bytes, running.response_chunk_count),
+            (0, 0)
+        );
+        assert_eq!(
+            CallRecord::from_summary(row.clone(), Some(1.5)).estimated_cost_usd,
+            Some(1.5)
+        );
+
+        (row.status, row.duration_ms, row.input_tokens) = (CallStatus::Completed, Some(0), Some(0));
+        (row.estimated_cost_usd, row.usage) = (Some(0.0), Some(json!({"context_input_tokens": 0})));
+        let end = CallRecord::from_summary(row, Some(1.5));
+        assert_eq!(end.status, CallStatusView::Completed);
+        let zeros = [end.duration_ms, end.input_tokens, end.context_input_tokens];
+        assert_eq!(zeros, [Some(0); 3], "explicit zeros must be kept");
+        assert_eq!(end.estimated_cost_usd, Some(0.0), "$0 snapshot wins");
+        let req = CallRequestRecord::from(LlmCallRequest {
+            headers: json!({"x-id": "1"}),
+            body: json!({}),
+            byte_count: 2,
+        });
+        assert_eq!(req.headers_json, r#"{"x-id":"1"}"#, "headers json");
+        assert_eq!((req.body_json.as_str(), req.byte_count), ("{}", 2));
     }
 }
