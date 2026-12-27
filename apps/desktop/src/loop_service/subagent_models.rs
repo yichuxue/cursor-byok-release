@@ -430,4 +430,81 @@ mod tests {
             "claude-5.5-sonnet-tt-switch"
         );
     }
+
+    #[test]
+    fn shuffled_catalog_and_occupied_short_suffixes_preserve_identities() {
+        let reserved_short = hash6_slug("synth-res-b", "custom:s/b");
+        let held_slug = hash6_slug("auto", "custom:s/auto");
+        let peer_hash = hash6_slug("synth-peer", "custom:s/peer");
+        let reserved = HashSet::from([
+            "synth-res-a".to_owned(),
+            "synth-res-b".to_owned(),
+            reserved_short.clone(),
+        ]);
+        let catalog = [
+            catalog_entry("custom:s/a", "synth-res-a", "Synth Res A"),
+            catalog_entry("custom:s/b", "synth-res-b", "Synth Res B"),
+            catalog_entry("custom:s/00", "auto-holder", &held_slug),
+            catalog_entry("custom:s/auto", "auto", "Auto"),
+            catalog_entry("custom:s/def", "default", "Default"),
+            catalog_entry("synth-peer", "peer-origin", "Peer Origin"),
+            catalog_entry("custom:s/peer", "peer-clash", "Synth Peer"),
+            catalog_entry(&peer_hash, "short-owner", "Short Owner"),
+        ];
+        let mut permuted = catalog.clone();
+        permuted.reverse();
+        permuted.rotate_left(3);
+
+        let mut baseline = models_from_catalog(&catalog);
+        let mut shuffled = models_from_catalog(&permuted);
+        assign_slugs(&mut baseline, &reserved);
+        assign_slugs(&mut shuffled, &reserved);
+        assert_eq!(baseline, shuffled);
+
+        let policies = summary_policies(&catalog, &reserved);
+        assert_eq!(policies, summary_policies(&permuted, &reserved));
+        let advertised: HashSet<&str> = baseline
+            .iter()
+            .map(|entry| entry.advertised_slug.as_str())
+            .collect();
+        assert_eq!(advertised.len(), baseline.len());
+
+        let protected = [
+            "synth-res-a",
+            "synth-res-b",
+            reserved_short.as_str(),
+            "auto",
+            "default",
+        ];
+        for slug in protected {
+            assert_eq!(
+                resolve_for_client(&baseline, slug, &reserved).unwrap(),
+                None
+            );
+            let leaked = policies
+                .iter()
+                .filter(|p| p.slug == slug || p.legacy_aliases.iter().any(|a| a.as_str() == slug))
+                .count();
+            assert_eq!(leaked, 0, "{slug} must not leak into policies");
+        }
+        for fallback in ["custom:s/auto", "custom:s/b", "custom:s/peer"] {
+            let entry = baseline.iter().find(|item| item.hash == fallback).unwrap();
+            assert_eq!(entry.advertised_slug, fallback);
+            let hidden = policies
+                .iter()
+                .filter(|p| !p.advertised && p.slug == fallback)
+                .count();
+            assert_eq!(hidden, 0);
+        }
+        for entry in &baseline {
+            assert_eq!(
+                resolve_for_client(&baseline, &entry.advertised_slug, &reserved).unwrap(),
+                Some(entry)
+            );
+            assert_eq!(
+                resolve_for_client(&baseline, &entry.hash, &reserved).unwrap(),
+                Some(entry)
+            );
+        }
+    }
 }
