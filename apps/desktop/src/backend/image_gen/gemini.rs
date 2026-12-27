@@ -333,3 +333,92 @@ fn parse_gemini_usage(value: Option<&Value>) -> Option<Usage> {
     usage.cache_read_tokens = cache_read;
     Some(usage)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{parse_gemini_usage, parse_success_response};
+    use crate::model::Usage;
+
+    #[test]
+    fn parse_gemini_usage_preserves_totals_and_optional_cache_detail() {
+        let full = json!({
+            "promptTokenCount": 33, "candidatesTokenCount": 1290, "totalTokenCount": 1400,
+            "cachedContentTokenCount": 12, "thoughtsTokenCount": 77,
+        });
+        assert_eq!(
+            parse_gemini_usage(Some(&full)),
+            Some(Usage {
+                input_tokens: Some(33),
+                context_input_tokens: Some(33),
+                output_tokens: Some(1290),
+                total_tokens: Some(1400),
+                cache_read_tokens: Some(12),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            })
+        );
+        for (metadata, expected) in [
+            (
+                json!({ "totalTokenCount": 512 }),
+                Usage::new(None, None, Some(512)),
+            ),
+            (
+                json!({ "cachedContentTokenCount": 0 }),
+                Usage::new(None, None, None).with_cache_read(Some(0)),
+            ),
+            (
+                json!({
+                    "promptTokenCount": 40, "candidatesTokenCount": 120,
+                    "totalTokenCount": null, "cachedContentTokenCount": -5,
+                }),
+                Usage::new(Some(40), Some(120), None),
+            ),
+        ] {
+            assert_eq!(parse_gemini_usage(Some(&metadata)), Some(expected));
+        }
+    }
+
+    #[test]
+    fn parse_gemini_usage_rejects_missing_and_non_u64_metadata() {
+        assert_eq!(parse_gemini_usage(None), None);
+        for metadata in [
+            json!(null),
+            json!([]),
+            json!("42"),
+            json!({}),
+            json!({ "thoughtsTokenCount": 99 }),
+            json!({
+                "promptTokenCount": -1, "candidatesTokenCount": "5",
+                "totalTokenCount": 3.5, "cachedContentTokenCount": null,
+            }),
+        ] {
+            assert_eq!(parse_gemini_usage(Some(&metadata)), None);
+        }
+    }
+
+    #[test]
+    fn parse_success_response_propagates_present_and_missing_usage() {
+        for (payload, expected) in [
+            (
+                json!({
+                    "candidates": [{ "content": { "parts": [{ "inlineData": { "mimeType": "image/png", "data": "iVBORw0KGgo=" } }] } }],
+                    "usageMetadata": { "promptTokenCount": 18, "totalTokenCount": 25, "cachedContentTokenCount": 6 }
+                }),
+                Some(Usage::new(Some(18), None, Some(25)).with_cache_read(Some(6))),
+            ),
+            (
+                json!({
+                    "candidates": [{ "content": { "parts": [{ "inline_data": { "mime_type": "image/png", "data": "iVBORw0KGgo=" } }] } }]
+                }),
+                None,
+            ),
+        ] {
+            let bytes = serde_json::to_vec(&payload).expect("response fixture serializes");
+            let parsed = parse_success_response(&bytes)
+                .unwrap_or_else(|err| panic!("response fixture should parse: {}", err.message));
+            assert_eq!(parsed.usage, expected);
+        }
+    }
+}
