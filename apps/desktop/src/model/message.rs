@@ -91,3 +91,83 @@ pub fn joined_text(parts: &[ContentPart]) -> String {
         })
         .collect()
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::{ContentPart, ToolResultContent, joined_text};
+
+    #[test]
+    fn content_part_json_roundtrip_and_rejects_invalid_base64() {
+        let parts = vec![
+            ContentPart::Text {
+                text: "summary".into(),
+            },
+            ContentPart::Image {
+                mime_type: "image/png".into(),
+                data: vec![0x89, b'P', b'N', b'G'],
+            },
+            ContentPart::File {
+                mime_type: "application/pdf".into(),
+                filename: Some("报告-2026.pdf".into()),
+                data: vec![0x00, 0xff, 0x10],
+            },
+        ];
+        let raw = serde_json::to_string(&parts).expect("serialize parts");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).expect("parse wire json"),
+            json!([
+                { "type": "text", "text": "summary" },
+                { "type": "image", "mime_type": "image/png", "data": "iVBORw==" },
+                { "type": "file", "mime_type": "application/pdf", "filename": "报告-2026.pdf", "data": "AP8Q" },
+            ])
+        );
+        let roundtrip: Vec<ContentPart> = serde_json::from_str(&raw).expect("deserialize parts");
+        assert_eq!(roundtrip, parts);
+        assert_eq!(joined_text(&roundtrip), "summary");
+
+        for bad in [
+            json!({ "type": "image", "mime_type": "image/png", "data": "not*base64" }),
+            json!({ "type": "file", "mime_type": "application/pdf", "filename": "附件.pdf", "data": "ab=" }),
+        ] {
+            let err = serde_json::from_value::<ContentPart>(bad).expect_err("invalid base64");
+            assert!(!err.to_string().contains("missing field"), "err: {err}");
+        }
+    }
+
+    #[test]
+    fn tool_result_skips_provider_parts_on_wire() {
+        let original = ToolResultContent {
+            call_id: "call_1".into(),
+            name: "read_file".into(),
+            content: "permission denied".into(),
+            is_error: true,
+            provider_parts: vec![ContentPart::Text {
+                text: "in-process-secret".into(),
+            }],
+        };
+        let raw = serde_json::to_string(&original).expect("serialize tool result");
+        assert_eq!(
+            serde_json::from_str::<Value>(&raw).expect("parse tool result"),
+            json!({ "call_id": "call_1", "name": "read_file", "content": "permission denied", "is_error": true })
+        );
+        assert!(!raw.contains("in-process-secret"), "leaked wire: {raw}");
+
+        let restored: ToolResultContent = serde_json::from_str(&raw).expect("deserialize result");
+        assert_eq!(restored.call_id, "call_1");
+        assert_eq!(restored.name, "read_file");
+        assert_eq!(restored.content, "permission denied");
+        assert!(restored.is_error, "is_error must survive roundtrip");
+        assert_eq!(restored.provider_parts.len(), 0);
+
+        let injected: ToolResultContent = serde_json::from_value(json!({
+            "call_id": "call_2", "name": "stat", "content": "ok", "is_error": false,
+            "provider_parts": [{ "type": "text", "text": "untrusted" }],
+        }))
+        .expect("deserialize wire result");
+        assert_eq!(injected.content, "ok");
+        assert!(!injected.is_error, "is_error=false must survive");
+        assert_eq!(injected.provider_parts.len(), 0);
+    }
+}
