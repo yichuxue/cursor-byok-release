@@ -606,3 +606,93 @@ fn json_str(value: &Value, key: &str) -> Option<String> {
         .filter(|text| !text.is_empty())
         .map(ToOwned::to_owned)
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{WebSearchDocument, deduplicate_documents, json_str};
+
+    fn doc(url: &str, title: &str, text: &str) -> WebSearchDocument {
+        WebSearchDocument {
+            url: url.to_owned(),
+            title: title.to_owned(),
+            text: text.to_owned(),
+        }
+    }
+
+    #[test]
+    fn deduplicate_documents_keeps_first_provider_order_and_respects_limit() {
+        let guide = doc("https://Docs.Example.com/a?utm=p1#top", "P1 Guide", "first");
+        let homepage = doc("https://example.org", "P1 Root", "root");
+        let chapter = doc("https://docs.example.com/b", "P2 Next", "distinct");
+
+        let deduped = deduplicate_documents(
+            vec![
+                guide.clone(),
+                homepage.clone(),
+                doc("http://docs.example.com/a?ref=p2", "Dup Guide", "second"),
+                doc("https://EXAMPLE.ORG/?page=2#s", "Dup Root", "dup"),
+                chapter.clone(),
+                doc("https://other.example/c", "Overflow", "capped"),
+            ],
+            3,
+        );
+
+        assert_eq!(
+            deduped,
+            [guide, homepage, chapter],
+            "first-seen provider docs should win without wasting limit slots"
+        );
+        assert_eq!(
+            deduplicate_documents(vec![doc("https://example.com/a", "A", "x")], 0).len(),
+            0
+        );
+    }
+
+    #[test]
+    fn deduplicate_documents_handles_missing_and_invalid_urls_by_raw_fallback() {
+        let empty = doc("", "First No URL", "snippet a");
+        let spaces = doc("   ", "Blank URL", "snippet c");
+        let malformed = doc("not a url", "First Raw", "raw 1");
+        let valid = doc("https://example.com/valid", "Valid URL", "ok");
+
+        let deduped = deduplicate_documents(
+            vec![
+                empty.clone(),
+                doc("", "Second No URL", "snippet b"),
+                spaces.clone(),
+                malformed.clone(),
+                doc("not a url", "Dup Raw", "raw 2"),
+                valid.clone(),
+            ],
+            10,
+        );
+
+        assert_eq!(
+            deduped,
+            [empty, spaces, malformed, valid],
+            "empty and unparseable URLs should deduplicate by raw string in order"
+        );
+    }
+
+    #[test]
+    fn json_str_trims_valid_strings_and_rejects_missing_or_blank_fields() {
+        let item = json!({
+            "url": "  https://example.com/docs  ",
+            "empty": "",
+            "blank": " \t\n ",
+            "null": null,
+            "num": 42,
+        });
+
+        assert_eq!(
+            json_str(&item, "url").as_deref(),
+            Some("https://example.com/docs"),
+            "valid string field should be trimmed"
+        );
+        for key in ["empty", "blank", "null", "num", "missing"] {
+            assert_eq!(json_str(&item, key), None, "field {key} should be rejected");
+        }
+    }
+}
