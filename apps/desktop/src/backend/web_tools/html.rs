@@ -4,6 +4,8 @@ use std::fmt::Write as _;
 
 use url::Url;
 
+use result_url::decode_duckduckgo_href;
+
 pub(crate) struct ParsedSearchRef {
     pub title: String,
     pub url: String,
@@ -36,10 +38,11 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Parse
         let next_pos = anchor_start + after_anchor;
         let lookahead_end = floor_char_boundary(html, (next_pos + 1600).min(html.len()));
         let chunk = extract_snippet(&html[next_pos..lookahead_end]);
-        let url = decode_duckduckgo_href(&decode_html_entities(&href));
         let title = collapse_whitespace(&strip_tags(&title_raw));
 
-        if !title.is_empty() && url.starts_with("http") {
+        if !title.is_empty()
+            && let Some(url) = decode_duckduckgo_href(&href)
+        {
             refs.push(ParsedSearchRef { title, url, chunk });
         }
         cursor = next_pos;
@@ -157,9 +160,10 @@ fn extract_fallback_anchors(html: &str, max_results: usize, refs: &mut Vec<Parse
             continue;
         };
         pos = start + consumed;
-        let url = decode_duckduckgo_href(&decode_html_entities(&href));
         let title = collapse_whitespace(&strip_tags(&title_raw));
-        if url.starts_with("http") && title.chars().count() >= 3 {
+        if title.chars().count() >= 3
+            && let Some(url) = decode_duckduckgo_href(&href)
+        {
             refs.push(ParsedSearchRef {
                 title,
                 url,
@@ -179,18 +183,207 @@ fn parse_anchor(fragment: &str) -> Option<(String, String, usize)> {
     Some((href, body.to_owned(), body_start + close_rel + 4))
 }
 
-fn decode_duckduckgo_href(href: &str) -> String {
-    let base = Url::parse("https://duckduckgo.com").ok();
-    let parsed = Url::parse(href)
-        .ok()
-        .or_else(|| base.as_ref().and_then(|b| b.join(href).ok()));
-    if let Some(url) = parsed {
-        if let Some((_, uddg)) = url.query_pairs().find(|(key, _)| key == "uddg") {
-            return uddg.into_owned();
+mod result_url {
+    use url::{ParseError, Url};
+
+    use super::decode_html_entities;
+
+    const DUCKDUCKGO_BASE_URL: &str = "https://duckduckgo.com";
+
+    pub(super) fn decode_duckduckgo_href(href: &str) -> Option<String> {
+        let decoded = decode_html_entities(href);
+        let trimmed = decoded.trim();
+        if trimmed.is_empty() {
+            return None;
         }
-        return url.to_string();
+
+        if let Some(after_slashes) = trimmed.strip_prefix("//") {
+            let resolved = parse_http_url(&format!("https://{after_slashes}"))?;
+            return extract_duckduckgo_target(resolved);
+        }
+
+        if let Some(direct) = parse_http_url(trimmed) {
+            return extract_duckduckgo_target(direct);
+        }
+
+        if matches!(Url::parse(trimmed), Err(ParseError::RelativeUrlWithoutBase)) {
+            let base = Url::parse(DUCKDUCKGO_BASE_URL).ok()?;
+            let joined = base.join(trimmed).ok()?;
+            if is_duckduckgo_redirect(&joined) {
+                return extract_duckduckgo_redirect_target(&joined);
+            }
+        }
+
+        None
     }
-    href.to_owned()
+
+    fn extract_duckduckgo_target(url: Url) -> Option<String> {
+        if is_duckduckgo_redirect(&url) {
+            return extract_duckduckgo_redirect_target(&url);
+        }
+        Some(url.into())
+    }
+
+    fn extract_duckduckgo_redirect_target(url: &Url) -> Option<String> {
+        let (_, target) = url.query_pairs().find(|(key, _)| key == "uddg")?;
+        parse_http_url(&target).map(Into::into)
+    }
+
+    fn is_duckduckgo_redirect(url: &Url) -> bool {
+        let Some(host) = url.host_str() else {
+            return false;
+        };
+        let host = host.trim_end_matches('.');
+        let is_ddg_host = host == "duckduckgo.com" || host.ends_with(".duckduckgo.com");
+        let is_redirect_path = matches!(url.path(), "/l" | "/l/");
+        is_ddg_host && is_redirect_path
+    }
+
+    fn parse_http_url(raw: &str) -> Option<Url> {
+        let trimmed = raw.trim();
+        let rest = strip_ascii_prefix_ci(trimmed, "https://")
+            .or_else(|| strip_ascii_prefix_ci(trimmed, "http://"))?;
+        if rest.starts_with(['/', '\\']) {
+            return None;
+        }
+        let parsed = Url::parse(trimmed).ok()?;
+        (matches!(parsed.scheme(), "http" | "https") && parsed.has_host()).then_some(parsed)
+    }
+
+    fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+        let (head, tail) = input.split_at_checked(prefix.len())?;
+        head.eq_ignore_ascii_case(prefix).then_some(tail)
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::super::parse_duckduckgo_html;
+
+        #[test]
+        fn parses_duckduckgo_redirects_with_protocol_relative_relative_and_entities() {
+            let html = r#"
+        <div class="result">
+          <a class="result__a" href="//duckduckgo.com/l/?kh=-1&amp;uddg=https%3A%2F%2Frust-lang.org%2Flearn%3Ftab%3Dbook%26v%3D1&amp;rut=1">Protocol Relative</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="//html.duckduckgo.com/l/?uddg=http%3A%2F%2Fdocs.example.org%2Fguide">Subdomain Redirect</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="/l/?kh=-1&#38;uddg=https%3A%2F%2Fcrates.io%2Fcrates%2Furl&amp;rut=2">Relative Slash</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="/l?uddg=https%3A%2F%2Fdoc.rust-lang.org%2Fstd%2F">Relative No Trailing Slash</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="l/?uddg=https%3A%2F%2Fexample.com%2Fpath">Relative Bare</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.org%2Fhome">Absolute Redirect</a>
+        </div>"#;
+
+            let items = parse_duckduckgo_html(html, 10);
+            let urls: Vec<&str> = items.iter().map(|entry| entry.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                vec![
+                    "https://rust-lang.org/learn?tab=book&v=1",
+                    "http://docs.example.org/guide",
+                    "https://crates.io/crates/url",
+                    "https://doc.rust-lang.org/std/",
+                    "https://example.com/path",
+                    "https://example.org/home",
+                ]
+            );
+        }
+
+        #[test]
+        fn preserves_direct_http_urls_including_non_redirect_uddg_params() {
+            let html = r#"
+        <div class="result">
+          <a class="result__a" href="https://example.com/search?uddg=https%3A%2F%2Fevil.example%2Fphish&amp;page=2">Direct Query</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://example.com/l/?uddg=https%3A%2F%2Fevil.example%2Fphish">Direct Path L</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://notduckduckgo.com/l/?uddg=https%3A%2F%2Fevil.example%2Fphish">Spoofed Suffix</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="https://duckduckgo.com/about?uddg=not-a-redirect">Ddg Non Redirect</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="http://example.org/docs?uddg=plain-value">Direct Plain Uddg</a>
+        </div>
+        <div class="result">
+          <a class="result__a" href="//example.net/items?uddg=keep">Protocol Relative Direct</a>
+        </div>"#;
+
+            let items = parse_duckduckgo_html(html, 10);
+            let urls: Vec<&str> = items.iter().map(|entry| entry.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                vec![
+                    "https://example.com/search?uddg=https%3A%2F%2Fevil.example%2Fphish&page=2",
+                    "https://example.com/l/?uddg=https%3A%2F%2Fevil.example%2Fphish",
+                    "https://notduckduckgo.com/l/?uddg=https%3A%2F%2Fevil.example%2Fphish",
+                    "https://duckduckgo.com/about?uddg=not-a-redirect",
+                    "http://example.org/docs?uddg=plain-value",
+                    "https://example.net/items?uddg=keep",
+                ]
+            );
+        }
+
+        #[test]
+        fn rejects_invalid_schemes_hostless_urls_and_malformed_redirects() {
+            let invalid_hrefs = [
+                "//duckduckgo.com/l/?uddg=httpx%3A%2F%2Fevil.example%2F",
+                "//duckduckgo.com/l/?uddg=http%3A%2F%2F",
+                "//duckduckgo.com/l/?uddg=https%3A%2F%2F%2Fonly-path",
+                "//duckduckgo.com/l/?uddg=https%3A%2F%2F%3Fq%3D1",
+                "//duckduckgo.com/l/?uddg=http%3Aonly-path",
+                "//duckduckgo.com/l/?uddg=javascript%3Aalert(1)",
+                "//duckduckgo.com/l/?uddg=%2Frelative%2Fpath",
+                "//duckduckgo.com/l/?uddg=",
+                "/l/?uddg=httpx%3A%2F%2Fevil.example%2F",
+                "/l/?kh=-1",
+                "httpx://evil.example/direct",
+                "http://",
+                "https:///only-path",
+                "https:",
+                "javascript:alert(1)",
+                "ftp://files.example.com/archive.tar.gz",
+                "///only-path",
+                "/about",
+                "#top",
+            ];
+
+            for href in invalid_hrefs {
+                let html = format!(r#"<a class="result__a" href="{href}">Invalid Result</a>"#);
+                let items = parse_duckduckgo_html(&html, 5);
+                assert_eq!(items.len(), 0, "href `{href}` must be rejected");
+            }
+        }
+
+        #[test]
+        fn fallback_anchors_apply_same_redirect_and_url_validation() {
+            let html = r#"
+        <a href="/about">About DuckDuckGo</a>
+        <a href="httpx://evil.example/bad">Bad Scheme</a>
+        <a href="//duckduckgo.com/l/?uddg=http%3A%2F%2F">Empty Host</a>
+        <a href="/l/?uddg=https%3A%2F%2Fexample.com%2Ffrom-fallback">Fallback Redirect</a>
+        <a href="https://example.org/direct?uddg=keep">Direct Fallback</a>"#;
+
+            let items = parse_duckduckgo_html(html, 5);
+            let urls: Vec<&str> = items.iter().map(|entry| entry.url.as_str()).collect();
+            assert_eq!(
+                urls,
+                vec![
+                    "https://example.com/from-fallback",
+                    "https://example.org/direct?uddg=keep",
+                ]
+            );
+        }
+    }
 }
 
 fn has_class_token(attrs: &str, target: &str) -> bool {
