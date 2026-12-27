@@ -414,3 +414,89 @@ async fn start_recorder(calls: &CallStore, invocation: &ModelInvocation) -> Call
     )
     .await
 }
+
+#[cfg(test)]
+mod text_budget_and_cleanup_tests {
+    use super::{
+        CursorRule, DEFAULT_DIFF_CHAR_BUDGET, ExplicitContext, MAX_DIFF_CHAR_BUDGET,
+        MAX_EXPLICIT_CONTEXT_CHARS, MIN_DIFF_CHAR_BUDGET, clean_commit_message, diff_char_budget,
+        format_explicit_context, format_user_prompt, truncate_chars,
+    };
+
+    #[test]
+    fn diff_char_budget_defaults_scales_and_clamps() {
+        assert_eq!(diff_char_budget(None), DEFAULT_DIFF_CHAR_BUDGET);
+        assert_eq!(diff_char_budget(Some(0)), MIN_DIFF_CHAR_BUDGET);
+        assert_eq!(diff_char_budget(Some(3_000)), MIN_DIFF_CHAR_BUDGET);
+        assert_eq!(diff_char_budget(Some(10_000)), 24_000);
+        assert_eq!(diff_char_budget(Some(100_000)), MAX_DIFF_CHAR_BUDGET);
+        assert_eq!(diff_char_budget(Some(u64::MAX)), MAX_DIFF_CHAR_BUDGET);
+    }
+
+    #[test]
+    fn prompt_and_context_enforce_multibyte_budgets_and_skip_blanks() {
+        assert_eq!(truncate_chars("中文🎉", 0), "");
+        assert_eq!(truncate_chars("é中🎉", 3), "é中🎉");
+
+        let blank_ctx = ExplicitContext {
+            context: " \t\r\n ".to_owned(),
+            repo_context: Some("   ".to_owned()),
+            mode_specific_context: Some("\n".to_owned()),
+            rules: vec![CursorRule {
+                body: Some(" \t\n ".to_owned()),
+                always_apply: Some(true),
+                ..CursorRule::default()
+            }],
+        };
+        let blanks = ["  ".to_owned(), "\r\n\t".to_owned()];
+        assert_eq!(format_explicit_context(Some(&blank_ctx)), None);
+        assert_eq!(
+            format_user_prompt(&["+中文🚀", "+第二段"], &blanks, Some(&blank_ctx), 3),
+            "Diff:\n+中文"
+        );
+
+        let long_ctx = ExplicitContext {
+            context: "汉".repeat(MAX_EXPLICIT_CONTEXT_CHARS + 5),
+            ..ExplicitContext::default()
+        };
+        assert_eq!(
+            format_explicit_context(Some(&long_ctx)),
+            Some("汉".repeat(MAX_EXPLICIT_CONTEXT_CHARS))
+        );
+
+        let mut recent = Vec::from(blanks);
+        recent.extend((1..=9).map(|idx| format!("  c{idx}  ")));
+        assert_eq!(
+            format_user_prompt(&["+中文🚀", "+第二段"], &recent, None, 13),
+            "Recent commit messages:\nc1\nc2\nc3\nc4\nc5\nc6\nc7\nc8\n\nDiff:\n+中文🚀\n\n---\n\n+第"
+        );
+    }
+
+    #[test]
+    fn clean_commit_message_handles_non_body_fences_and_blank_lines() {
+        for empty in ["```text\n```", "```\r\n \t\r\n```", "```", " \t\r\n  \n"] {
+            assert_eq!(clean_commit_message(empty), "");
+        }
+        for unchanged in [
+            "feat: doc\n\n```rust\nlet x = 1;\n```",
+            "Note:\n```\nfeat: add x\n```",
+        ] {
+            assert_eq!(clean_commit_message(unchanged), unchanged);
+        }
+        for (raw, expected) in [
+            ("```fix: inline```", "fix: inline"),
+            ("```text\nfeat: unclosed\n", "feat: unclosed"),
+            ("```text\nfeat: head\n```\ntail", "feat: head\n```\ntail"),
+            (
+                " \t \r\n\r\nfeat: a\r\n   \r\nb\r\n\r\nc\r\n \t \r\n",
+                "feat: a\n   \nb\n\nc",
+            ),
+            (
+                "```\r\n \t \r\nfix: a\r\n\r\n  b\r\n   \r\n```",
+                "fix: a\n\n  b",
+            ),
+        ] {
+            assert_eq!(clean_commit_message(raw), expected);
+        }
+    }
+}
