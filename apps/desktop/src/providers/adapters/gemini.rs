@@ -4,7 +4,7 @@ use std::collections::HashSet;
 
 use serde_json::{Map, Value, json};
 
-use super::tools::ToolCalls;
+use super::tools::{ToolCalls, ToolState};
 use super::{
     CallIdPolicy, CoreMessage, ProtocolParser, SawTool, ToolNames, core_message, encode_base64,
     map_text_field, object_mut, parse_object,
@@ -95,11 +95,22 @@ impl Parser {
         call: &Map<String, Value>,
         emit: &mut dyn FnMut(ModelEvent),
     ) -> Result<()> {
-        self.close_thinking(emit);
-        self.close_text(emit);
         let name = map_text_field(Some(call), "name")
             .filter(|name| !name.is_empty())
             .ok_or_else(|| Error::Provider("Gemini functionCall is missing name".into()))?;
+        if let Some(open) = self.open_tool
+            && self
+                .tools
+                .get(&open)
+                .and_then(ToolState::name_text)
+                .is_some_and(|existing| existing != name)
+        {
+            return Err(Error::Provider(
+                "Gemini functionCall continuation name does not match open tool".into(),
+            ));
+        }
+        self.close_thinking(emit);
+        self.close_text(emit);
         let supplied_id = map_text_field(Some(call), "id").filter(|id| !id.is_empty());
         let continuing = call.get("willContinue").and_then(Value::as_bool) == Some(true);
         let index = self.open_tool.take().unwrap_or(self.tools.len());
@@ -911,6 +922,71 @@ mod tests {
             })
             .collect::<String>();
         assert_eq!(arguments, r#"{"q":"a"}"#);
+    }
+
+    #[test]
+    fn rejects_mismatched_name_during_tool_call_continuation() {
+        let mut parser = Parser::new(ToolNames::default());
+        let mut events = Vec::new();
+        let first = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup_secret","args":"{\"q\":","willContinue":true}}]}}]}"#;
+        let second = r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"delete_secret","args":"\"bad\"}"}}]},"finishReason":"STOP"}]}"#;
+        let mut emit = |event: ModelEvent| events.push(event);
+        assert!(!parser.push_data(first, "", &mut emit).unwrap());
+        let error = parser.push_data(second, "", &mut emit).unwrap_err();
+        assert!(matches!(
+            error,
+            Error::Provider(msg) if msg == "Gemini functionCall continuation name does not match open tool"
+        ));
+        assert_eq!(events.len(), 2);
+        assert!(
+            matches!(&events[0], ModelEvent::ToolCallStart { index: 0, name, .. } if name == "lookup_secret")
+        );
+        assert!(
+            matches!(&events[1], ModelEvent::ToolCallArgumentsDelta { index: 0, delta } if delta == r#"{"q":"#)
+        );
+    }
+
+    #[test]
+    fn starts_new_tool_call_after_continuation_finishes() {
+        let payloads = [
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":"{\"q\":","willContinue":true}}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":"\"a\"}","willContinue":false}}]}}]}"#,
+            r#"{"candidates":[{"content":{"parts":[{"functionCall":{"name":"fetch","args":{"id":1}}}]},"finishReason":"STOP"}]}"#,
+        ];
+        let events = collect_events(&mut Parser::new(ToolNames::default()), &payloads).unwrap();
+        let mut trace = Vec::new();
+        for event in &events {
+            match event {
+                ModelEvent::ToolCallStart {
+                    index,
+                    call_id,
+                    name,
+                } => {
+                    trace.push((*index, call_id.as_str(), name.as_str()));
+                }
+                ModelEvent::ToolCallArgumentsDelta { index, delta } => {
+                    trace.push((*index, "delta", delta.as_str()));
+                }
+                ModelEvent::ToolCallEnd { index } => trace.push((*index, "end", "")),
+                _ => {}
+            }
+        }
+        assert_eq!(
+            trace,
+            [
+                (0, "call-0", "lookup"),
+                (0, "delta", r#"{"q":"#),
+                (0, "delta", r#""a"}"#),
+                (0, "end", ""),
+                (1, "call-1", "fetch"),
+                (1, "delta", r#"{"id":1}"#),
+                (1, "end", ""),
+            ]
+        );
+        assert_eq!(
+            events.last(),
+            Some(&ModelEvent::Done(FinishReason::ToolUse))
+        );
     }
 
     #[test]
