@@ -586,6 +586,74 @@ mod tests {
     }
 
     #[test]
+    fn task_bindings_invalidate_duplicate_start_and_keep_first_complete() {
+        let bindings = TaskBindings::default();
+        let first = Options::parse(&selection(&[("effort", "high"), ("fast", "true")])).unwrap();
+        let second = Options::parse(&selection(&[("effort", "low"), ("fast", "false")])).unwrap();
+        let isolated = Options::parse(&selection(&[("context", "128k")])).unwrap();
+
+        bindings.start("other", "Task");
+        bindings.complete("other", &isolated);
+
+        // Duplicate start before or after completion permanently invalidates the id.
+        bindings.start("dup-pending", "Task");
+        bindings.start("dup-pending", "Task");
+        bindings.complete("dup-pending", &first);
+        assert_eq!(bindings.get("dup-pending"), None, "dup pending start");
+
+        bindings.start("dup-active", "Task");
+        bindings.complete("dup-active", &first);
+        assert_eq!(bindings.get("dup-active").as_ref(), Some(&first), "active");
+        bindings.start("dup-active", "Task");
+        assert_eq!(bindings.get("dup-active"), None, "cleared on dup start");
+        bindings.complete("dup-active", &second);
+        assert_eq!(bindings.get("dup-active"), None, "stays unavailable");
+
+        // Duplicate complete cannot overwrite previously effective options.
+        bindings.start("sticky", "Task");
+        bindings.complete("sticky", &first);
+        bindings.complete("sticky", &second);
+        assert_eq!(bindings.get("sticky").as_ref(), Some(&first), "keep first");
+        assert_eq!(bindings.get("other").as_ref(), Some(&isolated), "other id");
+    }
+
+    #[test]
+    fn non_task_tool_cannot_steal_parent_options_while_independent_task_succeeds() {
+        let parent = run(&[("effort", "low")]);
+        let child = run(&[]);
+        let invoked = Options::parse(&selection(&[("effort", "high"), ("fast", "true")])).unwrap();
+
+        parent.tasks.start("shell-1", "Shell");
+        parent.tasks.complete("shell-1", &invoked);
+        assert_eq!(parent.tasks.get("shell-1"), None, "non-Task ignored");
+        parent.tasks.start("shell-1", "Task");
+        parent.tasks.complete("shell-1", &invoked);
+        assert_eq!(parent.tasks.get("shell-1"), None, "reused non-Task id");
+
+        let shell_call = pb::InferenceStreamRequest {
+            parent_agent_tool_call_id: Some("shell-1".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            child.defaults(&shell_call, Some(&parent), Options::default()),
+            parent.selected,
+            "non-Task id must not steal invoked options"
+        );
+
+        parent.tasks.start("task-ok", "Task");
+        parent.tasks.complete("task-ok", &invoked);
+        let valid_request = pb::InferenceStreamRequest {
+            parent_agent_tool_call_id: Some("task-ok".into()),
+            ..Default::default()
+        };
+        assert_eq!(
+            child.defaults(&valid_request, Some(&parent), Options::default()),
+            invoked,
+            "independent Task id must inherit invoked options"
+        );
+    }
+
+    #[test]
     fn thinking_toggle_inherits_parent_effort_when_true_and_disables_when_false() {
         let input = pb::InferenceStreamRequest::default();
         let parent = run(&[("effort", "medium")]);
