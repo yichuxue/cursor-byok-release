@@ -325,12 +325,23 @@ fn push_buffered_lines(
     emit: &mut dyn FnMut(ModelEvent),
 ) -> Result<bool> {
     let mut consumed = 0;
-    while let Some(relative) = buffered[consumed..].iter().position(|byte| *byte == b'\n') {
-        let end = consumed + relative;
+    if frame.skip_lf && !buffered.is_empty() {
+        frame.skip_lf = false;
+        consumed = usize::from(buffered[0] == b'\n');
+    }
+    while let Some(pos) = buffered[consumed..]
+        .iter()
+        .position(|b| matches!(*b, b'\n' | b'\r'))
+    {
+        let end = consumed + pos;
         let raw = &buffered[consumed..end];
-        let line = raw.strip_suffix(b"\r").unwrap_or(raw);
+        let is_cr = buffered[end] == b'\r';
         consumed = end + 1;
-        if push_sse_line(parser, frame, &String::from_utf8_lossy(line), emit)? {
+        if is_cr {
+            frame.skip_lf = consumed == buffered.len();
+            consumed += usize::from(buffered.get(consumed) == Some(&b'\n'));
+        }
+        if push_sse_line(parser, frame, &String::from_utf8_lossy(raw), emit)? {
             buffered.drain(..consumed);
             return Ok(true);
         }
@@ -358,10 +369,19 @@ fn push_sse_line(
 struct SseFrame {
     event: String,
     data: Vec<String>,
+    bom_checked: bool,
+    skip_lf: bool,
 }
 
 impl SseFrame {
     fn push_line(&mut self, line: &str) -> Option<(String, String)> {
+        // A split BOM is already contiguous once the first complete line arrives.
+        let line = if self.bom_checked {
+            line
+        } else {
+            self.bom_checked = true;
+            line.strip_prefix('\u{feff}').unwrap_or(line)
+        };
         if line.is_empty() {
             return self.take();
         }
@@ -1200,6 +1220,59 @@ mod tests {
         assert_eq!(payload, "{\"type\":\n\"error\"}");
         assert!(frame.push_line(": keep-alive").is_none());
         assert!(frame.push_line("").is_none());
+    }
+
+    #[test]
+    fn sse_lines_handle_cr_split_crlf_bom_and_early_stop() {
+        use super::{ProtocolParser, SseFrame, push_buffered_lines};
+        struct Spy(Vec<String>);
+        impl ProtocolParser for Spy {
+            fn push_data(
+                &mut self,
+                payload: &str,
+                event: &str,
+                _: &mut dyn FnMut(ModelEvent),
+            ) -> crate::Result<bool> {
+                self.0.push(format!("{event}|{payload}"));
+                Ok(payload == "[DONE]")
+            }
+            fn finish(&mut self, _: &mut dyn FnMut(ModelEvent)) -> crate::Result<()> {
+                Ok(())
+            }
+        }
+        fn feed(chunks: &[&[u8]]) -> (Vec<String>, bool) {
+            let (mut buf, mut frame, mut spy) = (Vec::new(), SseFrame::default(), Spy(Vec::new()));
+            let mut emit = |_: ModelEvent| {};
+            for &chunk in chunks {
+                buf.extend_from_slice(chunk);
+                if push_buffered_lines(&mut spy, &mut buf, &mut frame, &mut emit).unwrap() {
+                    return (spy.0, true);
+                }
+            }
+            assert_eq!(buf.len(), 0);
+            (spy.0, false)
+        }
+        let (cr, stopped) = feed(&[b"data: 1\r\rdata: [DONE]\r\r", b"data: 2\r\r"]);
+        assert!(stopped);
+        assert_eq!(cr, ["|1", "|[DONE]"]);
+        let (mixed, stopped) = feed(&[
+            b": ok\r\n\nevent: e\r",
+            b"\ndata: a\r",
+            b"",
+            b"\ndata: b\r\n\r",
+            b"\ndata:  \n\ndata: c\r\n\r\n",
+        ]);
+        assert!(!stopped);
+        assert_eq!(mixed, ["e|a\nb", "|c"]);
+        let bom = feed(&[
+            b"\xef",
+            b"\xbb\xbfdata: 1\r\r",
+            b"\xef\xbb\xbfdata: 2\n\n",
+            b"data: \xef\xbb\xbf3\n\n",
+        ]);
+        assert_eq!(bom.0, ["|1", "|\u{feff}3"]);
+        assert_eq!(feed(&[b"\xef\xbb\xbf\xef\xbb\xbfdata: x\n\n"]).0.len(), 0);
+        assert_eq!(feed(&[b"\n\xef\xbb\xbfdata: x\n\n"]).0.len(), 0);
     }
 
     /// Whether the test origin leaves the response body open after the payload.
