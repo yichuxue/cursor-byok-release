@@ -283,27 +283,10 @@ pub(crate) async fn search_andi(
             let title = json_str(&item, "title")
                 .or_else(|| json_str(&item, "source"))
                 .unwrap_or_else(|| url.clone());
-            let extracts = item
-                .get("extracts")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|s| !s.is_empty());
-            let text = extracts
-                .or_else(|| json_str(&item, "desc"))
-                .or_else(|| json_str(&item, "snippet"))
-                .or_else(|| json_str(&item, "description"))
-                .unwrap_or_default();
             Some(WebSearchDocument {
                 url,
                 title,
-                text: truncate_chars(&text, 1000).to_owned(),
+                text: parse_andi_text(&item),
             })
         })
         .collect())
@@ -345,27 +328,71 @@ pub(crate) async fn search_exa(
         .filter_map(|item| {
             let url = json_str(&item, "url")?;
             let title = json_str(&item, "title")?;
-            let highlights = item
-                .get("highlights")
-                .and_then(Value::as_array)
-                .map(|arr| {
-                    arr.iter()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join("\n")
-                })
-                .filter(|s| !s.is_empty());
-            let text = highlights
-                .or_else(|| json_str(&item, "summary"))
-                .or_else(|| json_str(&item, "text"))
-                .unwrap_or_default();
             Some(WebSearchDocument {
                 url,
                 title,
-                text: truncate_chars(&text, 1000).to_owned(),
+                text: parse_exa_text(&item),
             })
         })
         .collect())
+}
+
+fn parse_andi_text(item: &Value) -> String {
+    extract_result_text(item, "extracts", &["desc", "snippet", "description"])
+}
+
+fn parse_exa_text(item: &Value) -> String {
+    extract_result_text(item, "highlights", &["summary", "text"])
+}
+
+fn extract_result_text(item: &Value, list_key: &str, fallbacks: &[&str]) -> String {
+    let lines: Vec<&str> = item
+        .get(list_key)
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .collect();
+    let text = if lines.is_empty() {
+        fallbacks
+            .iter()
+            .find_map(|key| json_str(item, key))
+            .unwrap_or_default()
+    } else {
+        lines.join("\n")
+    };
+    truncate_chars(&text, 1000).to_owned()
+}
+
+#[test]
+fn parse_exa_and_andi_text_handles_blanks_fallbacks_and_limit() {
+    let exa_blank = json!({"highlights": ["", " ", "\t\u{3000}"], "summary": " S ", "text": "T"});
+    let exa_typed = json!({"highlights": [null, 1, true, {}], "summary": " ", "text": " T "});
+    let exa_mixed = json!({"highlights": ["", " 第一 ", 42, null, "\t两\n"], "summary": "S"});
+    let exa_none = json!({"highlights": "bad", "summary": " ", "text": ""});
+    assert_eq!(parse_exa_text(&exa_blank), "S");
+    assert_eq!(parse_exa_text(&exa_typed), "T");
+    assert_eq!(parse_exa_text(&exa_mixed), "第一\n两");
+    assert_eq!(parse_exa_text(&exa_none), "");
+
+    let wide = json!({
+        "highlights": ["", " ", format!(" {} ", "汉".repeat(600)), "\t", "字".repeat(500)]
+    });
+    assert_eq!(
+        parse_exa_text(&wide),
+        format!("{}\n{}", "汉".repeat(600), "字".repeat(399))
+    );
+
+    let andi_desc = json!({"extracts": ["", " ", 7], "desc": " D ", "snippet": "S"});
+    let andi_snip = json!({"extracts": [" "], "desc": " ", "snippet": " S ", "description": "X"});
+    let andi_full = json!({"extracts": [], "description": " Desc "});
+    let andi_mixed = json!({"extracts": [" 甲 ", "", null, " 乙 "], "desc": "D"});
+    assert_eq!(parse_andi_text(&andi_desc), "D");
+    assert_eq!(parse_andi_text(&andi_snip), "S");
+    assert_eq!(parse_andi_text(&andi_full), "Desc");
+    assert_eq!(parse_andi_text(&andi_mixed), "甲\n乙");
 }
 
 pub(crate) async fn search_tavily(
