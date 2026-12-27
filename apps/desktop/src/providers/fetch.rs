@@ -1,6 +1,6 @@
 //! Fetches upstream model catalogs from `/models` for custom providers.
 
-use std::{collections::HashSet, time::Duration};
+use std::{borrow::Cow, collections::HashSet, time::Duration};
 
 use serde::Deserialize;
 use serde_json::Value;
@@ -574,9 +574,27 @@ fn parse_magpie_models_payload(bytes: &[u8]) -> Result<MagpieCatalog> {
     Ok(catalog)
 }
 
-fn is_image_endpoint(endpoint: &str) -> bool {
+fn endpoint_path(endpoint: &str) -> Cow<'_, str> {
     let trimmed = endpoint.trim();
-    trimmed.ends_with("/images/generations") || trimmed.ends_with("/images/edits")
+    if let Ok(url) = Url::parse(trimmed)
+        && !url.cannot_be_a_base()
+    {
+        return Cow::Owned(url.path().trim_end_matches('/').to_owned());
+    }
+    let path = trimmed
+        .split_once(['?', '#'])
+        .map_or(trimmed, |(head, _)| head);
+    Cow::Borrowed(path.trim_end_matches('/'))
+}
+
+fn has_path_suffix(path: &str, suffix: &str) -> bool {
+    path.strip_suffix(suffix)
+        .is_some_and(|prefix| prefix.is_empty() || prefix.ends_with('/'))
+}
+
+fn is_image_endpoint(endpoint: &str) -> bool {
+    let path = endpoint_path(endpoint);
+    has_path_suffix(&path, "images/generations") || has_path_suffix(&path, "images/edits")
 }
 
 fn is_only_image_modalities(modalities: &[String]) -> bool {
@@ -849,16 +867,16 @@ fn price_from(pricing: Option<&RawPricing>) -> Option<ModelPrice> {
 }
 
 fn endpoint_protocol(endpoint: &str) -> Option<ProtocolKind> {
-    let endpoint = endpoint.trim();
-    if endpoint.ends_with(":streamGenerateContent") || endpoint.ends_with(":generateContent") {
+    let path = endpoint_path(endpoint);
+    if path.ends_with(":streamGenerateContent") || path.ends_with(":generateContent") {
         Some(ProtocolKind::Gemini)
-    } else if endpoint.ends_with("/messages") {
+    } else if has_path_suffix(&path, "messages") {
         Some(ProtocolKind::Anthropic)
-    } else if endpoint.ends_with("/responses") {
+    } else if has_path_suffix(&path, "responses") {
         Some(ProtocolKind::OpenAiResponses)
-    } else if endpoint.ends_with("/chat/completions") {
+    } else if has_path_suffix(&path, "chat/completions") {
         Some(ProtocolKind::OpenAiChat)
-    } else if endpoint.ends_with("/systemone") || endpoint.ends_with("/decisions") {
+    } else if has_path_suffix(&path, "systemone") || has_path_suffix(&path, "decisions") {
         Some(ProtocolKind::SystemOne)
     } else {
         None
@@ -1006,6 +1024,51 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(err, Error::HttpStatus { status: 401, .. }));
+    }
+
+    #[test]
+    fn matches_endpoint_protocol_and_image_routes_by_path_suffix() {
+        use ProtocolKind as P;
+        for (endpoint, expected) in [
+            ("/messages", Some(P::Anthropic)),
+            ("https://a.test/v1/messages/?v=1#top", Some(P::Anthropic)),
+            ("https://g.test/m:generateContent/?a=1", Some(P::Gemini)),
+            ("gemini:streamGenerateContent?alt=sse", Some(P::Gemini)),
+            ("https://o.test/responses/?v=1#a", Some(P::OpenAiResponses)),
+            ("chat/completions?v=1", Some(P::OpenAiChat)),
+            ("decisions/", Some(P::SystemOne)),
+            ("/v1/my-messages", None),
+            ("/v1/my-chat/completions", None),
+            ("/v1/messages/count_tokens", None),
+            ("https://a.test/v1/models?next=/v1/responses", None),
+            ("/v1/models#:generateContent", None),
+            ("https://messages", None),
+        ] {
+            assert_eq!(endpoint_protocol(endpoint), expected, "{endpoint}");
+        }
+        for (endpoint, expected) in [
+            ("/v1/images/generations/", true),
+            ("https://o.test/v1/images/edits?v=2#frag", true),
+            ("images/generations?v=1", true),
+            ("/v1/my-images/generations", false),
+            ("/v1/images/edits/status", false),
+            ("/v1/models?next=/v1/images/generations", false),
+            ("https://images/generations", false),
+        ] {
+            assert_eq!(is_image_endpoint(endpoint), expected, "{endpoint}");
+        }
+        let catalog = parse_magpie_models_payload(br#"{"data":[
+            {"id":"img","native_endpoints":["https://o.test/v1/images/generations?v=1"]},
+            {"id":"chat","native_endpoints":["https://o.test/v1/chat/completions?next=/v1/images/generations"]},
+            {"id":"mixed","native_endpoints":["https://o.test/v1/chat/completions?v=1","v1/responses/#top"]},
+            {"id":"trap","native_endpoints":["/v1/models?next=/v1/images/generations"]}
+        ]}"#).unwrap();
+        assert_eq!(catalog.image_models.len(), 1);
+        assert_eq!(catalog.image_models[0].id, "img");
+        assert_eq!(catalog.models.len(), 3);
+        assert_eq!(catalog.models[0].protocol, Some(P::OpenAiChat));
+        assert_eq!(catalog.models[1].protocol, None);
+        assert_eq!(catalog.models[2].protocol, None);
     }
 
     #[test]
