@@ -849,4 +849,90 @@ mod tests {
             jina_secret
         );
     }
+
+    #[test]
+    fn normalizes_keyless_config_and_clamps_max_results() {
+        for (raw, want) in [(0, 1), (1, 1), (10, 10), (25, 25), (26, 25), (u32::MAX, 25)] {
+            assert_eq!(clamp_max_results(raw), want);
+            let mut cfg = WebToolsConfig::default();
+            cfg.search.max_results = raw;
+            assert_eq!(normalize_config(cfg).search.max_results, want);
+        }
+
+        let raw: WebToolsConfig = serde_json::from_str(concat!(
+            r#"{"search":{"maxResults":0,"providers":["#,
+            r#"{"kind":"tavily","enabled":true,"apiKey":"   ","baseUrl":" \t ","reasoningEffort":"low","grokProtocol":"responses","grokXSearch":true},"#,
+            r#"{"kind":"grok","enabled":true,"baseUrl":" https://grok.example/v1 ","modelId":"   ","grokXSearch":true},"#,
+            r#"{"kind":"byok-model","enabled":true,"modelId":" custom:p1/m1 ","reasoningEffort":" HIGH ","grokProtocol":"chat-completions","grokXSearch":true},"#,
+            r#"{"kind":"grok","enabled":false,"grokProtocol":"chat-completions"}]},"#,
+            r#""fetch":{"andiApiKey":"  ","andiBaseUrl":" https://andi.example ","jinaApiKey":"\t","firecrawlApiKey":" \n","firecrawlBaseUrl":"   "}}"#,
+        ))
+        .unwrap();
+        let cfg = normalize_config(raw);
+        let p = &cfg.search.providers;
+        let kinds: Vec<_> = p.iter().map(|e| e.kind).collect();
+        assert_eq!(kinds, SearchProviderKind::ALL);
+        assert_eq!(cfg.search.max_results, MIN_MAX_RESULTS);
+        assert_eq!(p[0].model_id.as_deref(), Some("custom:p1/m1"));
+        assert_eq!(p[0].reasoning_effort.as_deref(), Some("high"));
+        assert!(p[0].grok_protocol.is_none() && !p[0].grok_x_search);
+        assert!(p[1].enabled);
+        assert!(p[3].enabled && p[3].grok_x_search && p[3].model_id.is_none());
+        assert_eq!(p[3].base_url.as_deref(), Some("https://grok.example/v1"));
+        assert_eq!(p[3].grok_protocol, Some(GrokSearchProtocol::Responses));
+        assert!(p[5].api_key.is_empty() && p[5].base_url.is_none() && !p[5].grok_x_search);
+        assert!(p[5].reasoning_effort.is_none() && p[5].grok_protocol.is_none());
+        let fetch = &cfg.fetch;
+        assert_eq!(fetch.andi_base_url.as_deref(), Some("https://andi.example"));
+        assert_eq!(fetch.firecrawl_base_url, None);
+        let v = view_from_config(&cfg);
+        let any_key = v
+            .search_providers
+            .iter()
+            .any(|e| e.has_api_key || !e.masked_api_key.is_empty());
+        assert!(!any_key);
+        assert!(!v.fetch_andi_has_key && !v.fetch_jina_has_key && !v.fetch_firecrawl_has_key);
+        assert!(v.fetch_andi_masked_key.is_empty() && v.fetch_jina_masked_key.is_empty());
+        assert_eq!(v.fetch_firecrawl_masked_key, "");
+    }
+
+    #[test]
+    fn disabled_and_unconfigured_providers_follow_runnability_rules() {
+        use SearchProviderKind as K;
+
+        let empty: WebToolsConfig = serde_json::from_str(r#"{"search":{"providers":[]}}"#).unwrap();
+        let defaults = normalize_config(empty);
+        assert_eq!(defaults.search.max_results, DEFAULT_MAX_RESULTS);
+        let dp = &defaults.search.providers;
+        let run: Vec<_> = dp
+            .iter()
+            .filter(|e| e.is_runnable())
+            .map(|e| e.kind)
+            .collect();
+        assert_eq!(run, [K::Duckduckgo]);
+
+        for kind in K::ALL {
+            let mut p = SearchProviderConfig::default_for(kind);
+            p.enabled = false;
+            p.base_url = Some("https://proxy.example/v1".into());
+            assert!(!p.is_runnable(), "{kind:?} disabled must not run");
+
+            p.enabled = true;
+            p.api_key = "   ".into();
+            p.base_url = None;
+            let keyless_ok = matches!(kind, K::ByokModel | K::Duckduckgo | K::Jina);
+            assert_eq!(p.is_runnable(), keyless_ok, "{kind:?} without key");
+            p.base_url = Some("https://proxy.example/v1".into());
+            assert_eq!(
+                p.is_runnable(),
+                keyless_ok || kind == K::Grok,
+                "{kind:?} +base"
+            );
+        }
+
+        let raw = r#"{"search":{"providers":[{"kind":"grok","enabled":true,"baseUrl":"   "},{"kind":"byok-model","reasoningEffort":"unsupported"}]}}"#;
+        let cfg = normalize_config(serde_json::from_str(raw).unwrap());
+        assert!(!cfg.search.providers[3].is_runnable());
+        assert_eq!(cfg.search.providers[0].reasoning_effort, None);
+    }
 }
