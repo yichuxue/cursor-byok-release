@@ -221,4 +221,74 @@ mod tests {
         assert!(decode_frames(&[0x00, 0x00]).is_err());
         assert!(decode_frames(&[0x00, 0x00, 0x00, 0x00, 0x05, 0x01]).is_err());
     }
+
+    fn assert_rewrite(body: &[u8], seen: &[u8], next: &[u8], expected: &[u8]) {
+        let actual = rewrite_unary(body, "unary", |payload| {
+            assert_eq!(payload, seen);
+            Ok(next.to_vec())
+        })
+        .unwrap();
+        assert_eq!(actual.as_ref(), expected);
+    }
+
+    #[test]
+    fn rewrite_unary_handles_bare_resized_and_zero_length_frames() {
+        // Bare protobuf: both < 5 bytes and >= 5 bytes with mismatched length / non-zero tag.
+        assert_rewrite(&[8, 1], &[8, 1], &[8, 2, 16], &[8, 2, 16]);
+        let bare = [0x0a, 4, b't', b'e', b's', b't'];
+        let bare_out = [0x0a, 2, b'o', b'k'];
+        assert_rewrite(&bare, &bare, &bare_out, &bare_out);
+
+        // Enveloped frames update the 4-byte BE length prefix when payloads grow or shrink.
+        assert_rewrite(
+            &[0, 0, 0, 0, 1, 8],
+            &[8],
+            &[8, 1, 2],
+            &[0, 0, 0, 0, 3, 8, 1, 2],
+        );
+        assert_rewrite(
+            &[0, 0, 0, 0, 3, 1, 2, 3],
+            &[1, 2, 3],
+            &[9],
+            &[0, 0, 0, 0, 1, 9],
+        );
+
+        // Zero-length Connect frames stay enveloped whether expanded or kept empty.
+        let zero = [0, 0, 0, 0, 0];
+        assert_rewrite(&zero, &[], &[8, 42], &[0, 0, 0, 0, 2, 8, 42]);
+        assert_rewrite(&zero, &[], &[], &zero);
+    }
+
+    #[test]
+    fn rewrite_unary_rejects_nonzero_flags_and_propagates_callback_errors() {
+        for flags in [COMPRESSED_FLAG, END_STREAM_FLAG, 0x04] {
+            let frame = [flags, 0, 0, 0, 2, 0xaa, 0xbb];
+            let mut called = false;
+            let frame_err = rewrite_unary(&frame, "GetModels", |_| {
+                called = true;
+                Ok(Vec::new())
+            })
+            .unwrap_err();
+            assert!(!called, "rewrite callback must not run for flags={flags}");
+            assert!(
+                matches!(frame_err, Error::Protocol(_)),
+                "expected Error::Protocol for flags={flags}, got {frame_err:?}"
+            );
+            assert_eq!(
+                frame_err.to_string(),
+                format!("cannot patch compressed or terminal GetModels frame: flags={flags}")
+            );
+        }
+
+        let callback_err = rewrite_unary(&[0, 0, 0, 0, 1, 8], "unary", |payload| {
+            assert_eq!(payload, &[8]);
+            Err(Error::Config("bad field".into()))
+        })
+        .unwrap_err();
+        assert!(
+            matches!(callback_err, Error::Config(_)),
+            "expected Error::Config to propagate, got {callback_err:?}"
+        );
+        assert_eq!(callback_err.to_string(), "bad field");
+    }
 }
