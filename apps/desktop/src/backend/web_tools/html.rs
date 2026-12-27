@@ -34,8 +34,10 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Parse
             continue;
         };
         let next_pos = anchor_start + after_anchor;
-        let lookahead_end = floor_char_boundary(html, (next_pos + 1600).min(html.len()));
-        let chunk = extract_snippet(&html[next_pos..lookahead_end]);
+        let window_end = floor_char_boundary(html, next_pos.saturating_add(1600).min(html.len()));
+        let snippet_end = find_anchor_with_class(&html[next_pos..window_end], "result__a")
+            .map_or(window_end, |offset| next_pos + offset);
+        let chunk = extract_snippet(&html[next_pos..snippet_end]);
         let url = decode_duckduckgo_href(&decode_html_entities(&href));
         let title = collapse_whitespace(&strip_tags(&title_raw));
 
@@ -49,6 +51,65 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Parse
         extract_fallback_anchors(html, max_results, &mut refs);
     }
     refs
+}
+
+#[cfg(test)]
+mod duckduckgo_snippet_scope_tests {
+    use super::parse_duckduckgo_html;
+
+    #[test]
+    fn adjacent_result_does_not_borrow_next_snippet() {
+        let html = concat!(
+            r#"<div class="result">"#,
+            r#"<a class="result__a" href="https://first.example/doc">First</a>"#,
+            "</div>",
+            r#"<div class="result">"#,
+            r#"<a class="result__a" href="https://second.example/doc">Second</a>"#,
+            r#"<a class="result__snippet">Second snippet only.</a>"#,
+            "</div>",
+        );
+
+        let pair = parse_duckduckgo_html(html, 2);
+        assert_eq!(pair.len(), 2);
+        assert_eq!(pair[0].title, "First");
+        assert_eq!(pair[0].url, "https://first.example/doc");
+        assert_eq!(pair[0].chunk, "");
+        assert_eq!(pair[1].title, "Second");
+        assert_eq!(pair[1].url, "https://second.example/doc");
+        assert_eq!(pair[1].chunk, "Second snippet only.");
+
+        let single = parse_duckduckgo_html(html, 1);
+        assert_eq!(single.len(), 1);
+        assert_eq!(single[0].title, "First");
+        assert_eq!(single[0].url, "https://first.example/doc");
+        assert_eq!(single[0].chunk, "");
+    }
+
+    #[test]
+    fn lookahead_preserves_cap_unicode_boundary_empty_and_normal_snippets() {
+        assert_eq!(parse_duckduckgo_html("", 5).len(), 0);
+
+        let pad = "中".repeat(534);
+        let beyond_cap = format!(
+            r#"<div class="result"><a class="result__a" href="https://cap.example/">Cap</a>{pad}<a class="result__snippet">Too far</a></div>"#
+        );
+        let capped = parse_duckduckgo_html(&beyond_cap, 2);
+        assert_eq!(capped.len(), 1);
+        assert_eq!(capped[0].title, "Cap");
+        assert_eq!(capped[0].chunk, "");
+
+        let with_snippets = concat!(
+            r#"<div class="result"><a class="result__a" href="https://one.example/">One</a>"#,
+            r#"<a class="result__url" href="https://one.example/">one.example</a>"#,
+            r#"<a class="result__snippet">Own snippet.</a></div>"#,
+            r#"<div class="result"><a class="result__a" href="https://two.example/">Two</a>"#,
+            r#"<a class="result__snippet">Next snippet.</a></div>"#,
+        );
+        let parsed = parse_duckduckgo_html(with_snippets, 2);
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].chunk, "Own snippet.");
+        assert_eq!(parsed[1].chunk, "Next snippet.");
+    }
 }
 
 /// Decodes common named and numeric HTML entities.
