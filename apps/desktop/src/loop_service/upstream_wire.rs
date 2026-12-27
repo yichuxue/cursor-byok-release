@@ -23,6 +23,7 @@ const WIRE_VARINT: u8 = 0;
 const WIRE_64: u8 = 1;
 pub(crate) const WIRE_LEN: u8 = 2;
 const WIRE_32: u8 = 5;
+const MAX_FIELD_NUMBER: u32 = (1 << 29) - 1;
 
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct WireField<'a> {
@@ -38,14 +39,14 @@ pub(crate) fn decode_varint(buf: &[u8], mut pos: usize) -> Result<(u64, usize)> 
     while pos < buf.len() {
         let byte = buf[pos];
         pos += 1;
+        if shift == 63 && byte > 1 {
+            return Err(Error::Protocol("protobuf varint overflow".into()));
+        }
         value |= u64::from(byte & 0x7f) << shift;
         if byte & 0x80 == 0 {
             return Ok((value, pos));
         }
         shift += 7;
-        if shift >= 64 {
-            return Err(Error::Protocol("protobuf varint overflow".into()));
-        }
     }
     Err(Error::Protocol("truncated protobuf varint".into()))
 }
@@ -66,7 +67,9 @@ pub(crate) fn encode_varint(mut value: u64) -> Vec<u8> {
 
 fn field_number_and_wire(tag: u64) -> Result<(u32, u8)> {
     let number = u32::try_from(tag >> 3)
-        .map_err(|_| Error::Protocol("protobuf field number overflow".into()))?;
+        .ok()
+        .filter(|num| (1..=MAX_FIELD_NUMBER).contains(num))
+        .ok_or_else(|| Error::Protocol("protobuf field number out of range".into()))?;
     let wire_type = u8::try_from(tag & 7).expect("3-bit mask fits in u8");
     Ok((number, wire_type))
 }
@@ -760,5 +763,70 @@ mod tests {
         let sniffed = sniff_client_run_start(&payload).expect("run start");
         assert_eq!(sniffed.model_id, "custom:p/gpt-5");
         assert_eq!(sniffed.conversation_id.as_deref(), Some("conv-run-start"));
+    }
+
+    #[test]
+    fn decode_varint_bounds_and_offsets() {
+        let max = encode_varint(u64::MAX);
+        assert_eq!(decode_varint(&max, 0).unwrap(), (u64::MAX, 10));
+        let mut padded = vec![0xaa_u8, 0xbb];
+        padded.extend_from_slice(&max);
+        padded.push(0xcc);
+        assert_eq!(decode_varint(&padded, 2).unwrap(), (u64::MAX, 12));
+
+        let mut over = [0xff_u8; 11];
+        over[0] = 0xaa;
+        for tail in [0x02_u8, 0x7f, 0x80] {
+            over[10] = tail;
+            assert!(decode_varint(&over[1..], 0).is_err());
+            assert!(decode_varint(&over, 1).is_err());
+        }
+        let truncated: [(&[u8], usize); 3] = [(&[], 0), (&[0xaa, 0x80], 1), (&[0xff; 9], 0)];
+        for (buf, off) in truncated {
+            assert!(decode_varint(buf, off).is_err());
+        }
+    }
+
+    #[test]
+    fn scan_fields_bounds_and_unknown_raw_bytes() {
+        assert_eq!(scan_fields(&[]).unwrap().len(), 0);
+        let max_tag = (u64::from(MAX_FIELD_NUMBER) << 3) | u64::from(WIRE_LEN);
+        assert_eq!(
+            field_number_and_wire(max_tag).unwrap(),
+            (MAX_FIELD_NUMBER, WIRE_LEN)
+        );
+        let over_num = u64::from(MAX_FIELD_NUMBER) + 1;
+        for tag in [
+            0,
+            u64::from(WIRE_LEN),
+            over_num << 3,
+            u64::from(u32::MAX) << 3,
+            u64::MAX,
+        ] {
+            assert!(field_number_and_wire(tag).is_err());
+        }
+
+        let max_varint = encode_varint_field(MAX_FIELD_NUMBER, u64::MAX);
+        let raw_len = encode_length_delimited_field(42, b"keep-raw");
+        let mut raw_fixed = encode_varint((100_u64 << 3) | u64::from(WIRE_32));
+        raw_fixed.extend_from_slice(&[1, 2, 3, 4]);
+        let parts: [&[u8]; 3] = [&max_varint, &raw_len, &raw_fixed];
+        let encoded = parts.concat();
+        let fields = scan_fields(&encoded).unwrap();
+        assert_eq!(fields.len(), 3);
+        assert_eq!(fields[0].number, MAX_FIELD_NUMBER);
+        assert_eq!(decode_varint(fields[0].value, 0).unwrap().0, u64::MAX);
+        assert_eq!([fields[0].raw, fields[1].raw, fields[2].raw], parts);
+        assert_eq!(fields[1].value, b"keep-raw");
+        assert_eq!(fields[2].value, [1_u8, 2, 3, 4].as_slice());
+
+        let huge_field = encode_varint_field(MAX_FIELD_NUMBER + 1, 1);
+        let mut overflow_val = [0xff_u8; 11];
+        overflow_val[0] = 0x08;
+        overflow_val[10] = 0x02;
+        let bad_wires: [&[u8]; 4] = [&[0, 1], &huge_field, &overflow_val, &[0x12, 4, 1, 2]];
+        for bad in bad_wires {
+            assert!(scan_fields(bad).is_err());
+        }
     }
 }
