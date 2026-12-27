@@ -955,6 +955,80 @@ mod tests {
     }
 
     #[test]
+    fn in_memory_interleaved_refreshes_and_forget_token_isolate_accounts() {
+        const ALPHA_JSON: &[u8] = br#"{"models":[{"name":"alpha-json"}]}"#;
+        const BETA_JSON: &[u8] = br#"{"models":[{"name":"beta-json"}]}"#;
+        let slug = |name: &str| OfficialSlug {
+            slug: name.into(),
+            advertised: true,
+            valid: true,
+            blocked: false,
+            legacy_aliases: Vec::new(),
+        };
+
+        let catalog = OfficialCatalog::with_cache_path(None);
+        let (alpha, beta) = ([11_u8; 32], [22_u8; 32]);
+        let alpha_avail = sample_view().encode_to_vec();
+        let mut beta_view = sample_view();
+        beta_view.model_names = vec!["beta".into()];
+        let beta_avail = beta_view.encode_to_vec();
+        let alpha_usable = UsableModelsView {
+            models: vec![UsableModelView {
+                model_id: "alpha-u".into(),
+            }],
+        }
+        .encode_to_vec();
+
+        catalog.remember_available_models_payload(alpha, &alpha_avail);
+        catalog.remember_available_models_json(alpha, Bytes::from_static(ALPHA_JSON));
+        catalog.remember_usable_models_payload(alpha, &alpha_usable);
+        catalog.remember_available_models(alpha, vec![slug("alpha-avail")]);
+        catalog.remember_run_ready(alpha, vec![slug("alpha-ready")]);
+
+        // Beta refreshes available out of order; alpha keeps usable and its slug bucket.
+        catalog.remember_available_models_payload(beta, &beta_avail);
+        catalog.remember_available_models_json(beta, Bytes::from_static(BETA_JSON));
+        catalog.remember_available_models(beta, vec![slug("beta-avail")]);
+        catalog.remember_run_ready(beta, vec![slug("beta-ready")]);
+        assert!(catalog.cached_available_models_payload(alpha).is_none());
+        assert!(catalog.cached_available_models_json(alpha).is_none());
+        assert_eq!(
+            catalog.cached_usable_models_payload(alpha).as_deref(),
+            Some(alpha_usable.as_slice())
+        );
+        assert!(catalog.cached_usable_models_payload(beta).is_none());
+        assert!(catalog.is_official_slug(alpha, "alpha-avail"));
+        assert!(!catalog.is_official_slug(alpha, "beta-avail"));
+        assert!(catalog.is_official_slug(beta, "beta-avail"));
+        assert!(!catalog.is_official_slug(beta, "alpha-avail"));
+
+        // Forgetting alpha clears alpha's scope and usable cache without evicting beta.
+        catalog.forget_token(alpha);
+        assert!(catalog.cached_usable_models_payload(alpha).is_none());
+        assert!(!catalog.has_fresh_available(alpha));
+        catalog.seed_from_persisted_catalog(alpha, &HashSet::new());
+        assert_eq!(catalog.get(alpha).len(), 0);
+        assert_eq!(catalog.slug_set(alpha).len(), 0);
+        assert_eq!(
+            catalog.cached_available_models_payload(beta).as_deref(),
+            Some(beta_avail.as_slice())
+        );
+        assert_eq!(
+            catalog.cached_available_models_json(beta).as_deref(),
+            Some(BETA_JSON)
+        );
+        assert!(catalog.is_official_slug(beta, "beta-avail"));
+        assert!(catalog.is_official_slug(beta, "beta-ready"));
+
+        // Forgetting beta invalidates beta's cached JSON, payload, and visibility scope.
+        catalog.forget_token(beta);
+        assert!(catalog.cached_available_models_json(beta).is_none());
+        assert!(catalog.cached_available_models_payload(beta).is_none());
+        assert!(!catalog.has_fresh_available(beta));
+        assert_eq!(catalog.get(beta).len(), 0);
+    }
+
+    #[test]
     fn token_key_ignores_volatile_cloudflare_cookies() {
         let mut h1 = HeaderMap::new();
         h1.insert(
