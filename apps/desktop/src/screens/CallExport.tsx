@@ -16,17 +16,31 @@ export function createCallExport(gateway: Pick<DesktopGateway, "exportCalls" | "
 
 export type CallExportState = ReturnType<typeof createCallExport>;
 
-function truncationAdvice(reasons: string[]) {
-  const messages = new Set<string>();
+type TruncationReasonKey =
+  | "log.exportReasonRecord"
+  | "log.exportReasonBytes"
+  | "log.exportReasonCalls"
+  | "log.exportReasonAttempts"
+  | "log.exportReasonUnknown";
+
+export function truncationReasonKeys(reasons: readonly string[]): TruncationReasonKey[] {
+  const keys = new Set<TruncationReasonKey>();
+  let hasUnknown = false;
   for (const reason of reasons) {
     switch (reason) {
-      case "record_bytes": messages.add(t("log.exportReasonRecord")); break;
-      case "bytes": messages.add(t("log.exportReasonBytes")); break;
-      case "calls": messages.add(t("log.exportReasonCalls")); break;
-      case "attempts_per_call": messages.add(t("log.exportReasonAttempts")); break;
+      case "record_bytes": keys.add("log.exportReasonRecord"); break;
+      case "bytes": keys.add("log.exportReasonBytes"); break;
+      case "calls": keys.add("log.exportReasonCalls"); break;
+      case "attempts_per_call": keys.add("log.exportReasonAttempts"); break;
+      default: hasUnknown = true; break;
     }
   }
-  return messages.size ? [...messages].join("\n") : t("log.exportReasonUnknown");
+  if (hasUnknown || keys.size === 0) keys.add("log.exportReasonUnknown");
+  return [...keys];
+}
+
+function truncationAdvice(reasons: readonly string[]) {
+  return truncationReasonKeys(reasons).map(key => t(key)).join("\n");
 }
 
 export function CallExportButton(props: { state: CallExportState; query: () => CallQuery; disabled: boolean }) {
