@@ -1,36 +1,50 @@
 // 介绍页的少量交互：内容滚进视口时浮现、导航滚过后加底边、在下载区标出当前系统。
-// 没有 JS 时页面内容全部可见，只是没有这些增强。
+// 没有 JS 或主脚本未加载时页面内容全部可见，只是没有这些增强。
 
-// 滚动显现。开启"减少动态效果"时直接显示。
+// 滚动显现：仅在观察器成功启动后开启 .js 动效，开启"减少动态效果"或不支持观察器时直接显示。
 const reveals = document.querySelectorAll(".reveal");
-const reduceMotion = window.matchMedia("(prefers-reduced-motion: reduce)");
+const reduceMotion = window.matchMedia?.("(prefers-reduced-motion: reduce)")?.matches ?? false;
+const Observer = window.IntersectionObserver;
 
-if (reduceMotion.matches || !("IntersectionObserver" in window)) {
+if (reduceMotion || typeof Observer !== "function") {
   reveals.forEach((element) => element.classList.add("is-in"));
 } else {
-  const observer = new IntersectionObserver(
-    (entries) => {
-      for (const entry of entries) {
-        if (!entry.isIntersecting) continue;
-        entry.target.classList.add("is-in");
-        observer.unobserve(entry.target);
-      }
-    },
-    { rootMargin: "0px 0px -8% 0px" },
-  );
-  reveals.forEach((element) => observer.observe(element));
+  let observer;
+  try {
+    observer = new Observer(
+      (entries) => {
+        for (const entry of entries) {
+          if (!entry.isIntersecting) continue;
+          entry.target.classList.add("is-in");
+          observer.unobserve(entry.target);
+        }
+      },
+      { rootMargin: "0px 0px -8% 0px" },
+    );
+    reveals.forEach((element) => observer.observe(element));
+    document.documentElement.classList.add("js");
+  } catch {
+    observer?.disconnect?.();
+    reveals.forEach((element) => element.classList.add("is-in"));
+  }
 }
 
 // 页面滚过顶部后，给吸顶导航加一条底边。
 const header = document.querySelector(".site-header");
-if (header && "IntersectionObserver" in window) {
-  const sentinel = document.createElement("div");
-  sentinel.setAttribute("aria-hidden", "true");
-  sentinel.style.cssText = "position:absolute;top:0;height:1px;width:1px;";
-  document.body.prepend(sentinel);
-  new IntersectionObserver(([entry]) => header.classList.toggle("is-scrolled", !entry.isIntersecting)).observe(
-    sentinel,
-  );
+if (header && typeof Observer === "function") {
+  let sentinel;
+  try {
+    const headerObserver = new Observer(([entry]) =>
+      header.classList.toggle("is-scrolled", !entry.isIntersecting),
+    );
+    sentinel = document.createElement("div");
+    sentinel.setAttribute("aria-hidden", "true");
+    sentinel.style.cssText = "position:absolute;top:0;height:1px;width:1px;";
+    document.body.prepend(sentinel);
+    headerObserver.observe(sentinel);
+  } catch {
+    sentinel?.remove?.();
+  }
 }
 
 // 在下载区标出访客当前的系统；认不出来就都不标。
