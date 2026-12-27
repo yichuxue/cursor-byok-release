@@ -1130,6 +1130,95 @@ mod tests {
         assert!(store.llm_call("detailed").await.unwrap().is_none());
     }
 
+    async fn seed_detailed_call(store: &CallStore, call_id: &str, chunks: &[BufferedLlmChunk]) {
+        let mode = PayloadStorage::Detailed;
+        store
+            .start_llm_call(&sample(call_id, "model", mode))
+            .await
+            .unwrap();
+        let headers = serde_json::json!({"content-type": "application/json"});
+        let body = serde_json::json!({"call": call_id});
+        store
+            .record_llm_request(call_id, &headers, &body, mode)
+            .await
+            .unwrap();
+        store
+            .record_llm_chunks(call_id, chunks, mode, now_ms())
+            .await
+            .unwrap();
+    }
+
+    #[tokio::test]
+    async fn clear_all_removes_summaries_and_details_is_idempotent_and_allows_new_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        let mode = PayloadStorage::Detailed;
+        store.set_detailed_logging(mode).await.unwrap();
+
+        let alpha_chunks = [
+            BufferedLlmChunk::new(0, 1, b"a0"),
+            BufferedLlmChunk::new(1, 2, b"a1"),
+        ];
+        seed_detailed_call(&store, "alpha", &alpha_chunks).await;
+        store
+            .finish_llm_call("alpha", CallOutcome::completed("stop").with_elapsed(10))
+            .await
+            .unwrap();
+        seed_detailed_call(&store, "beta", &[BufferedLlmChunk::new(0, 1, b"b0")]).await;
+        assert_eq!(
+            store.storage().await.unwrap(),
+            CallStorage {
+                call_count: 2,
+                request_count: 2,
+                chunk_count: 3,
+            }
+        );
+
+        let cleared = store.clear_all().await.unwrap();
+        assert_eq!(cleared.calls.len(), 0);
+        assert_eq!(cleared.storage, CallStorage::default());
+        assert!(cleared.detailed);
+        assert!(!cleared.degraded);
+        assert_eq!(store.llm_calls(DEFAULT_LIST_LIMIT).await.unwrap().len(), 0);
+        assert_eq!(store.storage().await.unwrap(), CallStorage::default());
+        for call_id in ["alpha", "beta"] {
+            assert!(store.llm_call(call_id).await.unwrap().is_none());
+            assert!(store.llm_call_request(call_id).await.unwrap().is_none());
+            assert_eq!(store.llm_call_chunks(call_id).await.unwrap().len(), 0);
+        }
+
+        // Late writes for a call that was running when cleared leave no orphan payloads.
+        let late = [BufferedLlmChunk::new(1, 5, b"late")];
+        store
+            .record_llm_chunks("beta", &late, mode, now_ms())
+            .await
+            .unwrap();
+        assert_eq!(store.storage().await.unwrap(), CallStorage::default());
+
+        let repeated = store.clear_all().await.unwrap();
+        assert_eq!(repeated, cleared);
+
+        seed_detailed_call(&store, "gamma", &[BufferedLlmChunk::new(0, 3, b"g0")]).await;
+        let after = store.snapshot(DEFAULT_LIST_LIMIT).await;
+        assert_eq!(after.calls.len(), 1);
+        assert_eq!(after.calls[0].call_id, "gamma");
+        assert_eq!(
+            after.storage,
+            CallStorage {
+                call_count: 1,
+                request_count: 1,
+                chunk_count: 1,
+            }
+        );
+        assert!(after.detailed);
+        assert!(!after.degraded);
+        let request = store.llm_call_request("gamma").await.unwrap().unwrap();
+        assert_eq!(request.body["call"], "gamma");
+        let stored_chunks = store.llm_call_chunks("gamma").await.unwrap();
+        assert_eq!(stored_chunks.len(), 1);
+        assert_eq!(stored_chunks[0].data, "g0");
+    }
+
     #[tokio::test]
     async fn timing_and_finish_are_first_wins_and_running_only() {
         let directory = tempfile::tempdir().unwrap();
