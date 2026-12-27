@@ -372,4 +372,65 @@ mod tests {
         );
         assert_eq!(ImageGenSettings::at(dst_path).config().api_key, secret);
     }
+
+    #[test]
+    fn failed_persist_keeps_in_memory_state_and_allows_retry_after_recovery() {
+        let dir = tempfile::tempdir().unwrap();
+        let parent = dir.path().join("settings-dir");
+        let file_path = parent.join("image-gen.json");
+        let settings = ImageGenSettings::at(file_path.clone());
+
+        let baseline_config = settings.config();
+        let baseline_state = settings.snapshot();
+        // A blocking file fails reliably for privileged users too, unlike a read-only directory.
+        fs::write(&parent, b"blocked").unwrap();
+
+        let retry_patch = ImageGenPatch {
+            mode: ImageGenMode::Local,
+            protocol: ImageGenProtocol::Gemini,
+            credential_source: ImageGenCredentialSource::Custom,
+            provider_id: None,
+            model: Some("test-model-updated".to_owned()),
+            base_url: Some("https://test.invalid/v1".to_owned()),
+            api_key: Some(String::new()),
+        };
+        assert!(
+            settings.update(&retry_patch).is_err(),
+            "update must fail when parent path is a regular file"
+        );
+        assert_eq!(settings.config(), baseline_config);
+        assert_eq!(settings.snapshot(), baseline_state);
+
+        let replacement = ImageGenConfig {
+            model: Some("test-model-replaced".to_owned()),
+            ..ImageGenConfig::default()
+        };
+        assert!(
+            settings
+                .replace_config(replacement.clone(), SecretRestoreMode::Overwrite)
+                .is_err(),
+            "replace_config must fail when parent path is a regular file"
+        );
+        assert_eq!(settings.config(), baseline_config);
+        assert_eq!(settings.snapshot(), baseline_state);
+
+        fs::remove_file(&parent).unwrap();
+
+        let updated_state = settings.update(&retry_patch).unwrap();
+        assert_eq!(updated_state.protocol, ImageGenProtocol::Gemini);
+        assert_eq!(updated_state.model.as_deref(), Some("test-model-updated"));
+        assert_eq!(settings.snapshot(), updated_state);
+        assert_eq!(
+            ImageGenSettings::at(file_path.clone()).config(),
+            settings.config()
+        );
+
+        let replaced_state = settings
+            .replace_config(replacement.clone(), SecretRestoreMode::Overwrite)
+            .unwrap();
+        assert!(!replaced_state.has_api_key);
+        assert_eq!(settings.config(), replacement);
+        assert_eq!(settings.snapshot(), replaced_state);
+        assert_eq!(ImageGenSettings::at(file_path).config(), replacement);
+    }
 }
