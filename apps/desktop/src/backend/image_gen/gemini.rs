@@ -253,24 +253,7 @@ fn parse_success_response(bytes: &[u8]) -> std::result::Result<GeneratedImage, I
             {
                 text_notes.push(text.to_owned());
             }
-            if let Some(inline) = part.get("inlineData").or_else(|| part.get("inline_data"))
-                && let Some(raw_data) = inline
-                    .get("data")
-                    .and_then(Value::as_str)
-                    .map(str::trim)
-                    .filter(|text| !text.is_empty())
-            {
-                let (uri_mime, payload) = strip_data_uri(raw_data);
-                let declared_mime = inline
-                    .get("mimeType")
-                    .or_else(|| inline.get("mime_type"))
-                    .and_then(Value::as_str)
-                    .and_then(normalize_mime_type);
-                let mime_type = uri_mime
-                    .and_then(normalize_mime_type)
-                    .or(declared_mime)
-                    .unwrap_or_else(|| mime_from_base64_prefix(payload))
-                    .to_owned();
+            if let Some((payload, mime_type)) = extract_inline_image(part) {
                 let summary = json!({
                     "source": "gemini_inline_data",
                     "mimeType": mime_type,
@@ -279,7 +262,7 @@ fn parse_success_response(bytes: &[u8]) -> std::result::Result<GeneratedImage, I
                 });
                 return Ok(GeneratedImage {
                     image_data: payload.to_owned(),
-                    mime_type,
+                    mime_type: mime_type.to_owned(),
                     usage,
                     summary,
                 });
@@ -307,6 +290,27 @@ fn parse_success_response(bytes: &[u8]) -> std::result::Result<GeneratedImage, I
     ))
 }
 
+fn extract_inline_image(part: &Value) -> Option<(&str, &'static str)> {
+    ["inlineData", "inline_data"].into_iter().find_map(|key| {
+        let inline = part.get(key)?;
+        let (uri_mime, payload) = strip_data_uri(inline.get("data").and_then(Value::as_str)?);
+        if payload.is_empty() {
+            return None;
+        }
+        let declared_mime = ["mimeType", "mime_type"].into_iter().find_map(|mime_key| {
+            inline
+                .get(mime_key)
+                .and_then(Value::as_str)
+                .and_then(normalize_mime_type)
+        });
+        let mime_type = uri_mime
+            .and_then(normalize_mime_type)
+            .or(declared_mime)
+            .unwrap_or_else(|| mime_from_base64_prefix(payload));
+        Some((payload, mime_type))
+    })
+}
+
 fn is_safety_finish_reason(reason: &str) -> bool {
     matches!(
         reason.to_ascii_uppercase().as_str(),
@@ -318,6 +322,56 @@ fn is_safety_finish_reason(reason: &str) -> bool {
             | "BLOCKLIST"
             | "SPII"
     )
+}
+
+#[cfg(test)]
+#[test]
+fn parse_success_response_handles_inline_aliases_and_priority() {
+    let png = "iVBORw0KGgoAAAAN";
+    let ok = |body: Value| {
+        parse_success_response(&serde_json::to_vec(&body).expect("json"))
+            .unwrap_or_else(|err| panic!("expected image: {}", err.message))
+    };
+    for (bad_inline, bad_mime) in [
+        (Value::Null, Value::Null),
+        (json!({}), json!("")),
+        (json!({ "data": "   " }), json!("application/octet-stream")),
+        (json!({ "data": "data:image/png;base64,   " }), json!(42)),
+    ] {
+        let img = ok(json!({
+            "candidates": [{ "content": { "parts": [
+                { "text": "Draft note", "inlineData": { "data": "data:image/png;base64," } },
+                { "inlineData": bad_inline, "inline_data": { "mimeType": bad_mime, "mime_type": "image/webp", "data": png } }
+            ]}}],
+            "usageMetadata": { "promptTokenCount": 7, "candidatesTokenCount": 11, "totalTokenCount": 18 }
+        }));
+        assert_eq!(img.image_data, png);
+        assert_eq!(img.mime_type, "image/webp");
+        assert_eq!(img.summary["text"], "Draft note");
+        assert_eq!(img.usage, Some(Usage::new(Some(7), Some(11), Some(18))));
+    }
+    for (part, expected_mime) in [
+        (
+            json!({ "inlineData": { "mimeType": "image/jpeg", "mime_type": "image/webp", "data": png }, "inline_data": { "mime_type": "image/gif", "data": "R0lGODlhAQABAAAA" } }),
+            "image/jpeg",
+        ),
+        (
+            json!({ "inlineData": { "mimeType": "image/jpeg", "mime_type": "image/webp", "data": format!("data:image/gif;base64,{png}") } }),
+            "image/gif",
+        ),
+    ] {
+        let img = ok(json!({ "candidates": [{ "content": { "parts": [part] } }] }));
+        assert_eq!(img.image_data, png);
+        assert_eq!(img.mime_type, expected_mime);
+    }
+    let safety = json!({ "candidates": [{ "finishReason": "IMAGE_SAFETY", "content": { "parts": [{ "inlineData": { "data": "data:image/png;base64," } }] } }] });
+    let Err(err) = parse_success_response(&serde_json::to_vec(&safety).expect("json")) else {
+        panic!("expected safety error");
+    };
+    assert!(
+        err.content_safety_blocked && err.message.contains("IMAGE_SAFETY"),
+        "missing safety"
+    );
 }
 
 fn parse_gemini_usage(value: Option<&Value>) -> Option<Usage> {
