@@ -578,6 +578,95 @@ mod tests {
         );
     }
 
+    async fn offline_list(
+        service: &KnowledgeService,
+        endpoint: &str,
+        limit: Option<i32>,
+        git_origin: Option<&str>,
+    ) -> Vec<KnowledgeBaseListItem> {
+        let response = call_with(
+            service,
+            endpoint,
+            super::super::KNOWLEDGE_PATHS[1],
+            KnowledgeBaseListRequest {
+                limit,
+                git_origin: git_origin.map(str::to_owned),
+            },
+        )
+        .await;
+        let decoded = reply(response).await;
+        assert!(decoded.success);
+        decoded.all_results
+    }
+
+    fn item_ids(items: &[KnowledgeBaseListItem]) -> Vec<&str> {
+        items.iter().map(|entry| entry.id.as_str()).collect()
+    }
+
+    #[tokio::test]
+    async fn an_offline_list_orders_filters_limits_and_preserves_cache() {
+        let service = service();
+        let endpoint = offline_endpoint().await;
+        let alpha = "https://example.com/alpha";
+        let beta = "https://example.com/beta";
+        let expected = ["beta-top", "alpha-new", "global-mid", "alpha-old"];
+        service
+            .run(move |store| {
+                for (id, created_at, origin) in [
+                    ("alpha-old", "2026-01-01T00:00:00.000Z", alpha),
+                    ("global-mid", "2026-02-01T00:00:00.000Z", ""),
+                    ("alpha-new", "2026-03-01T00:00:00.000Z", alpha),
+                    ("beta-top", "2026-04-01T00:00:00.000Z", beta),
+                ] {
+                    store.upsert(&RuleRecord {
+                        id: id.into(),
+                        knowledge: format!("body-{id}"),
+                        title: format!("title-{id}"),
+                        created_at: created_at.into(),
+                        is_generated: false,
+                        git_origin: origin.into(),
+                    })?;
+                }
+                Ok(())
+            })
+            .await
+            .unwrap();
+
+        let full = offline_list(&service, &endpoint, None, None).await;
+        assert_eq!(item_ids(&full), expected);
+        assert_eq!(full[0].knowledge, "body-beta-top");
+        assert_eq!(full[0].title, "title-beta-top");
+
+        let scoped = offline_list(&service, &endpoint, Some(1), Some(alpha)).await;
+        assert_eq!(item_ids(&scoped), ["alpha-new"]);
+
+        let negative = offline_list(&service, &endpoint, Some(-1), Some(alpha)).await;
+        assert_eq!(item_ids(&negative), ["alpha-new", "alpha-old"]);
+
+        let zero = offline_list(&service, &endpoint, Some(0), None).await;
+        assert_eq!(zero.len(), 0);
+
+        let missing = offline_list(
+            &service,
+            &endpoint,
+            Some(5),
+            Some("https://example.com/none"),
+        )
+        .await;
+        assert_eq!(missing.len(), 0);
+
+        let cached = service.run(RuleStore::list).await.unwrap();
+        let stored_ids: Vec<&str> = cached.iter().map(|record| record.id.as_str()).collect();
+        assert_eq!(stored_ids, expected);
+        assert!(
+            service
+                .run(|store| Ok(store.journal_front()))
+                .await
+                .unwrap()
+                .is_none()
+        );
+    }
+
     #[tokio::test]
     async fn a_filtered_list_does_not_replace_the_full_mirror() {
         let server = upstream(Router::new().route(
