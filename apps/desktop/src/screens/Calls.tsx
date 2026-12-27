@@ -40,6 +40,8 @@ const sources: Record<string, () => string> = {
   model_test: () => t("log.modelTest"),
   git_commit: () => t("log.gitCommit"),
   agent_review: () => t("log.agentReview"),
+  image_gen: () => t("log.imageGen"),
+  web_search: () => t("log.webSearch"),
   cursor_agents_window: () => t("log.cursorInference"),
   cursor_inference: () => t("log.cursorInference"),
   cursor_editor: () => t("log.cursorEditor"),

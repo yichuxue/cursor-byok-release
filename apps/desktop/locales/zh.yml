@@ -222,6 +222,8 @@ log:
   modelTest: 模型测试
   gitCommit: Git 提交
   agentReview: Agent 评审
+  imageGen: 图片生成
+  webSearch: 联网搜索
   cursorInference: Cursor 推理
   cursorEditor: Cursor 编辑器入口
 

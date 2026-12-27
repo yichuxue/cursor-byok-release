@@ -18,6 +18,7 @@ import {
   type ProvidersSnapshot,
   type CallsSnapshot,
 } from "cursor-byok/native";
+import { deriveRoute } from "./CallRoute";
 import type {
   AdvancedGateway,
   CallAttempt,
@@ -264,22 +265,6 @@ function buildProviderIndex(snapshot: ProvidersSnapshot): ProviderIndex {
     }
   }
   return { byProviderId, byModelHash };
-}
-
-function deriveRoute(record: CallRecord): string {
-  if (record.providerType === "cursor" || record.runId === "cursor-official" || record.callId.startsWith("cursor:")) {
-    return "cursor_official";
-  }
-  if (record.callId.startsWith("auto-review-") || record.runId.startsWith("auto-review")) {
-    return "agent_review";
-  }
-  if (record.callId.startsWith("commit-message-") || record.runId === "commit-message") {
-    return "git_commit";
-  }
-  if (record.callId.startsWith("model-test-") || record.runId.startsWith("model-test")) {
-    return "model_test";
-  }
-  return "cursor_inference";
 }
 
 function deriveSendState(record: CallRecord): string {

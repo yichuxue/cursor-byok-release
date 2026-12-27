@@ -222,6 +222,8 @@ log:
   modelTest: Model test
   gitCommit: Git commit
   agentReview: Agent Review
+  imageGen: Image generation
+  webSearch: Web search
   cursorInference: Cursor inference
   cursorEditor: Cursor editor route
 
