@@ -919,6 +919,52 @@ test("a late send attempt response never replaces another call or its empty resu
   expect(app.storage()["fixture.tests"]).toBeUndefined();
 });
 
+test("expanded attempt details show valid sent output limits and mask unsent or invalid values", async () => {
+  const cases = [
+    { sendState: "failed_before_send", status: "error", maxOutputTokens: 8192, expected: "—", hidden: ["8,192", "8192"] },
+    { sendState: "unknown", status: "error", maxOutputTokens: 4096, expected: "—", hidden: ["4,096", "4096"] },
+    { sendState: "send_started", status: "running", maxOutputTokens: 1, expected: "1", hidden: [] },
+    { sendState: "response_received", status: "completed", maxOutputTokens: 2_147_483_647, expected: "2,147,483,647", hidden: [] },
+    { sendState: "response_received", status: "completed", maxOutputTokens: 2_147_483_648, expected: "—", hidden: ["2,147,483,648", "2147483648"] },
+    { sendState: "send_started", status: "running", maxOutputTokens: 1024.5, expected: "—", hidden: ["1,024.5", "1024.5"] },
+    { sendState: "response_received", status: "completed", maxOutputTokens: 0, expected: "—", hidden: [] },
+    { sendState: "send_started", status: "running", maxOutputTokens: null, expected: "—", hidden: [] },
+  ];
+  const app = await open("./src/fixtures/Desktop.tsx", {
+    platform: "macos", width: 1120, height: 760, locale: "en-US", clock: {},
+    storage: {
+      "fixture.attempts.one": JSON.stringify(cases.map(({ sendState, status, maxOutputTokens }, index) => ({
+        id: `limit-${index + 1}`, number: index + 1, status, sendState,
+        modelId: "alpha-1", protocol: "openai-chat", maxOutputTokens,
+      }))),
+    },
+  });
+  await app.press("nav-calls");
+  await app.press("call-status-one");
+  await app.press("call-tab-attempts");
+  for (const [index, item] of cases.entries()) {
+    const number = index + 1;
+    expect(app.accessibility(`attempt-${number}-details`)?.expanded).toBe(false);
+    expect(app.shows(`attempt-${number}-output-limit`)).toBe(false);
+    const list = app.layout("call-attempts-list")!;
+    const toggle = app.layout(`attempt-${number}-details`)!;
+    const overflow = toggle.y + toggle.height - (list.y + list.height);
+    if (overflow > 0) await app.scroll("call-attempts-list", Math.ceil(overflow) + 16);
+    await app.press(`attempt-${number}-details`);
+    expect(app.accessibility(`attempt-${number}-details`)?.expanded).toBe(true);
+    expect(app.accessibility(`attempt-${number}-output-limit`)).toMatchObject({
+      name: item.expected,
+      description: "Requested output limit (tokens)",
+    });
+    expect(app.layout(`attempt-${number}-output-limit`)).toMatchObject({ hidden: false, clipped: false });
+    const texts = app.texts();
+    if (item.expected !== "—") expect(texts).toContain(item.expected);
+    for (const value of item.hidden) expect(texts).not.toContain(value);
+  }
+  expect(app.storage()["fixture.attemptReads"]).toBe(JSON.stringify(["one"]));
+  expect(app.storage()["fixture.tests"]).toBeUndefined();
+});
+
 test("non-editor Cursor history remains searchable as Cursor inference", async () => {
   const app = await desktop({ "fixture.windowCalls": "yes" });
   await app.press("nav-calls");
