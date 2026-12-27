@@ -707,4 +707,91 @@ mod tests {
             Some(0.12)
         );
     }
+
+    fn chunk_observation(index: usize) -> Observation {
+        Observation {
+            data: format!("c-{index:02}").into_bytes(),
+            elapsed_ms: i64::try_from(index).unwrap(),
+        }
+    }
+
+    #[tokio::test]
+    async fn sub_threshold_chunks_flush_in_order_on_close_and_ignore_late_or_empty_writes() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        store
+            .set_detailed_logging(PayloadStorage::Detailed)
+            .await
+            .unwrap();
+        let recorder = CallRecorder::start(store.clone(), sample("sub-threshold")).await;
+        for part in ["first", "second", "tail"] {
+            recorder.response_chunk(part.as_bytes()).await;
+        }
+        recorder.completed(FinishReason::Stop).await;
+        recorder.response_chunk(b"late").await;
+        let chunks = store.llm_call_chunks("sub-threshold").await.unwrap();
+        let rows: Vec<_> = chunks
+            .iter()
+            .map(|chunk| (chunk.seq, chunk.data.as_str(), chunk.byte_count))
+            .collect();
+        assert_eq!(rows, [(0, "first", 5), (1, "second", 6), (2, "tail", 4)]);
+        let call = store.llm_call("sub-threshold").await.unwrap().unwrap();
+        assert!(call.detailed && !call.response_truncated && call.first_event_at_ms.is_some());
+        assert_eq!((call.response_chunk_count, call.response_bytes), (3, 15));
+        let idle = CallRecorder::start(store.clone(), sample("empty-stream")).await;
+        idle.completed(FinishReason::Stop).await;
+        let empty = store.llm_call_chunks("empty-stream").await.unwrap();
+        assert_eq!(empty.len(), 0);
+        let blank = store.llm_call("empty-stream").await.unwrap().unwrap();
+        assert_eq!((blank.response_chunk_count, blank.response_bytes), (0, 0));
+        assert!(blank.first_event_at_ms.is_none());
+    }
+
+    #[tokio::test]
+    async fn writer_flushes_at_chunk_threshold_then_flushes_partial_tail_on_close() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        let id = "threshold-tail";
+        let mut call = sample(id);
+        call.detailed = true;
+        store.start_llm_call(&call).await.unwrap();
+        let (sender, receiver) = mpsc::channel(OBSERVATION_QUEUE);
+        let mut writer = ObservationWriter::new(
+            store.clone(),
+            id.into(),
+            PayloadStorage::Detailed,
+            Instant::now(),
+            receiver,
+        );
+        let limit = MAX_BUFFERED_CHUNKS;
+        for index in 0..limit - 1 {
+            writer.record(chunk_observation(index)).await;
+        }
+        assert_eq!(writer.chunks.len(), limit - 1);
+        assert_eq!(store.llm_call_chunks(id).await.unwrap().len(), 0);
+        writer.record(chunk_observation(limit - 1)).await;
+        assert_eq!(writer.chunks.len(), 0);
+        assert_eq!((writer.bytes, writer.first_chunk_at), (0, None));
+        assert_eq!(store.llm_call_chunks(id).await.unwrap().len(), limit);
+        let handle = tokio::spawn(writer.run());
+        let total = limit + 3;
+        for index in limit..total {
+            assert!(sender.send(chunk_observation(index)).await.is_ok());
+        }
+        drop(sender);
+        handle.await.unwrap();
+        let chunks = store.llm_call_chunks(id).await.unwrap();
+        assert_eq!(chunks.len(), total);
+        for (index, chunk) in chunks.iter().enumerate() {
+            let text = format!("c-{index:02}");
+            assert_eq!(chunk.seq, i64::try_from(index).unwrap());
+            assert_eq!(chunk.data, text);
+            assert_eq!(chunk.byte_count, i64::try_from(text.len()).unwrap());
+        }
+        let expected_bytes: i64 = chunks.iter().map(|chunk| chunk.byte_count).sum();
+        let summary = store.llm_call(id).await.unwrap().unwrap();
+        assert_eq!(summary.response_chunk_count, i64::try_from(total).unwrap());
+        assert_eq!(summary.response_bytes, expected_bytes);
+        assert!(summary.first_event_at_ms.is_some() && !summary.response_truncated);
+    }
 }
