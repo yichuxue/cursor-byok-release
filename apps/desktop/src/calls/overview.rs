@@ -525,6 +525,150 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn partial_usage_sums_known_tokens_and_counts_unmeasured_calls() {
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        let start = 1_699_999_200_000;
+        let next = start + MINUTE_MS;
+        let prompt = Usage::new(Some(12), None, None).with_cache_read(Some(5));
+        for (id, at, usage) in [
+            ("prompt", start, prompt),
+            ("write", next, Usage::default().with_cache_write(Some(3))),
+            ("output", next, Usage::new(None, Some(4), None)),
+        ] {
+            store
+                .start_llm_call(&sample(id, "gpt", "custom"))
+                .await
+                .unwrap();
+            store.rewrite_created_at(id, at).await.unwrap();
+            finish_with_usage(&store, id, usage, CallOutcome::completed("stop")).await;
+        }
+        store
+            .start_llm_call(&sample("missing", "gpt", "custom"))
+            .await
+            .unwrap();
+        store.rewrite_created_at("missing", start).await.unwrap();
+        store
+            .finish_llm_call("missing", CallOutcome::failed("provider", "timeout"))
+            .await
+            .unwrap();
+
+        let overview = store
+            .overview(Some(start), Some(next + MINUTE_MS), &[], None)
+            .await;
+        assert_eq!(
+            overview.metrics,
+            OverviewMetrics {
+                llm_calls: 4,
+                successful_calls: 3,
+                failed_calls: 1,
+                input_tokens: 7,
+                cache_read_tokens: 5,
+                cache_write_tokens: 3,
+                prompt_tokens: 15,
+                output_tokens: 4,
+                token_usage: 19,
+                ..OverviewMetrics::default()
+            }
+        );
+        assert_eq!(
+            overview.token_usage_series,
+            [
+                TokenUsageBucket {
+                    bucket_start_ms: start,
+                    input_tokens: 7,
+                    cache_read_tokens: 5,
+                    ..TokenUsageBucket::default()
+                },
+                TokenUsageBucket {
+                    bucket_start_ms: next,
+                    cache_write_tokens: 3,
+                    output_tokens: 4,
+                    ..TokenUsageBucket::default()
+                },
+            ]
+        );
+    }
+
+    #[tokio::test]
+    async fn mixed_providers_count_selected_usage_and_only_recorded_costs() {
+        use crate::providers::ModelPrice;
+
+        let directory = tempfile::tempdir().unwrap();
+        let store = CallStore::at(directory.path().join("calls.db"));
+        let start = 1_699_999_200_000;
+        let price = ModelPrice {
+            cache_read: 1.0,
+            ..ModelPrice::default()
+        };
+        // Both protocols arrive as "custom". Chat includes cache in input, Messages excludes it.
+        let fully_cached = |tokens| {
+            Usage::new(Some(tokens), Some(2), Some(tokens + 2)).with_cache_read(Some(tokens))
+        };
+        let exclusive = Usage::new(Some(40), Some(3), Some(58))
+            .with_context_input(Some(55))
+            .with_cache_read(Some(10))
+            .with_cache_write(Some(5));
+        for (id, provider, usage, snapshot) in [
+            ("paid", "chat", fully_cached(125_000), Some(&price)),
+            ("unpriced", "messages", exclusive, None),
+            ("other", "third", fully_cached(250_000), Some(&price)),
+            (
+                "model-test-probe",
+                "chat",
+                fully_cached(500_000),
+                Some(&price),
+            ),
+        ] {
+            let mut call = sample(id, "shared", "custom");
+            call.model_hash = format!("custom:{provider}/shared");
+            call.provider_url = format!("custom://{provider}");
+            call.request_url.clone_from(&call.provider_url);
+            store.start_llm_call(&call).await.unwrap();
+            store.rewrite_created_at(id, start).await.unwrap();
+            let cost = snapshot.and_then(|price| price.cost_usd_for_usage(&usage, "custom", None));
+            store
+                .record_llm_usage_with_cost(id, usage, cost, snapshot)
+                .await
+                .unwrap();
+            store
+                .finish_llm_call(id, CallOutcome::completed("stop"))
+                .await
+                .unwrap();
+        }
+
+        let models = ["custom:chat/shared".into(), "custom:messages/shared".into()];
+        let overview = store
+            .overview(Some(start), Some(start + MINUTE_MS), &models, None)
+            .await;
+        assert_eq!(
+            overview.metrics,
+            OverviewMetrics {
+                llm_calls: 2,
+                successful_calls: 2,
+                input_tokens: 40,
+                cache_read_tokens: 125_010,
+                cache_write_tokens: 5,
+                prompt_tokens: 125_055,
+                output_tokens: 5,
+                token_usage: 125_060,
+                estimated_cost_usd: Some(0.125),
+                ..OverviewMetrics::default()
+            }
+        );
+        assert_eq!(
+            overview.token_usage_series,
+            [TokenUsageBucket {
+                bucket_start_ms: start,
+                input_tokens: 40,
+                cache_read_tokens: 125_010,
+                cache_write_tokens: 5,
+                output_tokens: 5,
+            }]
+        );
+    }
+
+    #[tokio::test]
     async fn openai_style_input_subtracts_cache_anthropic_does_not() {
         let directory = tempfile::tempdir().unwrap();
         let store = CallStore::at(directory.path().join("calls.db"));
