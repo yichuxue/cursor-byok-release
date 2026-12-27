@@ -68,14 +68,24 @@ const PROTOCOLS: [ProtocolKind; 4] = [
     ProtocolKind::Gemini,
 ];
 
+fn format_base_url(url: Url) -> String {
+    let strip_root = url.path() == "/" && url.query().is_none() && url.fragment().is_none();
+    let mut serialized = String::from(url);
+    if strip_root && serialized.ends_with('/') {
+        serialized.pop();
+    }
+    serialized
+}
+
 /// The Base URL as `protocol` stores it: Anthropic's root, `/v1` for chat,
 /// Responses, and System One (preserving an explicit `/decisions` endpoint).
 pub(super) fn detect_base(base: &str, protocol: ProtocolKind) -> Result<String> {
-    let mut url = base.trim().trim_end_matches('/').to_owned();
-    if protocol == ProtocolKind::SystemOne && url.ends_with("/decisions") {
-        let _parsed = Url::parse(&url)
-            .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
-        return Ok(url);
+    let mut parsed = Url::parse(base.trim())
+        .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
+    let mut path = parsed.path().trim_end_matches('/').to_owned();
+    if protocol == ProtocolKind::SystemOne && path.ends_with("/decisions") {
+        parsed.set_path(&path);
+        return Ok(format_base_url(parsed));
     }
     for suffix in [
         "/chat/completions",
@@ -85,31 +95,28 @@ pub(super) fn detect_base(base: &str, protocol: ProtocolKind) -> Result<String> 
         "/systemone",
         "/decisions",
     ] {
-        if let Some(stripped) = url.strip_suffix(suffix) {
-            let trimmed = stripped.trim_end_matches('/').to_owned();
-            url = trimmed;
+        if let Some(stripped) = path.strip_suffix(suffix) {
+            path = stripped.trim_end_matches('/').to_owned();
         }
     }
     match protocol {
         ProtocolKind::Anthropic => {
-            let stripped = url.strip_suffix("/v1").map(str::to_owned);
-            Ok(stripped.unwrap_or(url))
+            let trimmed = path.strip_suffix("/v1").unwrap_or(&path);
+            parsed.set_path(trimmed.trim_end_matches('/'));
+            Ok(format_base_url(parsed))
         }
         ProtocolKind::Gemini => {
-            let models_url = super::client::resolve_models_url(&url, protocol)?;
-            Ok(models_url
-                .strip_suffix("/models")
-                .unwrap_or(&models_url)
-                .to_owned())
+            parsed.set_path(&path);
+            let resolved = super::client::resolve_models_url(parsed.as_str(), protocol)?;
+            let mut gemini_url = Url::parse(&resolved)
+                .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
+            let gemini_path = gemini_url.path().trim_end_matches('/').to_owned();
+            gemini_url.set_path(gemini_path.strip_suffix("/models").unwrap_or(&gemini_path));
+            Ok(format_base_url(gemini_url))
         }
         ProtocolKind::OpenAiChat | ProtocolKind::OpenAiResponses | ProtocolKind::SystemOne => {
-            let parsed = Url::parse(&url)
-                .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
-            if parsed.path().trim_end_matches('/').is_empty() {
-                Ok(format!("{url}/v1"))
-            } else {
-                Ok(url)
-            }
+            parsed.set_path(if path.is_empty() { "/v1" } else { &path });
+            Ok(format_base_url(parsed))
         }
     }
 }
@@ -980,6 +987,37 @@ mod tests {
             detect_base("https://relay.example", ProtocolKind::Gemini).unwrap(),
             "https://relay.example/v1beta"
         );
+    }
+
+    #[test]
+    fn detect_base_uses_url_path_and_preserves_query_and_fragment() {
+        use ProtocolKind as P;
+        let same_tail = [
+            (P::OpenAiChat, "", "?a=1&a=2&x=%2Fv1#s/decisions", "/v1"),
+            (P::SystemOne, "", "?x=/decisions#s/decisions", "/v1"),
+            (P::Anthropic, "/proxy", "?a=1&a=2&x=/v1#f", "/proxy"),
+            (P::OpenAiResponses, "/proxy", "?x=/messages#f", "/proxy"),
+            (P::OpenAiChat, "/v1/chat/completions/", "?a=1&a=2#f", "/v1"),
+            (P::Anthropic, "/v1/", "?a=1&a=2&p=a/#f", "/"),
+            (P::Anthropic, "/proxy/v1/messages/", "?k=%2F#f", "/proxy"),
+            (P::Anthropic, "/v1/", "", ""),
+            (P::SystemOne, "/decisions/", "?a=1&k=%2F#f", "/decisions"),
+            (P::Gemini, "/", "#f", "/v1beta"),
+        ];
+        for (protocol, path, tail, want) in same_tail {
+            let input = format!("https://relay.example{path}{tail}");
+            let expected = format!("https://relay.example{want}{tail}");
+            assert_eq!(detect_base(&input, protocol).unwrap(), expected, "{input}");
+        }
+        assert_eq!(
+            detect_base(
+                "https://relay.example/v1beta/models/gemini-3-pro:streamGenerateContent?alt=sse#f",
+                P::Gemini,
+            )
+            .unwrap(),
+            "https://relay.example/v1beta#f"
+        );
+        assert!(detect_base("not a url", P::Anthropic).is_err());
     }
 
     #[test]
