@@ -812,32 +812,22 @@ fn value_f64(value: &Value) -> Option<f64> {
 
 /// A per-token price as the store keeps it: US dollars per million tokens,
 /// rounded to a millionth so `0.00001 * 1e6` reads as `10` and not `10.000000001`.
-fn per_million(per_token: f64) -> f64 {
+fn per_million(per_token: f64) -> Option<f64> {
+    let per_token = valid_rate(per_token)?;
     let dollars = per_token * 1_000_000.0;
-    (dollars * 1_000_000.0).round() / 1_000_000.0
+    valid_rate((dollars * 1_000_000.0).round() / 1_000_000.0)
+}
+
+fn optional_per_million(value: Option<&Value>) -> Option<f64> {
+    value.map_or(Some(0.0), |v| per_million(value_f64(v)?))
 }
 
 fn price_from(pricing: Option<&RawPricing>) -> Option<ModelPrice> {
     let pricing = pricing?;
-    let input = per_million(value_f64(pricing.prompt.as_ref()?)?);
-    let output = pricing
-        .completion
-        .as_ref()
-        .and_then(value_f64)
-        .map_or(0.0, per_million);
-    if !input.is_finite() || !output.is_finite() {
-        return None;
-    }
-    let cache_read = pricing
-        .input_cache_read
-        .as_ref()
-        .and_then(value_f64)
-        .map_or(0.0, per_million);
-    let cache_write = pricing
-        .input_cache_write
-        .as_ref()
-        .and_then(value_f64)
-        .map_or(0.0, per_million);
+    let input = per_million(value_f64(pricing.prompt.as_ref()?)?)?;
+    let output = optional_per_million(pricing.completion.as_ref())?;
+    let cache_read = optional_per_million(pricing.input_cache_read.as_ref())?;
+    let cache_write = optional_per_million(pricing.input_cache_write.as_ref())?;
     Some(ModelPrice {
         input,
         output,
@@ -1311,6 +1301,59 @@ mod tests {
             gem_paths[1].contains("pageToken=tok-2"),
             "expected pageToken in {}",
             gem_paths[1]
+        );
+    }
+
+    #[test]
+    fn validates_pricing_fields_and_preserves_valid_models() {
+        for case in [
+            r#"{"prompt":"0","completion":0,"input_cache_read":"0","input_cache_write":0}"#,
+            r#"{"prompt":"0"}"#,
+        ] {
+            let parsed: RawPricing = serde_json::from_str(case).unwrap();
+            let price = price_from(Some(&parsed)).expect(case);
+            assert_eq!(price, ModelPrice::default(), "{case}");
+        }
+
+        for case in [
+            r#"{"prompt":"NaN"}"#,
+            r#"{"prompt":"Infinity"}"#,
+            r#"{"prompt":1e300}"#,
+            r#"{"prompt":"-0.000001"}"#,
+            r#"{"prompt":"-1e-13"}"#,
+            r#"{"prompt":"0","completion":-0.000001}"#,
+            r#"{"prompt":"0","completion":"1e305"}"#,
+            r#"{"prompt":"0","input_cache_read":"unknown"}"#,
+            r#"{"prompt":"0","input_cache_write":false}"#,
+            r#"{"prompt":"0","input_cache_read":"NaN"}"#,
+            r#"{"prompt":"0","input_cache_read":"Infinity"}"#,
+            r#"{"prompt":"0","input_cache_read":1e300}"#,
+            r#"{"prompt":"0","input_cache_read":"-0.000001"}"#,
+            r#"{"prompt":"0","input_cache_write":"NaN"}"#,
+            r#"{"prompt":"0","input_cache_write":"-Infinity"}"#,
+            r#"{"prompt":"0","input_cache_write":"1e300"}"#,
+            r#"{"prompt":"0","input_cache_write":-0.000001}"#,
+        ] {
+            let parsed: RawPricing = serde_json::from_str(case).unwrap();
+            assert_eq!(price_from(Some(&parsed)), None, "{case}");
+        }
+
+        let payload = br#"{"data":[
+            {"id":"a-bad-cache","pricing":{"prompt":"0.00001","input_cache_read":"NaN"}},
+            {"id":"b-free","pricing":{"prompt":"0"}},
+            {"id":"c-paid","pricing":{"prompt":"0.00001","completion":"0.00003"}}
+        ]}"#;
+        let models = parse_models_payload(payload).unwrap();
+        assert_eq!(models.len(), 3);
+        assert_eq!(models[0].price, None);
+        assert_eq!(models[1].price, Some(ModelPrice::default()));
+        assert_eq!(
+            models[2].price,
+            Some(ModelPrice {
+                input: 10.0,
+                output: 30.0,
+                ..ModelPrice::default()
+            })
         );
     }
 }
