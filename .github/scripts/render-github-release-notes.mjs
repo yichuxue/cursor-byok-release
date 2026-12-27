@@ -5,9 +5,29 @@ import { fileURLToPath } from "node:url";
 
 const SEMVER_RE = /^\d+\.\d+\.\d+$/;
 const REPO_RE = /^[A-Za-z0-9_.-]+\/[A-Za-z0-9_.-]+$/;
+const DOT_SEGMENTS = new Set([".", ".."]);
+const FLAG_OPTIONS = new Map([
+  ["--version", "version"],
+  ["--repository", "repository"],
+  ["--notes", "notes"],
+  ["--output", "output"],
+]);
+
+function assertValidVersion(version) {
+  assert.match(version, SEMVER_RE, `Invalid release version: ${version}`);
+}
+
+function assertValidRepository(repository) {
+  assert.match(repository, REPO_RE, `Invalid GitHub repository: ${repository}`);
+  const [owner, repo] = repository.split("/");
+  assert.ok(
+    !DOT_SEGMENTS.has(owner) && !DOT_SEGMENTS.has(repo),
+    `Invalid GitHub repository: ${repository}`,
+  );
+}
 
 export function releaseAssets(version) {
-  assert.match(version, SEMVER_RE, `Invalid release version: ${version}`);
+  assertValidVersion(version);
   const prefix = `cursor-byok-${version}`;
   return [
     `${prefix}-macos-arm64.dmg`,
@@ -20,7 +40,7 @@ export function releaseAssets(version) {
 }
 
 export function cleanReleaseNotes(rawNotes, version) {
-  assert.match(version, SEMVER_RE, `Invalid release version: ${version}`);
+  assertValidVersion(version);
   const lines = rawNotes.replace(/\r\n/g, "\n").split("\n");
   assert.equal(
     lines[0],
@@ -35,8 +55,8 @@ export function cleanReleaseNotes(rawNotes, version) {
 }
 
 export function renderGitHubReleaseNotes({ version, repository, rawNotes }) {
-  assert.match(version, SEMVER_RE, `Invalid release version: ${version}`);
-  assert.match(repository, REPO_RE, `Invalid GitHub repository: ${repository}`);
+  assertValidVersion(version);
+  assertValidRepository(repository);
 
   const tag = `v${version}`;
   const baseUrl = `https://github.com/${repository}/releases/download/${tag}`;
@@ -63,31 +83,24 @@ export function renderGitHubReleaseNotes({ version, repository, rawNotes }) {
   ].join("\n");
 }
 
-function parseArgs(argv) {
+export function parseArgs(argv) {
   const options = {};
   for (let i = 0; i < argv.length; i += 2) {
     const flag = argv[i];
+    const key = FLAG_OPTIONS.get(flag);
+    if (!key) {
+      throw new Error(`Unknown flag: ${flag}`);
+    }
+    assert.equal(options[key], undefined, `Duplicate flag: ${flag}`);
     const value = argv[i + 1];
     assert.ok(value, `Missing value for ${flag}`);
-    switch (flag) {
-      case "--version":
-        options.version = value;
-        break;
-      case "--repository":
-        options.repository = value;
-        break;
-      case "--notes":
-        options.notes = value;
-        break;
-      case "--output":
-        options.output = value;
-        break;
-      default:
-        throw new Error(`Unknown flag: ${flag}`);
-    }
+    assert.ok(!value.startsWith("--"), `Missing value for ${flag}: unexpected flag ${value}`);
+    options[key] = value;
   }
   assert.ok(options.version, "--version is required");
   assert.ok(options.repository, "--repository is required");
+  assertValidVersion(options.version);
+  assertValidRepository(options.repository);
   return options;
 }
 

@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import test from "node:test";
 import {
   cleanReleaseNotes,
+  parseArgs,
   releaseAssets,
   renderGitHubReleaseNotes,
 } from "./render-github-release-notes.mjs";
@@ -71,4 +72,28 @@ test("current version release notes render cleanly for GitHub Releases", () => {
   assert.ok(rendered.includes("## 新增"));
   assert.ok(rendered.includes("## Added"));
   assert.ok(rendered.includes("## 下载安装 / Downloads"));
+});
+
+test("release arguments reject ambiguous output and missing values before any I/O", () => {
+  const args = ["--version", "3.0.0", "--repository", "sample/.github"];
+  assert.deepEqual(parseArgs([...args, "--output", "-release.md", "--notes", "notes.md"]), {
+    version: "3.0.0", repository: "sample/.github", output: "-release.md", notes: "notes.md",
+  });
+  for (const flag of ["--version", "--repository", "--notes", "--output"]) {
+    const first = args.includes(flag) ? args : [...args, flag, "first.md"];
+    assert.throws(() => parseArgs([...first, flag, "other"]), /Duplicate flag/);
+  }
+  assert.throws(() => parseArgs([...args, "--output", "--notes"]), /Missing value for --output/);
+  assert.throws(() => parseArgs([...args, "--notes"]), /Missing value for --notes/);
+  assert.throws(() => parseArgs([...args, "--file", "x"]), /Unknown flag/);
+});
+
+test("a dot path segment cannot redirect a release download or commit link", () => {
+  for (const repository of ["./name", "../name", "owner/.", "owner/.."]) {
+    assert.throws(() => parseArgs(["--version", "3.0.0", "--repository", repository]), /Invalid GitHub repository/);
+    assert.throws(
+      () => renderGitHubReleaseNotes({ version: "3.0.0", repository, rawNotes: "# Cursor BYOK v3.0.0" }),
+      /Invalid GitHub repository/,
+    );
+  }
 });
