@@ -252,16 +252,15 @@ pub(crate) fn resolve_endpoint(
     protocol: ProtocolKind,
     model: &str,
 ) -> Result<String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed)
+    let raw = if protocol == ProtocolKind::Gemini {
+        base_url.trim().trim_end_matches('/')
+    } else {
+        base_url.trim()
+    };
+    let mut parsed = Url::parse(raw)
         .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
     if protocol == ProtocolKind::Gemini {
         return resolve_gemini_endpoint(&parsed, model);
-    }
-    if protocol == ProtocolKind::SystemOne
-        && (trimmed.ends_with("/systemone") || trimmed.ends_with("/decisions"))
-    {
-        return Ok(trimmed.to_owned());
     }
     let suffix = match protocol {
         ProtocolKind::OpenAiChat => "/chat/completions",
@@ -270,15 +269,18 @@ pub(crate) fn resolve_endpoint(
         ProtocolKind::SystemOne => "/systemone",
         ProtocolKind::Gemini => unreachable!("Gemini returned above"),
     };
-    if trimmed.ends_with(suffix) {
-        return Ok(trimmed.to_owned());
-    }
     let path = parsed.path().trim_end_matches('/');
-    if path.is_empty() {
-        Ok(format!("{trimmed}/v1{suffix}"))
+    let already_complete = path.ends_with(suffix)
+        || (protocol == ProtocolKind::SystemOne && path.ends_with("/decisions"));
+    let resolved_path = if already_complete {
+        path.to_owned()
+    } else if path.is_empty() {
+        format!("/v1{suffix}")
     } else {
-        Ok(format!("{trimmed}{suffix}"))
-    }
+        format!("{path}{suffix}")
+    };
+    parsed.set_path(&resolved_path);
+    Ok(parsed.into())
 }
 
 fn resolve_gemini_endpoint(parsed: &Url, model: &str) -> Result<String> {
@@ -750,6 +752,59 @@ mod tests {
             .unwrap(),
             "https://openrouter.ai/api/alpha/models"
         );
+    }
+
+    #[test]
+    fn resolves_non_gemini_endpoints_with_query_and_fragment() {
+        let cases = [
+            (
+                "https://api.example.test?tag=a&tag=b&raw=x%2Fy%20z%2B1",
+                ProtocolKind::OpenAiResponses,
+                "https://api.example.test/v1/responses?tag=a&tag=b&raw=x%2Fy%20z%2B1",
+            ),
+            (
+                "https://api.example.test/openai/v1/?api-version=2025-01-01",
+                ProtocolKind::OpenAiChat,
+                "https://api.example.test/openai/v1/chat/completions?api-version=2025-01-01",
+            ),
+            (
+                "https://api.example.test/openai/responses/?api-version=2025-01-01",
+                ProtocolKind::OpenAiResponses,
+                "https://api.example.test/openai/responses?api-version=2025-01-01",
+            ),
+            (
+                "https://api.example.test/gateway?next=/responses",
+                ProtocolKind::OpenAiResponses,
+                "https://api.example.test/gateway/responses?next=/responses",
+            ),
+            (
+                "https://api.example.test/proxy?cb=https://other.example.test/messages/",
+                ProtocolKind::Anthropic,
+                "https://api.example.test/proxy/messages?cb=https://other.example.test/messages/",
+            ),
+            (
+                "https://api.example.test#section/responses",
+                ProtocolKind::OpenAiResponses,
+                "https://api.example.test/v1/responses#section/responses",
+            ),
+            (
+                "https://api.example.test/api/alpha/decisions/?tenant=a&tenant=b",
+                ProtocolKind::SystemOne,
+                "https://api.example.test/api/alpha/decisions?tenant=a&tenant=b",
+            ),
+            (
+                "https://api.example.test/api/v1?fallback=/decisions",
+                ProtocolKind::SystemOne,
+                "https://api.example.test/api/v1/systemone?fallback=/decisions",
+            ),
+        ];
+        for (base_url, protocol, expected) in cases {
+            assert_eq!(
+                resolve_endpoint(base_url, protocol, "model").unwrap(),
+                expected,
+                "base_url={base_url}"
+            );
+        }
     }
 
     #[test]
