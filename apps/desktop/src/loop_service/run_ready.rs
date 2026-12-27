@@ -357,6 +357,29 @@ mod tests {
         assert!(background.discard_on_error);
     }
 
+    /// `max_prompt_chars` scales linearly and floors below the 1M-token window,
+    /// while unset, zero, at-limit, and oversized windows keep the 2.8M default
+    /// without overflowing `u64` multiplication or `i32` conversion.
+    #[test]
+    fn summarization_max_prompt_chars_scales_below_limit_and_defaults_outside_range() {
+        for (window, expected) in [
+            (None, 2_800_000),
+            (Some(0), 2_800_000),
+            (Some(1), 2),
+            (Some(356_000), 996_800),
+            (Some(999_999), 2_799_997),
+            (Some(1_000_000), 2_800_000),
+            (Some(1_000_001), 2_800_000),
+            (Some(u64::MAX), 2_800_000),
+        ] {
+            let config = summarization_config(None, window);
+            assert_eq!(
+                config.max_prompt_chars, expected,
+                "max_prompt_chars for context window {window:?}"
+            );
+        }
+    }
+
     /// The advertised `feature_flags` map is what turns `promptConfig` on for
     /// the client (an empty map makes it skip `promptConfig` and render the
     /// verbose prompt). Pin the exact set: the managed-local fallback
