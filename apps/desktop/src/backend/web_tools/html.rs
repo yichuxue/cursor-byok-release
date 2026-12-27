@@ -692,3 +692,83 @@ fn should_skip_element(tag: &str, attrs: &str) -> bool {
     }
     false
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{decode_html_entities, html_to_markdown, parse_duckduckgo_html};
+
+    #[test]
+    fn decode_html_entities_handles_named_numeric_and_invalid_forms() {
+        let valid = decode_html_entities(
+            "A&amp;B &lt;x&gt; &quot;q&quot; &apos;s&#39; &mdash;&hellip; &#20013;&#x20AC;&#X41;&nbsp;end",
+        );
+        assert_eq!(valid, "A&B <x> \"q\" 's' —… 中€A end");
+        assert_eq!(
+            decode_html_entities(
+                "&amp;lt; &unknown; &amp &lt; &#xD800; &#x110000; &#000000000065;"
+            ),
+            "&lt; &unknown; &amp < &#xD800; &#x110000; &#000000000065;"
+        );
+    }
+
+    #[test]
+    fn html_to_markdown_handles_nested_lists_links_and_unsafe_hrefs() {
+        let html = r#"<article>
+          <p><a href="/docs?a=1&amp;b=2" title="1 > 0"><strong>API</strong> <code>v2</code></a></p>
+          <p><a href="javascript:alert(1)">Run</a> <a href="data:text/plain,x">Blob</a> <a href="/empty">   </a></p>
+          <p><img src="/a.png" alt="Logo &amp; Mark"><img src="/b.png" alt="   "></p>
+          <ol><li>Step <strong>one</strong><ul><li>Sub <em>alpha</em></li><li>Sub <code>beta</code></li></ul></li><li>Step two</li></ol>
+        </article>"#;
+        assert_eq!(
+            html_to_markdown(html, "https://example.com/guide/intro"),
+            "[**API** `v2`](https://example.com/docs?a=1&b=2)\n\nRun Blob\n\n[Logo & Mark]\n\n\
+             1. Step **one**\n  - Sub *alpha*\n  - Sub `beta`\n\n2. Step two"
+        );
+        assert_eq!(html_to_markdown("<a href='#sec'>Jump</a>", ""), "Jump");
+    }
+
+    #[test]
+    fn html_to_markdown_skips_nested_non_content_and_keeps_near_matches() {
+        let html = r#"<?xml version="1.0"?><!-- top comment -->
+        <div role="BANNER">Banner</div><aside>Promo</aside><svg><text>Icon</text></svg><noscript>NoJS</noscript>
+        <div class="box sidebar"><div>nested ad</div>still hidden<br>tail</div>
+        <section id="related-posts">More links</section><div class="ads" />
+        <div class="article-comments"><p>Keep discussion</p></div>
+        <div id="my-sidebar"><p>Keep near-match</p></div><!-- unclosed tail"#;
+        assert_eq!(
+            html_to_markdown(html, "https://example.com"),
+            "Keep discussion\n\nKeep near-match"
+        );
+    }
+
+    #[test]
+    fn html_to_markdown_normalizes_whitespace_and_preserves_pre_indent() {
+        let html = "<article><p>  Alpha   &nbsp;&nbsp;   Beta\n\t  Gamma  </p><br><br><br>\
+            <blockquote>Line one<br>Line two</blockquote>\
+            <pre><code>  fn main() {\n      let x = 1;   \n\n\n  }</code></pre></article>";
+        assert_eq!(
+            html_to_markdown(html, "https://example.com"),
+            "Alpha Beta Gamma\n\n> Line one\n> Line two\n\n\
+             ```\n  fn main() {\n      let x = 1;\n\n  }\n```"
+        );
+    }
+
+    #[test]
+    fn parse_duckduckgo_html_cleans_nested_tags_and_filters_invalid_links() {
+        let html = r#"<a class="result__a" href="javascript:void(0)">Bad Link</a>
+        <a class="result__a" href="https://example.com/empty"><span>   </span></a>
+        <a class="result__a" href="//duckduckgo.com/l/?uddg=https%3A%2F%2Fdocs.rs%2F&amp;rut=1"><b>Rust</b>   <span>Docs &amp; API</span></a>
+        <div class="result__snippet">  Fast &amp;&nbsp;&nbsp;safe <b>code&#39;s</b>   guide.  </div>"#;
+        let refs = parse_duckduckgo_html(html, 5);
+        assert_eq!(refs.len(), 1);
+        assert_eq!(refs[0].title, "Rust Docs & API");
+        assert_eq!(refs[0].url, "https://docs.rs/");
+        assert_eq!(refs[0].chunk, "Fast & safe code's guide.");
+
+        let fallback = r#"<a href="javascript:void(0)">Skip JS</a><a href="https://a.test">Go</a><a href="https://b.test/p">  <b>Rust</b>&nbsp;Book  </a>"#;
+        let fb = parse_duckduckgo_html(fallback, 5);
+        assert_eq!(fb.len(), 1);
+        assert_eq!(fb[0].title, "Rust Book");
+        assert_eq!(fb[0].url, "https://b.test/p");
+    }
+}
