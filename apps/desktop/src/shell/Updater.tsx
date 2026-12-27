@@ -1,10 +1,11 @@
-import { appInfo, cleanup, Image, locale, openUrl, Scroll, signal, Text, token, View } from "nsh";
+import { appInfo, cleanup, computed, Image, locale, openUrl, Scroll, signal, Text, token, View } from "nsh";
 import { Button, Dialog, TextView, type TextViewClasses } from "nsh/base";
 import { t } from "nsh/i18n";
 import { checkForUpdate, downloadUpdate, installAndRestart, type AppUpdate, type UpdateProgress } from "nsh/updater";
 import closeIcon from "../../assets/mdi/close.svg";
 import { DEFAULT_TOAST_TIMEOUT, type ToastController } from "../ui/Toast";
 import { isInstalledBuild } from "./Build";
+import { downloadProgress } from "./UpdateProgress";
 
 const INITIAL_CHECK_DELAY_MS = 3_000;
 const PERIODIC_CHECK_INTERVAL_MS = 4 * 60 * 60 * 1000;
@@ -259,22 +260,14 @@ export function createUpdater(toast: ToastController, driver: UpdaterDriver = na
 
 export type UpdaterController = ReturnType<typeof createUpdater>;
 
-function progressText(progress: UpdateProgress | null) {
-  if (!progress || progress.received <= 0) return t("updater.downloading");
-  if (progress.total && progress.total > 0) {
-    const percent = Math.min(100, Math.round((progress.received / progress.total) * 100));
-    return t("updater.downloadingProgress", {
-      percent: String(percent),
-      received: formatBytes(progress.received),
-      total: formatBytes(progress.total),
-    });
-  }
-  return t("updater.downloadingBytes", { received: formatBytes(progress.received) });
-}
-
-function progressPercent(progress: UpdateProgress | null) {
-  if (!progress?.total || progress.total <= 0) return 0;
-  return Math.max(0, Math.min(100, Math.round((progress.received / progress.total) * 100)));
+function progressText({ received, total, percent }: ReturnType<typeof downloadProgress>) {
+  if (received === null) return t("updater.downloading");
+  if (total === null) return t("updater.downloadingBytes", { received: formatBytes(received) });
+  return t("updater.downloadingProgress", {
+    percent: String(percent),
+    received: formatBytes(received),
+    total: formatBytes(total),
+  });
 }
 
 export function UpdaterSettingsCard(props: { updater: UpdaterController }) {
@@ -286,7 +279,7 @@ export function UpdaterSettingsCard(props: { updater: UpdaterController }) {
     const update = updater.available();
     switch (updater.phase()) {
       case "checking": return t("updater.checking");
-      case "downloading": return progressText(updater.progress());
+      case "downloading": return progressText(downloadProgress(updater.progress()));
       case "installing": return t("updater.installing");
       case "up_to_date": return t("updater.upToDate");
       case "available": return update ? t("updater.available", { version: update.version }) : t("updater.upToDate");
@@ -351,7 +344,7 @@ export function UpdateDialog(props: { updater: UpdaterController }) {
       {update => {
         const downloading = () => updater.phase() === "downloading";
         const installing = () => updater.phase() === "installing";
-        const percent = () => progressPercent(updater.progress());
+        const progress = computed(() => downloadProgress(updater.progress()));
         const title = () => t("updater.available", { version: update().version });
         const notesMarkdown = () => localizeReleaseNotes(update().notes, locale()) || t("updater.noNotes");
         return (
@@ -398,10 +391,10 @@ export function UpdateDialog(props: { updater: UpdaterController }) {
               <If when={downloading()}>
                 <View class="gap-1.5">
                   <Text testID="updater-dialog-progress" class="text-xs tabular-nums text-muted-foreground">
-                    {progressText(updater.progress())}
+                    {progressText(progress())}
                   </Text>
                   <View class="h-1.5 w-full overflow-hidden rounded-full bg-muted">
-                    <View class="h-full rounded-full bg-action" style={{ width: `${percent()}%` }} />
+                    <View class="h-full rounded-full bg-action" style={{ width: `${progress().percent}%` }} />
                   </View>
                 </View>
               </If>
