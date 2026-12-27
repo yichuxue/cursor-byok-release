@@ -505,3 +505,78 @@ fn resolve_redirect(base: &Url, headers: &HeaderMap) -> std::result::Result<Url,
     base.join(location)
         .map_err(|error| format!("invalid image download redirect URL: {error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::{build_generation_json, map_aspect_ratio};
+
+    #[test]
+    fn map_aspect_ratio_handles_model_families_and_empty_inputs() {
+        let cases = [
+            ("gpt-image-1", None, (None, None)),
+            ("dall-e-2", Some(""), (None, None)),
+            ("grok-2-image", Some(" \t "), (None, None)),
+            ("gpt-image-1", Some(" 4:3 "), (Some("1536x1024"), None)),
+            ("gpt-image-1", Some("9:16"), (Some("1024x1536"), None)),
+            ("chatgpt-image-1", Some("3:4"), (Some("1024x1536"), None)),
+            ("flux-pro", Some("1:1"), (Some("1024x1024"), None)),
+            ("gpt-image-1", Some("21:9"), (Some("1024x1024"), None)),
+            ("openai/DALL-E-3", Some("4:3"), (Some("1792x1024"), None)),
+            ("dall-e-3", Some("16:9"), (Some("1792x1024"), None)),
+            ("dall-e-3", Some("3:4"), (Some("1024x1792"), None)),
+            ("dall-e-3", Some("21:9"), (Some("1024x1024"), None)),
+            ("grok/dall-e-3", Some("16:9"), (Some("1792x1024"), None)),
+            ("openai/DALL-E-2", Some("9:16"), (Some("1024x1024"), None)),
+            ("xai/ GROK-2-image ", Some(" 9:16 "), (None, Some("9:16"))),
+            ("grok-2-dall-e-2", Some("21:9"), (None, Some("21:9"))),
+        ];
+        for (model, ratio, expected) in cases {
+            assert_eq!(
+                map_aspect_ratio(model, ratio),
+                expected,
+                "model={model:?}, ratio={ratio:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn build_generation_json_handles_optional_fields_and_defaults() {
+        let b64 = Some("b64_json");
+        let cases = [
+            ("gpt-image-1", None, None, None, None),
+            ("ChatGPT-Image", Some("3:4"), Some("1024x1536"), None, None),
+            ("flux-pro", Some("  "), None, None, b64),
+            ("dall-e-3", Some("4:3"), Some("1792x1024"), None, b64),
+            ("dall-e-2", Some("9:16"), Some("1024x1024"), None, b64),
+            ("xai/grok-2-image", Some(" 9:16 "), None, Some("9:16"), b64),
+        ];
+        for (model, input, want_size, want_ratio, want_fmt) in cases {
+            let (size, ratio) = map_aspect_ratio(model, input);
+            let mut want = json!({"model": model, "prompt": "p", "n": 1});
+            if let Some(val) = want_size {
+                want["size"] = json!(val);
+            }
+            if let Some(val) = want_ratio {
+                want["aspect_ratio"] = json!(val);
+            }
+            if let Some(val) = want_fmt {
+                want["response_format"] = json!(val);
+            }
+            assert_eq!(
+                build_generation_json(model, "p", size, ratio),
+                want,
+                "model={model:?}, input={input:?}"
+            );
+        }
+        assert_eq!(
+            build_generation_json("GPT-IMAGE-1", "p", Some("1024x1024"), Some("1:1")),
+            json!({
+                "model": "GPT-IMAGE-1", "prompt": "p", "n": 1,
+                "size": "1024x1024", "aspect_ratio": "1:1"
+            }),
+            "explicit size and aspect_ratio on uppercase gpt-image"
+        );
+    }
+}
