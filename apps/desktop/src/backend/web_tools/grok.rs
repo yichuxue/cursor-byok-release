@@ -539,3 +539,91 @@ fn obj_str<'a>(map: &'a serde_json::Map<String, Value>, key: &str) -> Option<&'a
         .map(str::trim)
         .filter(|text| !text.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{GrokSearchProtocol, parse_response_payload, reconcile_stream_text};
+
+    #[test]
+    fn responses_sse_matches_full_json_on_deltas_and_citation_dedup() {
+        let full_json = r#"{"output":[{"type":"web_search_call"},{"type":"message","content":[{"type":"output_text","text":"Hello world!","annotations":[{"type":"url_citation","url":"https://x.ai/news","title":"xAI News","snippet":"Note"}]}]}],"citations":["https://X.AI/news?src=1",{"url":"https://rust-lang.org/learn","title":"Rust"},{"url":"https://extra.example/"}]}"#;
+        let sse = concat!(
+            "event: response.output_text.delta\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"Hello \"}\r\n\r\n",
+            "data: {\"type\":\"response.output_text.delta\",\"delta\":\"world\"}\n\n",
+            "data: {\"type\":\"response.output_text.done\",\"text\":\"Hello world!\"}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"web_search_call\"}}\n\n",
+            "data: {\"type\":\"response.output_item.done\",\"item\":{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world!\",\"annotations\":[{\"type\":\"url_citation\",\"url\":\"https://x.ai/news\",\"title\":\"xAI News\",\"snippet\":\"Note\"}]}]}}\n\n",
+            "data: {\"type\":\"response.completed\",\"response\":{\"output\":[{\"type\":\"message\",\"content\":[{\"type\":\"output_text\",\"text\":\"Hello world!\",\"annotations\":[{\"url\":\"https://X.AI/news?src=dup\",\"title\":\"Dup\"}]}]}],\"citations\":[\"https://x.ai/news\",{\"url\":\"https://rust-lang.org/learn\",\"title\":\"Rust\"},{\"url\":\"https://extra.example/\"}]}}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let proto = GrokSearchProtocol::Responses;
+        let full = parse_response_payload(proto, "application/json", full_json, 2).unwrap();
+        let streamed = parse_response_payload(proto, "text/event-stream", sse, 2).unwrap();
+        assert_eq!(streamed.answer, full.answer);
+        assert_eq!(streamed.answer.as_deref(), Some("Hello world!"));
+        assert_eq!(streamed.documents, full.documents);
+        assert_eq!(streamed.documents.len(), 2);
+        assert_eq!(streamed.documents[0].title, "xAI News");
+        assert_eq!(streamed.documents[0].text, "Note");
+        assert_eq!(streamed.documents[1].url, "https://rust-lang.org/learn");
+    }
+
+    #[test]
+    fn chat_sse_matches_full_json_on_deltas_and_citation_dedup() {
+        let full_json = r#"{"choices":[{"message":{"content":[{"text":"Alpha "},{"text":"beta"}],"annotations":[{"url_citation":{"url":"https://docs.rs/tokio#top","title":"Dup"}},{"url_citation":{"url":"https://rust-lang.org/","title":"Rust"}}]}}],"citations":[{"url":"https://docs.rs/tokio","title":"Tokio","snippet":"Async"},"https://DOCS.RS/tokio?v=1"]}"#;
+        let sse = concat!(
+            "data: {\"choices\":[{\"delta\":{\"content\":\"Alpha \"}}],\"citations\":[{\"url\":\"https://docs.rs/tokio\",\"title\":\"Tokio\",\"snippet\":\"Async\"}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"text\":\"beta\"}],\"annotations\":[{\"url_citation\":{\"url\":\"https://DOCS.RS/tokio?v=1\",\"title\":\"Dup\"}},{\"url_citation\":{\"url\":\"https://rust-lang.org/\",\"title\":\"Rust\"}}]}}],\"citations\":[\"https://docs.rs/tokio#dup\"]}\n\n",
+            "data: {\"choices\":[],\"citations\":[\"https://RUST-LANG.ORG/?q=1\"]}\n\n",
+            "data: [DONE]\n\n",
+        );
+        let proto = GrokSearchProtocol::ChatCompletions;
+        let full = parse_response_payload(proto, "application/json", full_json, 5).unwrap();
+        let streamed = parse_response_payload(proto, "application/json", sse, 5).unwrap();
+        assert_eq!(streamed.answer, full.answer);
+        assert_eq!(streamed.answer.as_deref(), Some("Alpha beta"));
+        assert_eq!(streamed.documents, full.documents);
+        assert_eq!(streamed.documents.len(), 2);
+        assert_eq!(streamed.documents[0].title, "Tokio");
+        assert_eq!(streamed.documents[0].text, "Async");
+    }
+
+    #[test]
+    fn stream_reconciliation_fallback_and_negative_cases() {
+        let mut text = String::new();
+        reconcile_stream_text(&mut text, "Hello");
+        reconcile_stream_text(&mut text, "Hello world");
+        reconcile_stream_text(&mut text, "Hello");
+        reconcile_stream_text(&mut text, "Other");
+        assert_eq!(text, "Hello world");
+
+        let resp = GrokSearchProtocol::Responses;
+        let chat = GrokSearchProtocol::ChatCompletions;
+        let only = r#"data: {"type":"response.completed","response":{"output_text":"Done","citations":["https://x.ai/a"]}}"#;
+        let fallback = parse_response_payload(resp, "text/event-stream", only, 2).unwrap();
+        assert_eq!(fallback.answer.as_deref(), Some("Done"));
+        assert_eq!(fallback.documents.len(), 1);
+
+        let cases = [
+            (
+                resp,
+                r#"data: {"type":"response.failed","error":{"message":"quota"}}"#,
+                "error: quota",
+            ),
+            (
+                chat,
+                r#"data: {"error":"limit"}"#,
+                "Grok search error: limit",
+            ),
+            (resp, "data: {bad", "Grok SSE parse failed"),
+            (resp, "data: [DONE]", "Grok search returned no content"),
+        ];
+        for (proto, raw, expected) in cases {
+            let err = parse_response_payload(proto, "text/event-stream", raw, 2)
+                .err()
+                .unwrap();
+            assert!(err.contains(expected), "err={err}");
+        }
+    }
+}
