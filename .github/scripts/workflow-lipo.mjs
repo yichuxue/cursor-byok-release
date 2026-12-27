@@ -1,19 +1,35 @@
 import assert from "node:assert/strict";
 
-const LIPO_VERIFY_LINE = /^lipo\s+("[^"]+"|'[^']+'|\S+)\s+-verify_arch\s+("[^"]+"|'[^']+'|\S+)$/;
-const VALID_ARCHES = new Set(["arm64", "arm64e", "x86_64", "x86_64h", "$arch", "${arch}"]);
+const SHELL_TOKEN = /"[^"'\\]*"|'[^'"\\]*'|[^\s"'\\]+/;
+const LIPO_VERIFY_LINE = new RegExp(`^lipo\\s+(${SHELL_TOKEN.source})\\s+-verify_arch\\s+(${SHELL_TOKEN.source})$`);
+const LITERAL_ARCHES = new Set(["arm64", "arm64e", "x86_64", "x86_64h"]);
+const VALID_ARCHES = new Set([...LITERAL_ARCHES, "$arch", "${arch}"]);
 const ARCH_LIKE = new Set([...VALID_ARCHES, "aarch64"]);
+const PATH_VAR = /\$[A-Za-z_][A-Za-z0-9_]*|\$\{[A-Za-z_][A-Za-z0-9_]*\}/g;
+const UNQUOTED_BINARY_PATH = /^[A-Za-z0-9._/@+:-]+$/;
+const QUOTED_BINARY_PATH = /^[ A-Za-z0-9._/@+:-]+$/;
 const CONVENTION_HINT =
   "expected single-line convention `lipo <binary> -verify_arch <arch>` (update checkWorkflowLipoVerifyArch if intentionally changed)";
 
-function unquote(token) {
-  if (
-    token.length >= 2 &&
-    ((token.startsWith('"') && token.endsWith('"')) || (token.startsWith("'") && token.endsWith("'")))
-  ) {
-    return token.slice(1, -1);
+function parseToken(token) {
+  if (token.length >= 2 && token.startsWith('"') && token.endsWith('"')) {
+    return { quote: '"', value: token.slice(1, -1) };
   }
-  return token;
+  if (token.length >= 2 && token.startsWith("'") && token.endsWith("'")) {
+    return { quote: "'", value: token.slice(1, -1) };
+  }
+  return { quote: null, value: token };
+}
+
+function isValidBinaryPath({ quote, value }) {
+  if (value.length === 0 || value !== value.trim()) return false;
+  if (value.startsWith("-") || ARCH_LIKE.has(value.toLowerCase())) return false;
+  const path = quote === "'" ? value : value.replace(PATH_VAR, "x");
+  return (quote ? QUOTED_BINARY_PATH : UNQUOTED_BINARY_PATH).test(path);
+}
+
+function isValidArch({ quote, value }) {
+  return quote === "'" ? LITERAL_ARCHES.has(value) : VALID_ARCHES.has(value);
 }
 
 export function checkWorkflowLipoVerifyArch(yaml, file = ".github/workflows/release.yml") {
@@ -28,14 +44,14 @@ export function checkWorkflowLipoVerifyArch(yaml, file = ".github/workflows/rele
     const match = trimmed.match(LIPO_VERIFY_LINE);
     assert.ok(match, `${file}:${lineNumber}: invalid lipo -verify_arch command; ${CONVENTION_HINT}`);
 
-    const binary = unquote(match[1]);
-    const arch = unquote(match[2]);
+    const binary = parseToken(match[1]);
+    const arch = parseToken(match[2]);
     assert.ok(
-      binary.length > 0 && !binary.startsWith("-") && !ARCH_LIKE.has(binary.toLowerCase()),
+      isValidBinaryPath(binary),
       `${file}:${lineNumber}: invalid binary path ${match[1]} before -verify_arch; ${CONVENTION_HINT}`,
     );
     assert.ok(
-      VALID_ARCHES.has(arch),
+      isValidArch(arch),
       `${file}:${lineNumber}: invalid architecture ${match[2]} after -verify_arch; ${CONVENTION_HINT}`,
     );
     verified += 1;

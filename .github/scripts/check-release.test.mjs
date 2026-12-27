@@ -138,6 +138,52 @@ test("release workflow missing a lipo -verify_arch invocation fails", () => {
   );
 });
 
+test("supported lipo -verify_arch binary path formats pass", () => {
+  const validLines = [
+    'lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch"',
+    'lipo "${app}/Contents/MacOS/${binary}" -verify_arch "${arch}"',
+    'lipo "target/aarch64-apple-darwin/release/bundle/macos/Cursor BYOK.app/Contents/MacOS/Cursor BYOK" -verify_arch arm64',
+    'lipo "target/$TARGET/release/bundle/macos/Cursor BYOK.app/Contents/MacOS/$binary" -verify_arch "$arch"',
+    "lipo 'target/release/bundle/macos/Cursor BYOK.app/Contents/MacOS/Cursor BYOK' -verify_arch 'x86_64'",
+    "lipo target/aarch64-apple-darwin/release/cursor-byok -verify_arch arm64e",
+    "lipo $app/Contents/MacOS/$binary -verify_arch $arch",
+  ];
+  for (const line of validLines) {
+    assert.equal(checkWorkflowLipoVerifyArch(line), 1, `expected valid line to pass: ${line}`);
+  }
+});
+
+test("unclosed quotes, blank paths, and unsupported lipo binary formats fail", () => {
+  const invalidCases = [
+    ['lipo "$app/Contents/MacOS/$binary -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo $app/Contents/MacOS/$binary" -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ["lipo 'target/release/cursor-byok -verify_arch arm64", /invalid lipo -verify_arch command/],
+    ["lipo target/release/cursor-byok' -verify_arch arm64", /invalid lipo -verify_arch command/],
+    ['lipo "$app/Contents/MacOS/$binary\' -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo "$app/Contents/MacOS/$binary\\" -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo "$app"/Contents/MacOS/"$binary" -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch', /invalid lipo -verify_arch command/],
+    ["lipo \"$app/Contents/MacOS/$binary\" -verify_arch arm64'", /invalid lipo -verify_arch command/],
+    ["lipo target/Cursor BYOK.app/Contents/MacOS/cursor-byok -verify_arch arm64", /invalid lipo -verify_arch command/],
+    ['lipo "" -verify_arch "$arch"', /invalid binary path/],
+    ["lipo '' -verify_arch \"$arch\"", /invalid binary path/],
+    ['lipo "   " -verify_arch "$arch"', /invalid binary path/],
+    ["lipo '   ' -verify_arch arm64", /invalid binary path/],
+    ['lipo "\t" -verify_arch "$arch"', /invalid binary path/],
+    ['lipo " $app/Contents/MacOS/$binary" -verify_arch "$arch"', /invalid binary path/],
+    ['lipo "$app/Contents/MacOS/$binary " -verify_arch "$arch"', /invalid binary path/],
+    ['lipo " arm64 " -verify_arch "$arch"', /invalid binary path/],
+    ['lipo " -verify_arch" -verify_arch "$arch"', /invalid binary path/],
+    ["lipo '$app/Contents/MacOS/$binary' -verify_arch \"$arch\"", /invalid binary path/],
+    ['lipo "$app/Contents/MacOS/$binary" -verify_arch \'$arch\'', /invalid architecture/],
+    ['lipo "$(echo app)" -verify_arch arm64', /invalid binary path/],
+    ['lipo "$app/Contents/MacOS/$binary;" -verify_arch "$arch"', /invalid binary path/],
+  ];
+  for (const [line, expectedError] of invalidCases) {
+    assert.throws(() => checkWorkflowLipoVerifyArch(line), expectedError, `expected invalid line to fail: ${line}`);
+  }
+});
+
 test("check-release CLI executes unconditionally directly and via symlink", () => {
   const direct = spawnSync(process.execPath, [checkReleasePath, "--tag", "v0.0.0"], { encoding: "utf8" });
   assert.notEqual(direct.status, 0);
@@ -211,6 +257,32 @@ test("workflow regression guards verify ci main push trigger, macOS serializatio
   for (const [workflowName, mutated, expectedError] of cases) {
     const res = runCheckReleaseWithWorkflow(workflowName, mutated);
     assert.notEqual(res.status, 0, `${workflowName} mutation should fail`);
+    assert.match(res.stderr, expectedError);
+  }
+});
+
+test("check-release lipo guard rejects unclosed quotes and blank paths in release.yml while allowing quoted spaces", () => {
+  const releaseYaml = readFileSync(new URL(".github/workflows/release.yml", root), "utf8");
+  const originalLipoLine = 'lipo "$app/Contents/MacOS/$binary" -verify_arch "$arch"';
+  assert.ok(releaseYaml.includes(originalLipoLine));
+
+  const spacedPath = runCheckReleaseWithWorkflow(
+    "release.yml",
+    releaseYaml.replace(
+      originalLipoLine,
+      'lipo "target/$TARGET/release/bundle/macos/Cursor BYOK.app/Contents/MacOS/$binary" -verify_arch "$arch"',
+    ),
+  );
+  assert.equal(spacedPath.status, 0, spacedPath.stderr);
+
+  const invalidMutations = [
+    ['lipo "$app/Contents/MacOS/$binary -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo $app/Contents/MacOS/$binary" -verify_arch "$arch"', /invalid lipo -verify_arch command/],
+    ['lipo "   " -verify_arch "$arch"', /invalid binary path/],
+  ];
+  for (const [replacement, expectedError] of invalidMutations) {
+    const res = runCheckReleaseWithWorkflow("release.yml", releaseYaml.replace(originalLipoLine, replacement));
+    assert.notEqual(res.status, 0, `mutated lipo line should fail check-release: ${replacement}`);
     assert.match(res.stderr, expectedError);
   }
 });
