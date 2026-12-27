@@ -21,7 +21,7 @@ export function releaseAssets(version) {
 
 export function cleanReleaseNotes(rawNotes, version) {
   assert.match(version, SEMVER_RE, `Invalid release version: ${version}`);
-  const lines = rawNotes.replace(/\r\n/g, "\n").split("\n");
+  const lines = rawNotes.replace(/^\uFEFF/, "").replace(/\r\n/g, "\n").split("\n");
   assert.equal(
     lines[0],
     `# Cursor BYOK v${version}`,

@@ -40,6 +40,67 @@ test("cleanReleaseNotes rejects mismatched release note headings", () => {
   );
 });
 
+test("cleanReleaseNotes accepts a single leading UTF-8 BOM with CRLF and preserves body characters", () => {
+  const bomCrlfNotes = `\uFEFF${SAMPLE_NOTES.replace(/\n/g, "\r\n")}`;
+  const expected = cleanReleaseNotes(SAMPLE_NOTES, "3.0.0");
+  const cleaned = cleanReleaseNotes(bomCrlfNotes, "3.0.0");
+
+  assert.equal(cleaned, expected);
+  assert.ok(!cleaned.includes("\r"));
+  assert.ok(cleaned.includes("## 新增\n- 特性 A"));
+  assert.ok(cleaned.includes("## Added\n- Feature A"));
+  assert.equal(
+    renderGitHubReleaseNotes({
+      version: "3.0.0",
+      repository: "example/cursor-byok",
+      rawNotes: bomCrlfNotes,
+    }),
+    renderGitHubReleaseNotes({
+      version: "3.0.0",
+      repository: "example/cursor-byok",
+      rawNotes: SAMPLE_NOTES,
+    }),
+  );
+
+  const bodyWithInteriorBom = [
+    "\uFEFF# Cursor BYOK v3.0.0",
+    "",
+    "<!-- lang:zh-CN -->",
+    "## 新增",
+    "- 保留正文\uFEFF字符",
+    "<!-- /lang:zh-CN -->",
+    "",
+    "<!-- lang:en-US -->",
+    "## Added",
+    "- Keep body\uFEFFchar",
+    "<!-- /lang:en-US -->",
+    "",
+  ].join("\r\n");
+  assert.equal(
+    cleanReleaseNotes(bodyWithInteriorBom, "3.0.0"),
+    "## 新增\n- 保留正文\uFEFF字符\n\n## Added\n- Keep body\uFEFFchar",
+  );
+});
+
+test("cleanReleaseNotes rejects wrong version, extra BOM, or invalid heading after BOM", () => {
+  assert.throws(
+    () => cleanReleaseNotes("\uFEFF# Cursor BYOK v2.0.5\r\n\r\nbody\r\n", "3.0.0"),
+    /# Cursor BYOK v3\.0\.0/,
+  );
+  assert.throws(
+    () => cleanReleaseNotes("\uFEFF\uFEFF# Cursor BYOK v3.0.0\r\n\r\nbody\r\n", "3.0.0"),
+    /# Cursor BYOK v3\.0\.0/,
+  );
+  assert.throws(
+    () => cleanReleaseNotes("\uFEFF # Cursor BYOK v3.0.0\r\n\r\nbody\r\n", "3.0.0"),
+    /# Cursor BYOK v3\.0\.0/,
+  );
+  assert.throws(
+    () => cleanReleaseNotes("\uFEFF# Cursor BYOK v3.0\r\n\r\nbody\r\n", "3.0"),
+    /Invalid release version: 3\.0/,
+  );
+});
+
 test("renderGitHubReleaseNotes includes all six platform assets, checksums, and commit link", () => {
   const rendered = renderGitHubReleaseNotes({
     version: "3.0.0",
