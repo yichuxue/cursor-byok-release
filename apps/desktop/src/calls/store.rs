@@ -1447,4 +1447,91 @@ mod tests {
         let done = reopened.llm_call("done").await.unwrap().unwrap();
         assert_eq!(done.status, CallStatus::Completed);
     }
+
+    async fn add_at(store: &CallStore, id: &str, created_at_ms: i64) {
+        let call = sample(id, "m", PayloadStorage::Metrics);
+        store.start_llm_call(&call).await.unwrap();
+        store.rewrite_created_at(id, created_at_ms).await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn timestamp_ties_use_insertion_order_even_after_finishing_older_calls() {
+        fn ids(calls: &[LlmCallSummary]) -> Vec<&str> {
+            calls.iter().map(|call| call.call_id.as_str()).collect()
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let store = CallStore::at(dir.path().join("calls.db"));
+        let over = usize::try_from(MAX_LIST_LIMIT).unwrap() + 1;
+        assert_eq!(list_limit(0), 1);
+        assert_eq!(list_limit(over), MAX_LIST_LIMIT);
+        assert_eq!(list_limit(usize::MAX), MAX_LIST_LIMIT);
+        assert_eq!(store.llm_calls(20).await.unwrap().len(), 0);
+
+        let seed = [
+            ("old", 1_000),
+            ("t-z", 2_000),
+            ("t-a", 2_000),
+            ("t-m", 2_000),
+            ("new", 3_000),
+        ];
+        for (id, ts) in seed {
+            add_at(&store, id, ts).await;
+        }
+        let snap = store.snapshot(usize::MAX).await;
+        assert!(!snap.degraded);
+        assert_eq!(snap.storage.call_count, 5);
+        assert_eq!(ids(&snap.calls), ["new", "t-m", "t-a", "t-z", "old"]);
+        let limited = store.snapshot(2).await;
+        assert_eq!(ids(&limited.calls), ["new", "t-m"]);
+        assert_eq!(limited.storage.call_count, 5);
+
+        add_at(&store, "t-b", 2_000).await;
+        let done = CallOutcome::completed("stop").with_elapsed(5);
+        store.finish_llm_call("t-a", done).await.unwrap();
+        add_at(&store, "top", 4_000).await;
+        let after = store.llm_calls(usize::MAX).await.unwrap();
+        assert_eq!(
+            ids(&after),
+            ["top", "new", "t-b", "t-m", "t-a", "t-z", "old"]
+        );
+    }
+
+    #[tokio::test]
+    async fn retention_evicts_by_timestamp_then_rowid_and_cascades_payloads() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = CallStore::at(dir.path().join("calls.db"));
+        let mode = PayloadStorage::Detailed;
+        let json = serde_json::json!({});
+        let chunk = [BufferedLlmChunk::new(0, 1, b"ok")];
+        for (id, ts) in [("tie-z", 1_000), ("tie-a", 1_000), ("oldest", 500)] {
+            store.start_llm_call(&sample(id, "m", mode)).await.unwrap();
+            let req = store.record_llm_request(id, &json, &json, mode);
+            req.await.unwrap();
+            store.record_llm_chunks(id, &chunk, mode, ts).await.unwrap();
+            store.rewrite_created_at(id, ts).await.unwrap();
+        }
+        for i in 0..(MAX_RETAINED_CALLS - 3) {
+            let call = sample(&format!("fill-{i}"), "m", PayloadStorage::Metrics);
+            store.start_llm_call(&call).await.unwrap();
+        }
+
+        add_at(&store, "in-1", 3_000).await;
+        assert!(store.llm_call("oldest").await.unwrap().is_none());
+        assert!(store.llm_call("tie-z").await.unwrap().is_some());
+        add_at(&store, "in-2", 4_000).await;
+        for id in ["oldest", "tie-z"] {
+            assert!(store.llm_call(id).await.unwrap().is_none());
+            assert!(store.llm_call_request(id).await.unwrap().is_none());
+            assert_eq!(store.llm_call_chunks(id).await.unwrap().len(), 0);
+        }
+        assert!(store.llm_call_request("tie-a").await.unwrap().is_some());
+        assert_eq!(store.llm_call_chunks("tie-a").await.unwrap().len(), 1);
+        let st = store.storage().await.unwrap();
+        assert_eq!(st.call_count, MAX_RETAINED_CALLS);
+        assert_eq!((st.request_count, st.chunk_count), (1, 1));
+        assert_eq!(
+            store.llm_calls(usize::MAX).await.unwrap().len(),
+            usize::try_from(MAX_RETAINED_CALLS).unwrap()
+        );
+    }
 }
