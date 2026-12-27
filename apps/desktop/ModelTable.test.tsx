@@ -813,3 +813,38 @@ test("toggling a child model switch while its parent channel is muted keeps chan
     expect(app.shows("models-muted-beta")).toBe(false);
   }
 });
+
+test("model test details formats zero duration, tiny rates, singular estimates, and unavailable durations", async () => {
+  const en = ["Model test details", "First valid response", "Total duration", "Output tokens", "Average output rate"] as const;
+  const zh = ["模型测试详情", "首个有效响应", "总耗时", "输出 Token", "平均输出速度"] as const;
+  const cases: [string, Record<string, string>, string, readonly [string, string, string, string, string], readonly [string, string, string, string]][] = [
+    ["en-US", { "fixture.testMetrics": JSON.stringify({ firstValidResponseMs: 0, durationMs: 0, outputTokens: "120", tokensPerSecond: 96 }) },
+      "0ms", en, ["0 ms", "0 ms", "120 tokens", "—"]],
+    ["en-US", { "fixture.testMetrics": JSON.stringify({ firstValidResponseMs: 80, durationMs: 1250, outputTokens: "2", tokensPerSecond: 0.004 }) },
+      "1250ms", en, ["80 ms", "1250 ms", "2 tokens", "<0.01 tokens/s"]],
+    ["en-US", { "fixture.testMetrics": JSON.stringify({ firstValidResponseMs: 80, durationMs: 1250, outputTokens: "0", tokensPerSecond: 0 }) },
+      "1250ms", en, ["80 ms", "1250 ms", "0 tokens", "0 tokens/s"]],
+    ["en-US", { "fixture.estimatedTest": "yes", "fixture.testMetrics": JSON.stringify({ firstValidResponseMs: 80, durationMs: 1000, outputTokens: "1", tokensPerSecond: 1 }) },
+      "1000ms", en, ["80 ms", "1000 ms", "1 token (estimated)", "1 token/s (estimated)"]],
+    ["zh-CN", { "fixture.estimatedTest": "yes", "fixture.testMetrics": JSON.stringify({ firstValidResponseMs: null, durationMs: -1, outputTokens: "1", tokensPerSecond: 50 }) },
+      "通过", zh, ["—", "—", "1 Token (估计)", "—"]],
+  ];
+  for (const [locale, storage, badge, [dialog, ...descriptions], values] of cases) {
+    const app = await open("./src/fixtures/Desktop.tsx", {
+      platform: "macos", width: 820, height: 558, locale, clock: {}, storage,
+    });
+    await app.press("nav-models");
+    await app.press("models-test-alpha");
+    expect(app.accessibility("models-test-status-alpha")).toMatchObject({
+      role: "button", name: badge, description: dialog, disabled: false,
+    });
+    await app.press("models-test-status-alpha");
+    expect(app.accessibility("model-test-dialog")).toMatchObject({ role: "dialog", name: dialog });
+    for (const [index, id] of ["test-first-event", "test-duration", "test-output", "test-throughput"].entries()) {
+      expect(app.accessibility(id)).toMatchObject({ name: values[index], description: descriptions[index] });
+      expect(app.layout(id)).toMatchObject({ hidden: false, clipped: false });
+    }
+    await app.press("model-test-close");
+    expect(app.shows("model-test-dialog")).toBe(false);
+  }
+});
