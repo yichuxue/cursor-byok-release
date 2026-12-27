@@ -295,6 +295,7 @@ fn resolve_gemini_endpoint(parsed: &Url, model: &str) -> Result<String> {
         ));
     } else if path.ends_with(":streamGenerateContent") {
         // A complete endpoint already names its model and operation.
+        url.set_path(&path);
     } else if path.contains("/models/") && !path.ends_with("/models") {
         url.set_path(&format!("{path}:streamGenerateContent"));
     } else {
@@ -302,6 +303,7 @@ fn resolve_gemini_endpoint(parsed: &Url, model: &str) -> Result<String> {
             path.ends_with("/v1beta") || path.ends_with("/v1") || path.ends_with("/v1alpha");
         let models = path.ends_with("/models");
         let resource = format!("{model}:streamGenerateContent");
+        url.set_path(&path);
         let mut segments = url.path_segments_mut().map_err(|()| {
             Error::Config("Gemini provider base URL cannot contain path segments".into())
         })?;
@@ -313,10 +315,34 @@ fn resolve_gemini_endpoint(parsed: &Url, model: &str) -> Result<String> {
         }
         segments.push(&resource);
     }
-    if !url.query_pairs().any(|(name, _)| name == "alt") {
-        url.query_pairs_mut().append_pair("alt", "sse");
-    }
+    let query = normalize_gemini_stream_query(url.query());
+    url.set_query(Some(&query));
     Ok(url.into())
+}
+
+fn normalize_gemini_stream_query(query: Option<&str>) -> String {
+    let mut kept = Vec::new();
+    let mut has_alt = false;
+    for entry in query.unwrap_or_default().split('&') {
+        if entry.is_empty() {
+            continue;
+        }
+        if url::form_urlencoded::parse(entry.as_bytes())
+            .next()
+            .is_some_and(|(name, _)| name == "alt")
+        {
+            if !has_alt {
+                kept.push("alt=sse");
+                has_alt = true;
+            }
+        } else {
+            kept.push(entry);
+        }
+    }
+    if !has_alt {
+        kept.push("alt=sse");
+    }
+    kept.join("&")
 }
 
 fn resolve_gemini_models_url(parsed: &Url) -> String {
@@ -802,6 +828,43 @@ mod tests {
             relay_headers.get("authorization").map(String::as_str),
             Some("Bearer secret")
         );
+    }
+
+    #[test]
+    fn normalizes_gemini_stream_endpoint_paths_and_queries() {
+        let cases = [
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent//?tag=a&alt=json&q=hello%20world&tag=b&fields=candidates(content/parts)#section-1",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?tag=a&alt=sse&q=hello%20world&tag=b&fields=candidates(content/parts)#section-1",
+            ),
+            (
+                "https://relay.example/v1beta/models/gemini-2.5-pro:streamGenerateContent/?alt=json&alt=sse&%61lt=proto&k=a%2Fb&pretty#frag",
+                "https://relay.example/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&k=a%2Fb&pretty#frag",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=k%2B1#top",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=k%2B1#top",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent/?alt=sse&key=k1&alt=sse",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&key=k1",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent/#frag",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse#frag",
+            ),
+            (
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:generateContent/?alt=json&x=1#frag",
+                "https://generativelanguage.googleapis.com/v1beta/models/gemini-2.5-pro:streamGenerateContent?alt=sse&x=1#frag",
+            ),
+        ];
+        for (input, expected) in cases {
+            assert_eq!(
+                resolve_endpoint(input, ProtocolKind::Gemini, "gemini-3-pro").unwrap(),
+                expected,
+                "failed for input {input}"
+            );
+        }
     }
 
     async fn mock_sse_server(
