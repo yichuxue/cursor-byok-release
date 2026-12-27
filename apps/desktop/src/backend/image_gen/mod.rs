@@ -489,6 +489,8 @@ pub(super) fn is_content_safety_message(message: &str) -> bool {
         || lower.contains("prohibited_content")
 }
 
+const MAX_ERROR_MESSAGE_CHARS: usize = 300;
+
 pub(super) fn extract_json_error_message(bytes: &[u8]) -> Option<String> {
     let parsed: Value = serde_json::from_slice(bytes).ok()?;
     for pointer in ["/error/message", "/error", "/message", "/detail"] {
@@ -498,10 +500,60 @@ pub(super) fn extract_json_error_message(bytes: &[u8]) -> Option<String> {
             .map(str::trim)
             .filter(|text| !text.is_empty())
         {
-            return Some(text.to_owned());
+            return Some(truncate_chars(text, MAX_ERROR_MESSAGE_CHARS));
         }
     }
     None
+}
+
+#[test]
+fn extract_json_error_message_truncates_nested_unicode_and_boundary() {
+    let ascii = "a".repeat(MAX_ERROR_MESSAGE_CHARS);
+    let trimmed = format!(r#"{{"error":{{"message":"  {ascii}  "}}}}"#);
+    assert_eq!(extract_json_error_message(trimmed.as_bytes()), Some(ascii));
+
+    let nested = "b".repeat(MAX_ERROR_MESSAGE_CHARS);
+    let overlong = format!(r#"{{"error":{{"message":"{nested}XYZ"}}}}"#);
+    assert_eq!(
+        extract_json_error_message(overlong.as_bytes()),
+        Some(format!("{nested}..."))
+    );
+
+    let cjk = "图".repeat(MAX_ERROR_MESSAGE_CHARS);
+    let cjk_json = format!(r#"{{"error":{{"message":"{cjk}"}}}}"#);
+    assert_eq!(extract_json_error_message(cjk_json.as_bytes()), Some(cjk));
+
+    let emoji = "🎨".repeat(MAX_ERROR_MESSAGE_CHARS);
+    let emoji_json = format!(r#"{{"error":{{"message":"{emoji}尾"}}}}"#);
+    assert_eq!(
+        extract_json_error_message(emoji_json.as_bytes()),
+        Some(format!("{emoji}..."))
+    );
+}
+
+#[test]
+fn extract_json_error_message_handles_empty_and_fallback_priority() {
+    let extract = |raw: &str| extract_json_error_message(raw.as_bytes());
+    assert_eq!(extract(r#"{"error":{"message":"   \n\t"}}"#), None);
+    assert_eq!(extract(r#"{"error":"","message":" ","detail":""}"#), None);
+    assert_eq!(extract("not json"), None);
+
+    assert_eq!(
+        extract(r#"{"error":{"message":" nested "},"message":"top","detail":"det"}"#),
+        Some("nested".to_owned())
+    );
+    assert_eq!(
+        extract(r#"{"error":"direct","message":"top","detail":"det"}"#),
+        Some("direct".to_owned())
+    );
+    assert_eq!(
+        extract(r#"{"error":{"message":"  "},"message":"mid","detail":"det"}"#),
+        Some("mid".to_owned())
+    );
+
+    let detail = "d".repeat(MAX_ERROR_MESSAGE_CHARS);
+    let fallback = format!(r#"{{"error":500,"message":" ","detail":"{detail}!"}}"#);
+    assert_eq!(extract(&fallback), Some(format!("{detail}...")));
 }
 
 pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
