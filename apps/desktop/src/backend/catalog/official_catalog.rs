@@ -971,4 +971,110 @@ mod tests {
             OfficialCatalog::token_key(&h2)
         );
     }
+
+    #[test]
+    fn json_catalog_import_handles_empty_type_anomalies_and_slug_filtering() {
+        let byok = HashSet::from([String::from("byok-id")]);
+        for body in [
+            b"".as_slice(),
+            b"{bad",
+            b"{}",
+            br#"{"models":[]}"#,
+            br#"["x"]"#,
+            br#"{"models":null,"subagentModelConfigs":[]}"#,
+            br#"{"models":"bad"}"#,
+        ] {
+            assert!(!has_official_models_json(body));
+            assert_eq!(slugs_from_available_models_json(body, &byok).len(), 0);
+        }
+        let catalog = br#"{
+            "models": [
+                42,
+                null,
+                {"name":123,
+                 "legacySlugs":"bad"},
+                {"name":"m-main", "degradationStatus":1, "supportsAgent":true,
+                 "legacySlugs":["m-leg", "m-main", "", "default", "byok-id",7,null],
+                 "idAliases":["m-id", "m-leg",true],
+                 "variants":[{"legacySlug":"m-var"},{"legacySlug":99},null]},
+                {"name":"chat", "isChatOnly":true,
+                 "legacySlugs":["chat-leak"]},
+                {"name":"hid", "isHidden":true,
+                 "idAliases":["hid-leak"]},
+                {"name":"deg", "degradationStatus":2,
+                 "variants":[{"legacySlug":"deg-leak"}]},
+                {"name":"no-ag", "supportsAgent":false,
+                 "legacySlugs":["no-ag-leak"]}
+            ],
+            "subagentModelConfigs": {"bad":"x",
+                 "exp":{"defaultModel":"m-main","fallbackModels":["sub-fb","",42],"bestOfNDefaultModels":["sub-bon","default","byok-id"]}}
+        }"#;
+        assert!(has_official_models_json(catalog));
+        let slugs = slugs_from_available_models_json(catalog, &byok);
+        let names: Vec<&str> = slugs.iter().map(|item| item.slug.as_str()).collect();
+        let expected = ["m-id", "m-leg", "m-main", "m-var", "sub-bon", "sub-fb"];
+        assert_eq!(names, expected);
+        assert!(slugs.iter().all(|item| {
+            item.advertised && item.valid && !item.blocked && item.legacy_aliases.is_empty()
+        }));
+    }
+
+    #[test]
+    fn binary_catalog_import_handles_empty_corrupt_and_slug_filtering() {
+        let byok = HashSet::from([String::from("byok-id")]);
+        let names_only = AvailableModelsView {
+            model_names: vec!["only-name".into()],
+            ..Default::default()
+        }
+        .encode_to_vec();
+        assert!(!has_official_models(b"\xff\xff\xff"));
+        assert!(slugs_from_available_models_payload(b"\xff\xff\xff", &byok).is_err());
+        for empty in [b"".as_slice(), &names_only] {
+            assert!(!has_official_models(empty));
+            let parsed = slugs_from_available_models_payload(empty, &byok).unwrap();
+            assert_eq!(parsed.len(), 0);
+        }
+        let mut usable = UsableModelsView {
+            models: vec![UsableModelView::default()],
+        };
+        assert!(!has_usable_models(b"") && !has_usable_models(b"\xff\xff\xff"));
+        assert!(!has_usable_models(&usable.encode_to_vec()));
+        usable.models.push(UsableModelView {
+            model_id: "m1".into(),
+        });
+        assert!(has_usable_models(&usable.encode_to_vec()));
+        let strs = |xs: &[&str]| xs.iter().copied().map(str::to_owned).collect::<Vec<_>>();
+        let mut view = sample_view();
+        let main = &mut view.models[0];
+        main.degradation_status = Some(1);
+        main.id_aliases = strs(&["alias-gpt", "gpt-official", "", "default", "byok-id"]);
+        view.models.push(AvailableModelView {
+            name: "no-agent".into(),
+            supports_agent: Some(false),
+            legacy_slugs: strs(&["no-ag-leg"]),
+            id_aliases: strs(&["no-ag-id"]),
+            variants: vec![VariantView {
+                legacy_slug: Some("no-ag-var".into()),
+            }],
+            ..Default::default()
+        });
+        let explore = view.subagent_model_configs.get_mut("explore").unwrap();
+        explore.best_of_n_default_models = strs(&["best-n", "explore-default", "byok-id"]);
+        let payload = view.encode_to_vec();
+        assert!(has_official_models(&payload));
+        let slugs = slugs_from_available_models_payload(&payload, &byok).unwrap();
+        let names: Vec<&str> = slugs.iter().map(|item| item.slug.as_str()).collect();
+        assert_eq!(
+            names,
+            [
+                "alias-gpt",
+                "best-n",
+                "cursor-gpt-variant",
+                "explore-default",
+                "explore-fallback",
+                "gpt-official",
+                "legacy-gpt"
+            ]
+        );
+    }
 }
