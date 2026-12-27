@@ -68,9 +68,11 @@ impl FetchCache {
 
     fn insert(&self, provider: FetchProviderKind, url: &str, content: String) {
         let now = Instant::now();
+        let key = (provider, url.to_owned());
         let mut guard = self.entries.write();
         guard.retain(|_, entry| entry.expires_at > now);
         if guard.len() >= CACHE_CAPACITY
+            && !guard.contains_key(&key)
             && let Some(oldest_key) = guard
                 .iter()
                 .min_by_key(|(_, entry)| entry.expires_at)
@@ -79,11 +81,85 @@ impl FetchCache {
             guard.remove(&oldest_key);
         }
         guard.insert(
-            (provider, url.to_owned()),
+            key,
             CachedFetch {
                 content,
                 expires_at: now + CACHE_TTL,
             },
+        );
+    }
+}
+
+mod cache_tests {
+    #[cfg(test)]
+    use super::{
+        CACHE_CAPACITY, CACHE_TTL, CachedFetch, Duration, FetchCache,
+        FetchProviderKind::{Builtin, Jina},
+        Instant,
+    };
+
+    #[cfg(test)]
+    const EARLIEST: &str = "https://example.com/0";
+    #[cfg(test)]
+    const TARGET: &str = "https://example.com/1";
+
+    #[cfg(test)]
+    fn full_cache() -> FetchCache {
+        let mut cache = FetchCache::default();
+        let mut expires_at = Instant::now() + Duration::from_mins(2);
+        for index in 0..CACHE_CAPACITY {
+            cache.entries.get_mut().insert(
+                (Builtin, format!("https://example.com/{index}")),
+                CachedFetch {
+                    content: format!("page {index}"),
+                    expires_at,
+                },
+            );
+            expires_at += Duration::from_secs(1);
+        }
+        cache
+    }
+
+    #[test]
+    fn refreshing_at_capacity_keeps_other_entries() {
+        let cache = full_cache();
+        let before_refresh = Instant::now();
+        cache.insert(Builtin, TARGET, "refreshed".into());
+
+        assert_eq!(cache.get(Builtin, EARLIEST).as_deref(), Some("page 0"));
+        assert_eq!(cache.get(Builtin, TARGET).as_deref(), Some("refreshed"));
+        let entries = cache.entries.read();
+        assert_eq!(entries.len(), CACHE_CAPACITY);
+        assert!(
+            entries[&(Builtin, TARGET.to_owned())].expires_at >= before_refresh + CACHE_TTL,
+            "refreshing an existing key must renew its TTL"
+        );
+    }
+
+    #[test]
+    fn new_provider_at_capacity_evicts_the_earliest_expiry() {
+        let cache = full_cache();
+        cache.insert(Jina, TARGET, "jina".into());
+
+        assert_eq!(cache.entries.read().len(), CACHE_CAPACITY);
+        assert_eq!(cache.get(Builtin, EARLIEST), None);
+        assert_eq!(cache.get(Builtin, TARGET).as_deref(), Some("page 1"));
+        assert_eq!(cache.get(Jina, TARGET).as_deref(), Some("jina"));
+    }
+
+    #[test]
+    fn refreshing_also_removes_expired_entries() {
+        let cache = full_cache();
+        let expired = (Builtin, TARGET.to_owned());
+        cache.entries.write().get_mut(&expired).unwrap().expires_at = Instant::now();
+        cache.insert(Builtin, EARLIEST, "refreshed".into());
+
+        assert_eq!(cache.get(Builtin, EARLIEST).as_deref(), Some("refreshed"));
+        let entries = cache.entries.read();
+        assert_eq!(entries.len(), CACHE_CAPACITY - 1);
+        assert!(
+            !entries.contains_key(&expired),
+            "expired entry must be removed"
         );
     }
 }
