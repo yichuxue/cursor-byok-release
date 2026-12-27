@@ -22,7 +22,7 @@ pub(super) struct Parser {
     reasoning: String,
     tools: ToolCalls,
     tool_names: ToolNames,
-    final_usage: Option<ModelEvent>,
+    final_usage: Option<Usage>,
     finish: Option<FinishReason>,
     saw_done_marker: bool,
 }
@@ -57,8 +57,8 @@ impl ProtocolParser for Parser {
         if let Some(error) = event_error(&value) {
             return Err(Error::Provider(format!("OpenAI Chat error: {error}")));
         }
-        if let Some(usage) = value.get("usage").filter(|usage| !usage.is_null()) {
-            self.final_usage = Some(chat_usage(usage));
+        if let Some(usage) = value.get("usage").and_then(chat_usage) {
+            self.final_usage = Some(usage);
         }
         emit_chat_citations(&value, emit);
         let Some(choice) = value
@@ -177,7 +177,7 @@ impl ProtocolParser for Parser {
             }
         }
         if let Some(usage) = self.final_usage.take() {
-            emit(usage);
+            emit(ModelEvent::Usage(usage));
         }
         if !self.reasoning.is_empty() {
             emit(ModelEvent::ProviderReplayState(
@@ -468,23 +468,22 @@ fn event_error(value: &Value) -> Option<String> {
     super::event_error_detail(value).map(|(_, message)| message)
 }
 
-fn chat_usage(value: &Value) -> ModelEvent {
-    let usage = value.as_object();
+fn chat_usage(value: &Value) -> Option<Usage> {
+    let usage = value.as_object()?;
     let details = usage
-        .and_then(|usage| usage.get("prompt_tokens_details"))
+        .get("prompt_tokens_details")
         .and_then(Value::as_object);
     let completion = usage
-        .and_then(|usage| usage.get("completion_tokens_details"))
+        .get("completion_tokens_details")
         .and_then(Value::as_object);
-    ModelEvent::Usage(
-        Usage::new(
-            super::map_count(usage, "prompt_tokens"),
-            super::map_count(usage, "completion_tokens"),
-            super::map_count(usage, "total_tokens"),
-        )
-        .with_cache_read(super::map_count(details, "cached_tokens"))
-        .with_reasoning(super::map_count(completion, "reasoning_tokens")),
+    let parsed = Usage::new(
+        super::map_count(Some(usage), "prompt_tokens"),
+        super::map_count(Some(usage), "completion_tokens"),
+        super::map_count(Some(usage), "total_tokens"),
     )
+    .with_cache_read(super::map_count(details, "cached_tokens"))
+    .with_reasoning(super::map_count(completion, "reasoning_tokens"));
+    (parsed != Usage::default()).then_some(parsed)
 }
 
 fn map_finish(reason: &str, has_tools: SawTool) -> FinishReason {
@@ -880,5 +879,51 @@ mod tests {
             title: "Org".into(),
             text: "Snippet".into(),
         }));
+    }
+
+    #[test]
+    fn ignores_empty_and_invalid_usage_while_keeping_valid_usage() {
+        let parse = |payloads: &[&str]| {
+            collect_events(&mut Parser::new(ToolNames::default()), payloads).unwrap()
+        };
+        assert_eq!(
+            parse(&[
+                r#"{"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}"#,
+                r#"{"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5,"prompt_tokens_details":{"cached_tokens":1},"completion_tokens_details":{"reasoning_tokens":4}}}"#,
+                r#"{"usage":null}"#,
+                r#"{"usage":{}}"#,
+                r#"{"usage":"unavailable"}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":"bad","completion_tokens":-1,"prompt_tokens_details":{"cached_tokens":null},"completion_tokens_details":{"reasoning_tokens":"x"}}}"#,
+                "[DONE]",
+            ]),
+            vec![
+                ModelEvent::Usage(
+                    Usage::new(Some(3), Some(2), Some(5))
+                        .with_cache_read(Some(1))
+                        .with_reasoning(Some(4)),
+                ),
+                ModelEvent::Done(FinishReason::Stop),
+            ]
+        );
+        assert_eq!(
+            parse(&[
+                r#"{"usage":{}}"#,
+                r#"{"usage":"n/a"}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":"bad","total_tokens":-1,"other":7}}"#,
+                "[DONE]",
+            ]),
+            vec![ModelEvent::Done(FinishReason::Stop)]
+        );
+        assert_eq!(
+            parse(&[
+                r#"{"usage":{"prompt_tokens":0,"completion_tokens":0,"total_tokens":0}}"#,
+                r#"{"choices":[{"delta":{},"finish_reason":"stop"}],"usage":{}}"#,
+                "[DONE]",
+            ]),
+            vec![
+                ModelEvent::Usage(Usage::new(Some(0), Some(0), Some(0))),
+                ModelEvent::Done(FinishReason::Stop),
+            ]
+        );
     }
 }
