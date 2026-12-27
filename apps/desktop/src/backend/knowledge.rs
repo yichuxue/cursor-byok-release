@@ -460,9 +460,12 @@ fn now() -> String {
 
 #[cfg(test)]
 mod tests {
+    use super::super::{KNOWLEDGE_PATHS as PATHS, proto_response};
     use super::*;
     use crate::protocol::proto::agent::v1::CursorRuleSource;
-    use axum::{Router, http::StatusCode, routing::post};
+    use axum::{Router, extract::State, http::StatusCode, response::IntoResponse, routing::post};
+    use parking_lot::Mutex;
+    use std::{collections::VecDeque, sync::Arc};
     use tokio::{net::TcpListener, task::JoinHandle};
     use tower::ServiceExt;
 
@@ -734,5 +737,89 @@ mod tests {
                 .unwrap(),
             None
         );
+    }
+
+    enum Upd {
+        Down,
+        Reject,
+        Ok,
+    }
+
+    struct Mock {
+        log: Mutex<Vec<String>>,
+        updates: Mutex<VecDeque<Upd>>,
+    }
+
+    fn replay_router(mock: Arc<Mock>) -> Router {
+        let handle = |State(mock): State<Arc<Mock>>, uri: axum::http::Uri, body: Bytes| async move {
+            let log = &mock.log;
+            if uri.path() == PATHS[0] {
+                let msg: KnowledgeBaseAddRequest = protocol::decode_unary(&body).unwrap();
+                log.lock().push(format!("add:{}", msg.knowledge));
+                return proto_response(&KnowledgeBaseAddResponse {
+                    success: true,
+                    id: "up-1".into(),
+                });
+            }
+            if uri.path() == PATHS[2] {
+                let msg: KnowledgeBaseUpdateRequest = protocol::decode_unary(&body).unwrap();
+                log.lock().push(format!("upd:{}:{}", msg.id, msg.knowledge));
+                return match mock.updates.lock().pop_front().unwrap() {
+                    Upd::Down => StatusCode::SERVICE_UNAVAILABLE.into_response(),
+                    Upd::Reject => proto_response(&KnowledgeBaseUpdateResponse { success: false }),
+                    Upd::Ok => proto_response(&KnowledgeBaseUpdateResponse { success: true }),
+                };
+            }
+            let msg: KnowledgeBaseRemoveRequest = protocol::decode_unary(&body).unwrap();
+            log.lock().push(format!("rem:{}", msg.id));
+            proto_response(&KnowledgeBaseRemoveResponse { success: true })
+        };
+        Router::new().fallback(handle).with_state(mock)
+    }
+
+    #[tokio::test]
+    async fn offline_replay_preserves_failures_skips_completed_and_drops_rejects() {
+        let service = service();
+        let _ = offline_add(&service).await;
+        let canceled = offline_add(&service).await;
+        service
+            .run(move |store| {
+                for rule in mirror(vec![item("e1", "v2"), item("b1", "v0")]) {
+                    store.upsert(&rule)?;
+                }
+                store.record_update("missing")?;
+                store.record_update("e1")?;
+                store.remove(&canceled)?;
+                store.record_remove(&canceled)?;
+                store.record_remove("d1")?;
+                store.record_update("b1")?;
+                store.record_remove("d2")
+            })
+            .await
+            .unwrap();
+        let mock = Arc::new(Mock {
+            log: Mutex::new(Vec::new()),
+            updates: Mutex::new(VecDeque::from([Upd::Down, Upd::Ok, Upd::Reject])),
+        });
+        let server = upstream(replay_router(Arc::clone(&mock))).await;
+        let (proxy, headers) = (CursorProxy::at(&server.url), axum::http::HeaderMap::new());
+        assert!(!replay(&proxy, &headers, &service).await.unwrap());
+        assert_eq!(*mock.log.lock(), ["add:离线规则", "upd:e1:v2"]);
+        let (next, edit, added) = service
+            .run(|s| Ok((s.journal_front(), s.get("e1")?, s.get("up-1")?)))
+            .await
+            .unwrap();
+        let next = next.unwrap();
+        assert_eq!((next.op, next.id.as_str()), (JournalOp::Update, "e1"));
+        assert_eq!(edit.unwrap().knowledge, "v2");
+        assert!(added.is_some());
+        mock.log.lock().clear();
+        assert!(replay(&proxy, &headers, &service).await.unwrap());
+        assert_eq!(
+            *mock.log.lock(),
+            ["upd:e1:v2", "rem:d1", "upd:b1:v0", "rem:d2"]
+        );
+        assert_eq!(service.run(|s| Ok(s.journal_front())).await.unwrap(), None);
+        assert_eq!(mock.updates.lock().len(), 0);
     }
 }
