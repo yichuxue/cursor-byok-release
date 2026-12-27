@@ -133,3 +133,76 @@ test("hidden window stops ticking setInterval for present timed toasts and resum
   expect(app.shows("desktop-error")).toBe(false);
   expect(app.storage()["fixture.activeIntervals"]).toBe("0");
 });
+
+test("re-showing a dismissing toast keeps the new payload alive and runs its action callback", async () => {
+  const app = await desktop({ "fixture.exportFailure": "yes", "fixture.slowExport": "yes" });
+  await app.press("nav-calls");
+  await app.press("calls-export");
+  expect(app.shows("calls-export-status")).toBe(true);
+  expect(app.accessibility("calls-export-status")?.name).toContain("导出失败");
+  expect(app.shows("calls-export-dismiss")).toBe(true);
+  expect(app.shows("calls-export-cancel")).toBe(false);
+
+  // Start the exit animation on the failed toast, then immediately re-show the same id as a running export.
+  await app.press("calls-export-dismiss");
+  expect(app.shows("calls-export-status")).toBe(true);
+  await app.press("calls-export");
+  expect(app.accessibility("calls-export-status")?.name).toContain("正在选择保存位置或导出");
+  expect(app.shows("calls-export-cancel")).toBe(true);
+  expect(app.shows("calls-export-dismiss")).toBe(false);
+
+  // Finishing the old toast's exit animation cannot clear the newer version or block its action callback.
+  await app.wait(300);
+  expect(app.shows("calls-export-status")).toBe(true);
+  expect(app.accessibility("calls-export-status")?.name).toContain("正在选择保存位置或导出");
+  expect(app.shows("calls-export-cancel")).toBe(true);
+  expect(app.shows("calls-export-dismiss")).toBe(false);
+
+  await app.press("calls-export-cancel");
+  expect(app.storage()["fixture.cancelExport"]).toBe("done");
+  expect(app.accessibility("calls-export-status")?.name).toContain("已取消导出");
+  expect(app.shows("calls-export-cancel")).toBe(false);
+  expect(app.shows("calls-export-dismiss")).toBe(true);
+
+  // Replacing the persistent running toast with a timed cancelled toast restores auto-dismiss.
+  await app.hover("nav-calls");
+  await app.wait(5600);
+  expect(app.shows("calls-export-status")).toBe(false);
+  expect(app.shows("toast-viewport")).toBe(false);
+});
+
+test("replacing an exiting timed toast with a persistent action toast keeps the new payload and retry action", async () => {
+  const app = await desktop({
+    "fixture.observed": "editor",
+    "fixture.testError": "credentials unavailable",
+    "fixture.disableFailure": "yes",
+  });
+  await app.press("nav-models");
+  await app.press("models-test-alpha");
+  expect(app.shows("desktop-error")).toBe(true);
+  expect(app.accessibility("desktop-error")?.name).toContain("凭据不可用");
+  expect(app.shows("toast-dismiss-desktop-error")).toBe(true);
+  expect(app.shows("cursor-retry-disable")).toBe(false);
+
+  // Dismiss the transient credential error, then replace the same id with a persistent disable failure during exit.
+  await app.press("toast-dismiss-desktop-error");
+  expect(app.shows("desktop-error")).toBe(true);
+  await app.press("cursor-toggle");
+  expect(app.shows("desktop-error")).toBe(true);
+  expect(app.accessibility("desktop-error")?.name).toContain("未能保存关闭设置");
+  expect(app.shows("toast-dismiss-desktop-error")).toBe(false);
+  expect(app.shows("cursor-retry-disable")).toBe(true);
+
+  // Neither the old exit animation nor the old 5s timeout can clear the persistent replacement.
+  await app.wait(5600);
+  expect(app.shows("desktop-error")).toBe(true);
+  expect(app.shows("cursor-retry-disable")).toBe(true);
+
+  // The re-shown toast's action callback retries disabling and clears the error once it succeeds.
+  await app.press("cursor-retry-disable");
+  expect(JSON.parse(app.storage()["fixture.cursorWrites"])).toEqual([false, false]);
+  expect(app.shows("desktop-error")).toBe(false);
+  expect(app.shows("cursor-retry-disable")).toBe(false);
+  expect(app.shows("toast-viewport")).toBe(false);
+  expect(app.accessibility("cursor-toggle")?.checked).toBe("false");
+});
