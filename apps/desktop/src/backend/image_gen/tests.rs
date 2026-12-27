@@ -27,7 +27,7 @@ use crate::{
             mime_from_base64_prefix,
             openai::{
                 OpenAiImageEndpoint, build_multipart_body, map_aspect_ratio,
-                resolve_openai_endpoint,
+                parse_success_response, resolve_openai_endpoint,
             },
             run_generate_image, run_generate_image_response, sniff_image_mime, strip_data_uri,
         },
@@ -977,4 +977,62 @@ async fn magpie_provider_routes_prefixed_grok_image_model_with_aspect_ratio() {
     assert_eq!(sent_json["model"], "grok/grok-imagine-image");
     assert_eq!(sent_json["aspect_ratio"], "16:9");
     assert!(sent_json.get("size").is_none());
+}
+
+#[tokio::test]
+async fn openai_parse_success_response_rejects_empty_data_uri_and_falls_back_to_url() {
+    let dir = tempfile::tempdir().unwrap();
+    let providers = ProviderStore::at(dir.path().join("providers.json")).unwrap();
+    let (mock_base, recorded) = spawn_axum_mock(Arc::new(|_| {
+        (
+            StatusCode::OK,
+            vec![("content-type".to_owned(), "image/jpeg".to_owned())],
+            TINY_JPEG.to_vec(),
+        )
+    }))
+    .await;
+    let payload = |item: Value| serde_json::to_vec(&json!({ "data": [item] })).unwrap();
+    let png = BASE64_STANDARD.encode(TINY_PNG);
+    let jpg = BASE64_STANDARD.encode(TINY_JPEG);
+    let uri = format!("data:image/jpeg;base64,{jpg}");
+    let empty = "data:image/png;base64,";
+    let blank = "data:image/png;base64, \t\n ";
+
+    for (item, want) in [
+        (json!({ "url": empty }), "data URI"),
+        (json!({ "url": blank }), "data URI"),
+        (json!({ "b64_json": empty }), "neither b64_json nor url"),
+        (json!({ "b64_json": empty, "url": empty }), "data URI"),
+    ] {
+        let Err(err) = parse_success_response(&providers, &payload(item)).await else {
+            panic!("expected empty payload error");
+        };
+        assert!(err.message.contains(want), "got {:?}", err.message);
+    }
+    assert_eq!(recorded.lock().await.len(), 0);
+
+    let Ok(plain) = parse_success_response(&providers, &payload(json!({ "b64_json": png }))).await
+    else {
+        panic!("expected pure base64 success");
+    };
+    assert_eq!(plain.image_data, png);
+    assert_eq!(plain.mime_type, "image/png");
+    assert_eq!(plain.summary["source"], "b64_json");
+
+    let fallback_url = format!("{mock_base}/img.jpg");
+    for (item, source) in [
+        (json!({ "b64_json": uri }), "b64_json"),
+        (json!({ "url": uri }), "data_uri"),
+        (json!({ "b64_json": blank, "url": uri }), "data_uri"),
+        (json!({ "b64_json": " \t ", "url": uri }), "data_uri"),
+        (json!({ "b64_json": empty, "url": fallback_url }), "url"),
+    ] {
+        let Ok(image) = parse_success_response(&providers, &payload(item)).await else {
+            panic!("expected image success for source {source}");
+        };
+        assert_eq!(image.image_data, jpg);
+        assert_eq!(image.mime_type, "image/jpeg");
+        assert_eq!(image.summary["source"], source);
+    }
+    assert_eq!(recorded.lock().await.len(), 1);
 }

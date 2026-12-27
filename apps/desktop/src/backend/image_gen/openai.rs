@@ -331,7 +331,7 @@ fn parse_error_response(status: u16, bytes: &[u8]) -> ImageGenFailure {
     }
 }
 
-async fn parse_success_response(
+pub(super) async fn parse_success_response(
     providers: &ProviderStore,
     bytes: &[u8],
 ) -> std::result::Result<GeneratedImage, ImageGenFailure> {
@@ -349,13 +349,12 @@ async fn parse_success_response(
         .and_then(|items| items.first())
         .ok_or_else(|| ImageGenFailure::plain("OpenAI image response contained no images"))?;
 
-    if let Some(b64_raw) = item
+    if let Some((uri_mime, payload)) = item
         .get("b64_json")
         .and_then(Value::as_str)
-        .map(str::trim)
-        .filter(|text| !text.is_empty())
+        .map(strip_data_uri)
+        .filter(|(_, payload)| !payload.is_empty() && !payload.starts_with("data:"))
     {
-        let (uri_mime, payload) = strip_data_uri(b64_raw);
         let mime_type = uri_mime
             .and_then(normalize_mime_type)
             .or(output_format)
@@ -380,8 +379,15 @@ async fn parse_success_response(
         .map(str::trim)
         .filter(|text| !text.is_empty())
     {
-        if let (Some(uri_mime), payload) = strip_data_uri(image_url) {
-            let mime_type = normalize_mime_type(uri_mime)
+        if image_url.starts_with("data:") {
+            let (uri_mime, payload) = strip_data_uri(image_url);
+            if !image_url.contains(',') || payload.is_empty() {
+                return Err(ImageGenFailure::plain(
+                    "OpenAI image response data URI is empty",
+                ));
+            }
+            let mime_type = uri_mime
+                .and_then(normalize_mime_type)
                 .or(output_format)
                 .unwrap_or_else(|| mime_from_base64_prefix(payload))
                 .to_owned();
