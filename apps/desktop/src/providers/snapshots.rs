@@ -571,3 +571,89 @@ impl From<AddModelInput> for AddModelDraft {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::{ModelPrice, ModelPriceTier};
+    use crate::model::Usage;
+
+    fn tier(above: u64, input: f64, output: f64, read: f64, write: f64) -> ModelPriceTier {
+        ModelPriceTier {
+            above,
+            input,
+            output,
+            cache_read: read,
+            cache_write: write,
+        }
+    }
+
+    fn tiered_price() -> ModelPrice {
+        ModelPrice {
+            input: 2.0,
+            output: 8.0,
+            cache_read: 0.25,
+            cache_write: 2.5,
+            cache_write_1h: Some(5.0),
+            tiers: vec![
+                tier(500_000, 6.0, 16.0, 0.75, 7.5),
+                tier(200_000, 4.0, 12.0, 0.5, 5.0),
+            ],
+        }
+    }
+
+    fn assert_usd(got: f64, want: f64) {
+        let ok = got.is_finite() && (got - want).abs() <= f64::max(1e-9, want * 1e-12);
+        assert!(ok, "{got} != {want}");
+    }
+
+    #[test]
+    fn unsorted_tiers_and_boundaries_distinguish_cache_reads_and_write_ttls() {
+        let p = tiered_price();
+        for ([fresh, out, read, w5m, w1h], want) in [
+            ([99_999, 100_000, 40_000, 40_000, 20_000], 1.209_998),
+            ([100_000, 10_000, 40_000, 40_000, 20_000], 0.94),
+            ([299_999, 10_000, 100_000, 60_000, 40_000], 2.069_996),
+            ([300_000, 10_000, 100_000, 60_000, 40_000], 3.085),
+        ] {
+            assert_usd(p.cost_usd_detailed(fresh, out, read, w5m, w1h), want);
+        }
+    }
+
+    #[test]
+    fn cache_write_fallbacks_and_usage_split_handle_zero_none_and_clamped_1h() {
+        let mut p = tiered_price();
+        for (base_write, write_1h, want) in [(0.0, Some(7.0), 0.715), (2.5, None, 0.675)] {
+            p.cache_write = base_write;
+            p.cache_write_1h = write_1h;
+            let got = p.cost_usd_detailed(100_000, 0, 50_000, 30_000, 20_000);
+            assert_usd(got, want);
+        }
+        let p = tiered_price();
+        let openai = Usage::new(Some(250_000), Some(10_000), Some(260_000))
+            .with_cache_read(Some(50_000))
+            .with_cache_write(Some(40_000));
+        let got = p.cost_usd_for_usage(&openai, "openai", Some(90_000));
+        assert_usd(got.expect("openai"), 1.185);
+        let only_1h = Usage::new(Some(150_000), Some(0), Some(200_000));
+        let got = p.cost_usd_for_usage(&only_1h, "anthropic", Some(50_000));
+        assert_usd(got.expect("1h only"), 1.1);
+    }
+
+    #[test]
+    fn huge_inputs_saturate_prompt_total_and_guard_non_finite_or_negative_rates() {
+        let p = tiered_price();
+        let q = 1_u64 << 62;
+        let got = p.cost_usd_detailed(q, 1_u64 << 61, q, q, q);
+        assert_usd(got, (2.0_f64.powi(62) * 37.25) / 1e6);
+        let huge = Usage::new(Some(1_u64 << 61), Some(0), None)
+            .with_cache_read(Some(1_u64 << 63))
+            .with_cache_write(Some(1_u64 << 63));
+        let got = p.cost_usd_for_usage(&huge, "openai", Some(q));
+        assert_usd(got.expect("huge"), (2.0_f64.powi(62) * 27.0) / 1e6);
+        let mut bad = ModelPrice::default();
+        for rate in [f64::MAX, -1.0, f64::NAN] {
+            bad.input = rate;
+            assert_eq!(bad.cost_usd(2, 0, 0, 0).to_bits(), 0, "rate {rate}");
+        }
+    }
+}
