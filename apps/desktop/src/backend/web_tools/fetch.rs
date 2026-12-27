@@ -338,14 +338,7 @@ pub(crate) async fn fetch_andi(
         let payload = read_json_response(response, "Andi")
             .await
             .map_err(FetchFailure::other)?;
-        let data = payload.get("data").unwrap_or(&payload);
-        let content = data
-            .get("markdown")
-            .and_then(Value::as_str)
-            .or_else(|| data.get("content").and_then(Value::as_str))
-            .or_else(|| data.get("text").and_then(Value::as_str))
-            .unwrap_or("");
-        return Ok(truncate_chars(content.trim(), MAX_MARKDOWN_CHARS).to_owned());
+        return Ok(extract_andi_json_content(&payload).to_owned());
     }
     let bytes = response
         .bytes()
@@ -353,6 +346,68 @@ pub(crate) async fn fetch_andi(
         .map_err(|error| map_reqwest_error(&error))?;
     let text = String::from_utf8_lossy(&bytes);
     Ok(truncate_chars(text.trim(), MAX_MARKDOWN_CHARS).to_owned())
+}
+
+fn extract_andi_json_content(payload: &Value) -> &str {
+    let Some(source) = payload
+        .get("data")
+        .and_then(Value::as_object)
+        .or_else(|| payload.as_object())
+    else {
+        return "";
+    };
+    let content = ["markdown", "content", "text"]
+        .into_iter()
+        .find_map(|key| {
+            source
+                .get(key)
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|text| !text.is_empty())
+        })
+        .unwrap_or("");
+    truncate_chars(content, MAX_MARKDOWN_CHARS)
+}
+
+#[test]
+fn extract_andi_json_content_handles_priority_fallback_types_and_unicode() {
+    use serde_json::json;
+
+    let cases = [
+        (
+            json!({"markdown": " # Title ", "content": "b", "text": "t"}),
+            "# Title",
+        ),
+        (
+            json!({"data": {"markdown": " \t\n\u{3000}", "content": " 你好🦀 ", "text": "t"}}),
+            "你好🦀",
+        ),
+        (
+            json!({"data": {"markdown": 123, "content": ["x"], "text": " ok "}}),
+            "ok",
+        ),
+        (
+            json!({"data": null, "markdown": "  ", "content": "root"}),
+            "root",
+        ),
+        (
+            json!({"data": ["ignored"], "text": "root text"}),
+            "root text",
+        ),
+        (
+            json!({"data": {"markdown": " ", "content": null, "text": false}, "markdown": "root"}),
+            "",
+        ),
+        (json!(["not-an-object"]), ""),
+    ];
+    for (payload, expected) in cases {
+        assert_eq!(extract_andi_json_content(&payload), expected, "{payload}");
+    }
+    let oversized = format!("  {}🦀tail  ", "a".repeat(MAX_MARKDOWN_CHARS - 1));
+    let payload = json!({"text": oversized});
+    let truncated = extract_andi_json_content(&payload);
+    assert_eq!(truncated.chars().count(), MAX_MARKDOWN_CHARS, "max chars");
+    assert!(truncated.ends_with('🦀'), "utf-8 boundary");
 }
 
 pub(crate) async fn fetch_jina(
