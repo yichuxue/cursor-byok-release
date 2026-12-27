@@ -646,6 +646,9 @@ async fn first_word(
                 }
             }
             Ok(None) => {
+                if let Verdict::Failed(reason) = lines.finish() {
+                    return Err(reason);
+                }
                 if saw_bytes && let Some(recorder) = recorder {
                     recorder.event(&ModelEvent::TextDelta("ok".into())).await;
                 }
@@ -696,6 +699,11 @@ impl StreamLines {
             return Verdict::Answer;
         }
         Verdict::Pending
+    }
+
+    fn finish(&mut self) -> Verdict {
+        let line = std::mem::take(&mut self.pending);
+        judge(&String::from_utf8_lossy(&line)).unwrap_or(Verdict::Pending)
     }
 }
 
@@ -1068,6 +1076,73 @@ mod tests {
             chat.feed(b"data: {\"choices\":[{\"delta\":{\"reasoning\":\"r\"}}]}\n"),
             Verdict::Answer
         ));
+    }
+
+    fn sse_response(chunks: &[&[u8]]) -> reqwest::Response {
+        let items: Vec<std::result::Result<bytes::Bytes, std::io::Error>> = chunks
+            .iter()
+            .map(|bytes| Ok(bytes::Bytes::copy_from_slice(bytes)))
+            .collect();
+        reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(
+            futures_util::stream::iter(items),
+        )))
+    }
+
+    fn sse_prefix_response(head: Vec<u8>) -> reqwest::Response {
+        let stream = futures_util::stream::iter([
+            Ok(bytes::Bytes::from(head)),
+            Err(std::io::Error::other("stream must stop early")),
+        ]);
+        reqwest::Response::from(axum::http::Response::new(reqwest::Body::wrap_stream(
+            stream,
+        )))
+    }
+
+    #[tokio::test]
+    async fn first_word_handles_unterminated_eof_errors_and_other_endings() {
+        let payload = "data: {\"type\":\"error\",\"error\":{\"message\":\"上游拒绝\"}}".as_bytes();
+        let split = payload.iter().position(|byte| !byte.is_ascii()).unwrap() + 1;
+        let chunked_utf8 = sse_response(&[
+            b"\n\r\ndata: {\"type\":\"message_start\"}\n\n",
+            b"",
+            &payload[..split],
+            &payload[split..],
+        ]);
+        assert_eq!(
+            first_word(chunked_utf8, None).await,
+            Err("上游拒绝".to_owned())
+        );
+
+        let cr_failed = sse_response(&[
+            b"data: {\"type\":\"response.failed\",\"response\":{\"error\":{\"message\":\"quota\"}}}\r",
+        ]);
+        assert_eq!(first_word(cr_failed, None).await, Err("quota".to_owned()));
+
+        let ok_cases: &[&[&[u8]]] = &[
+            &[],
+            &[b""],
+            &[b"\n\r\n", b"   \r"],
+            &[b"event: ping"],
+            &[b"{\"choices\":[{\"message\":{\"content\":\"hi\"}}]}"],
+            &[b"data: {\"type\":\"error\""],
+            &[b"data: [DONE]"],
+            &[b"data: {\"type\":\"message_start\"}\n", b"data: [DONE]\n"],
+            &[b"data: {\"choices\":[{\"delta\":{\"content\":\"hi\"}}]}"],
+            &[
+                b"data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\ndata: {\"type\":\"error\",\"error\":{\"message\":\"late\"}}",
+            ],
+        ];
+        for case in ok_cases {
+            assert_eq!(first_word(sse_response(case), None).await, Ok(()));
+        }
+
+        let first_answer = sse_prefix_response(
+            b"data: {\"choices\":[{\"delta\":{\"content\":\"h\"}}]}\n".to_vec(),
+        );
+        assert_eq!(first_word(first_answer, None).await, Ok(()));
+
+        let capped = sse_prefix_response(vec![b'x'; MAX_PROBE_STREAM_BYTES]);
+        assert_eq!(first_word(capped, None).await, Ok(()));
     }
 
     fn probe_client() -> reqwest::Client {
