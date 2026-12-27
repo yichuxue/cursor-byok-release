@@ -24,6 +24,7 @@ const MAX_MARKDOWN_CHARS: usize = 100_000;
 const MAX_REDIRECTS: usize = 5;
 const CACHE_TTL: Duration = Duration::from_mins(5);
 const CACHE_CAPACITY: usize = 128;
+const HTML_SNIFF_PREFIX_BYTES: usize = 64;
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 
 #[derive(Debug)]
@@ -435,16 +436,9 @@ pub(crate) async fn fetch_firecrawl(
 }
 
 fn format_fetched_body(text: &str, content_type: &str, final_url: &str) -> String {
-    let trimmed_start = text.trim_start();
     let looks_html = content_type.contains("text/html")
         || content_type.contains("application/xhtml+xml")
-        || trimmed_start.len() >= 15
-            && trimmed_start[..trimmed_start.len().min(64)]
-                .to_ascii_lowercase()
-                .contains("<!doctype html")
-        || trimmed_start
-            .get(..64)
-            .is_some_and(|head| head.to_ascii_lowercase().contains("<html"));
+        || (!content_type.contains("application/json") && has_html_prefix(text));
     if looks_html {
         return html_to_markdown(text, final_url);
     }
@@ -457,6 +451,13 @@ fn format_fetched_body(text: &str, content_type: &str, final_url: &str) -> Strin
         return format!("# {final_url}\n\n```\n{text}\n```");
     }
     format!("# {final_url}\n\n{text}")
+}
+
+fn has_html_prefix(text: &str) -> bool {
+    let trimmed_start = text.trim_start();
+    let prefix_end = trimmed_start.floor_char_boundary(HTML_SNIFF_PREFIX_BYTES);
+    let head = trimmed_start[..prefix_end].to_ascii_lowercase();
+    head.contains("<!doctype html") || head.contains("<html")
 }
 
 fn is_binary_content_type(content_type: &str) -> bool {
@@ -475,5 +476,46 @@ fn map_reqwest_error(error: &reqwest::Error) -> FetchFailure {
         FetchFailure::timeout(format!("fetch timed out: {error}"))
     } else {
         FetchFailure::other(format!("fetch failed: {error}"))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{HTML_SNIFF_PREFIX_BYTES, format_fetched_body};
+
+    const URL: &str = "https://example.test/article";
+
+    #[test]
+    fn multibyte_text_crossing_the_probe_boundary_is_preserved() {
+        let plain = "中文正文".repeat(10);
+        assert!(!plain.is_char_boundary(HTML_SNIFF_PREFIX_BYTES));
+        for mime in ["text/plain", "text/markdown"] {
+            let source = format!("{plain}\n<html>example</html>");
+            assert_eq!(
+                format_fetched_body(&source, mime, URL),
+                format!("# {URL}\n\n{source}")
+            );
+        }
+        let html = format!("<html><p>{plain}</p></html>");
+        assert!(!html.is_char_boundary(HTML_SNIFF_PREFIX_BYTES));
+        assert_eq!(format_fetched_body(&html, "", URL), plain);
+    }
+
+    #[test]
+    fn detect_short_html_without_misreading_json_strings() {
+        for html in [
+            " \n<HTML><p>简短文档</p></HTML>",
+            "<!DOCTYPE html><p>简短文档</p>",
+        ] {
+            assert!(html.len() < HTML_SNIFF_PREFIX_BYTES);
+            assert_eq!(format_fetched_body(html, "text/plain", URL), "简短文档");
+        }
+        let rendered = format_fetched_body(
+            r#"{"tag":"<html>"}"#,
+            "application/json; charset=utf-8",
+            URL,
+        );
+        assert!(rendered.contains("```json"));
+        assert!(rendered.contains(r#""tag": "<html>""#));
     }
 }
