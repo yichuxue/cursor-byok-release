@@ -268,8 +268,12 @@ fn parse_probabilities(value: &Value) -> Result<BTreeMap<String, f64>> {
     match value {
         Value::Object(map) => {
             for (key, prob) in map {
+                let label = key.trim();
+                if label.is_empty() {
+                    continue;
+                }
                 if let Some(raw) = prob.as_f64() {
-                    out.insert(key.clone(), validate_probability(raw, key)?);
+                    out.insert(label.to_owned(), validate_probability(raw, label)?);
                 }
             }
         }
@@ -534,5 +538,73 @@ mod tests {
 
         let err = parse_response(b"not-json").unwrap_err();
         assert!(matches!(err, Error::Protocol(_)));
+    }
+
+    #[test]
+    fn aligns_object_and_array_probability_labels_and_choice_precedence() {
+        let expected = DecisionAnswer::Choice {
+            selected: "allow".to_owned(),
+            probabilities: BTreeMap::from([("allow".to_owned(), 0.7), ("block".to_owned(), 0.3)]),
+            confidence: None,
+        };
+        for payload in [
+            br#"{"answers":{"verdict":{"type":"choice","choice":"   ","probabilities":{"":0.99,"   ":0.95," allow ":0.7," block ":0.3}}}}"#.as_slice(),
+            br#"{"answers":{"verdict":{"type":"choice","probabilities":[{"key":"","probability":0.99},{"label":"   ","probability":0.95},{"key":" allow ","probability":0.7},{"value":" block ","probability":0.3}]}}}"#.as_slice(),
+        ] {
+            let parsed = parse_response(payload).unwrap();
+            assert_eq!(parsed.answers.get("verdict"), Some(&expected));
+        }
+
+        let explicit = parse_response(
+            br#"{"answers":{"verdict":{"type":"choice","choice":" block ","probabilities":{"":0.99," allow ":0.8}},"empty":{"type":"choice","choice":" allow ","probabilities":{"   ":0.9}}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            explicit.answers.get("verdict"),
+            Some(&DecisionAnswer::Choice {
+                selected: "block".to_owned(),
+                probabilities: BTreeMap::from([("allow".to_owned(), 0.8)]),
+                confidence: None,
+            })
+        );
+        assert_eq!(
+            explicit.answers.get("empty"),
+            Some(&DecisionAnswer::Choice {
+                selected: "allow".to_owned(),
+                probabilities: BTreeMap::new(),
+                confidence: None,
+            })
+        );
+    }
+
+    #[test]
+    fn rejects_blank_only_choice_probabilities_and_out_of_range_values() {
+        for payload in [
+            br#"{"answers":{"verdict":{"type":"choice","probabilities":{"":0.9,"   ":0.1}}}}"#.as_slice(),
+            br#"{"answers":{"verdict":{"type":"choice","probabilities":[{"key":"","probability":0.9},{"label":"   ","probability":0.1}]}}}"#.as_slice(),
+        ] {
+            let err = parse_response(payload).unwrap_err();
+            assert!(
+                matches!(&err, Error::Protocol(msg) if msg.contains("missing selected label")),
+                "{err:?}"
+            );
+        }
+
+        for (payload, expected_msg) in [
+            (
+                br#"{"answers":{"verdict":{"type":"choice","choice":"block","probabilities":{" allow ":1.5}}}}"#.as_slice(),
+                "for 'allow' out of range",
+            ),
+            (
+                br#"{"answers":{"verdict":{"type":"choice","probabilities":[{"key":" block ","probability":-0.1}]}}}"#.as_slice(),
+                "for 'block' out of range",
+            ),
+        ] {
+            let err = parse_response(payload).unwrap_err();
+            assert!(
+                matches!(&err, Error::Protocol(msg) if msg.contains(expected_msg)),
+                "{err:?}"
+            );
+        }
     }
 }
