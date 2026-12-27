@@ -382,13 +382,65 @@ pub(crate) async fn fetch_jina(
     let payload = read_json_response(response, "Jina")
         .await
         .map_err(FetchFailure::other)?;
-    let data = payload.get("data").unwrap_or(&payload);
-    let content = data
-        .get("content")
-        .and_then(Value::as_str)
-        .or_else(|| data.get("text").and_then(Value::as_str))
+    Ok(extract_reader_content(&payload, &["content", "text"]))
+}
+
+fn extract_reader_content(payload: &Value, fields: &[&str]) -> String {
+    let source = match payload.get("data") {
+        Some(data) if data.is_object() => data,
+        _ => payload,
+    };
+    let content = fields
+        .iter()
+        .find_map(|&key| {
+            source
+                .get(key)
+                .and_then(Value::as_str)
+                .filter(|text| !text.trim().is_empty())
+        })
         .unwrap_or("");
-    Ok(truncate_chars(content, MAX_MARKDOWN_CHARS).to_owned())
+    truncate_chars(content, MAX_MARKDOWN_CHARS).to_owned()
+}
+
+#[cfg(test)]
+#[test]
+fn extract_reader_content_handles_fallbacks_indentation_and_unicode() {
+    let parse = |raw: &str| serde_json::from_str::<Value>(raw).expect("valid json");
+    let jina = |raw: &str| extract_reader_content(&parse(raw), &["content", "text"]);
+    let fc = |raw: &str| extract_reader_content(&parse(raw), &["markdown", "content"]);
+
+    for (raw, want) in [
+        (r#"{"data":{"content":" \t\n","text":"  fb"}}"#, "  fb"),
+        (r#"{"data":{"content":123,"text":"ok"}}"#, "ok"),
+        (r#"{"data":null,"content":" ","text":"root"}"#, "root"),
+        (r#"{"data":[1],"content":"root"}"#, "root"),
+        (r#"{"data":{"content":"in"},"content":"out"}"#, "in"),
+    ] {
+        assert_eq!(jina(raw), want, "jina {raw}");
+    }
+    for (raw, want) in [
+        (
+            r#"{"data":{"markdown":"\u3000","content":"    a\n  - b"}}"#,
+            "    a\n  - b",
+        ),
+        (r#"{"data":{"markdown":[1],"content":false}}"#, ""),
+        (
+            r#"{"data":"raw","markdown":"    # 标题 🦀"}"#,
+            "    # 标题 🦀",
+        ),
+        (r#"{"markdown":"root"}"#, "root"),
+    ] {
+        assert_eq!(fc(raw), want, "firecrawl {raw}");
+    }
+
+    let oversized = format!("  {}", "汉🦀".repeat(MAX_MARKDOWN_CHARS));
+    let payload = serde_json::json!({ "data": { "markdown": oversized } });
+    let truncated = extract_reader_content(&payload, &["markdown", "content"]);
+    assert_eq!(truncated.chars().count(), MAX_MARKDOWN_CHARS, "max chars");
+    assert!(
+        truncated.starts_with("  汉🦀") && truncated.ends_with('🦀'),
+        "utf8 indent"
+    );
 }
 
 pub(crate) async fn fetch_firecrawl(
@@ -425,13 +477,7 @@ pub(crate) async fn fetch_firecrawl(
     let payload = read_json_response(response, "Firecrawl")
         .await
         .map_err(FetchFailure::other)?;
-    let data = payload.get("data").unwrap_or(&payload);
-    let content = data
-        .get("markdown")
-        .and_then(Value::as_str)
-        .or_else(|| data.get("content").and_then(Value::as_str))
-        .unwrap_or("");
-    Ok(truncate_chars(content, MAX_MARKDOWN_CHARS).to_owned())
+    Ok(extract_reader_content(&payload, &["markdown", "content"]))
 }
 
 fn format_fetched_body(text: &str, content_type: &str, final_url: &str) -> String {
