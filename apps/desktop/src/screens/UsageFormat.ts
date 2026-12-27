@@ -6,10 +6,13 @@ const units = [
 ] as const;
 
 export function compact(value: number) {
-  const unit = units.find(([threshold]) => value >= threshold);
-  if (!unit) return String(value);
-  const scaled = value / unit[0];
-  return `${scaled.toFixed(scaled < 100 ? 1 : 0).replace(/\.0$/, "")}${unit[1]}`;
+  const index = units.findIndex(([threshold]) => value >= threshold);
+  if (index < 0) return String(value);
+  const [threshold, suffix] = units[index];
+  const scaled = value / threshold;
+  const rounded = scaled.toFixed(scaled < 100 ? 1 : 0).replace(/\.0$/, "");
+  if (rounded === "1000" && index > 0) return `1${units[index - 1][1]}`;
+  return `${rounded}${suffix}`;
 }
 
 export function estimatedCost(value: number, unknown: number, calls: number) {
