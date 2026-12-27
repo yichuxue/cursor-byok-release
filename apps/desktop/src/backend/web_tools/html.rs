@@ -51,23 +51,25 @@ pub(crate) fn parse_duckduckgo_html(html: &str, max_results: usize) -> Vec<Parse
     refs
 }
 
+const MAX_ENTITY_LOOKAHEAD_BYTES: usize = 12;
+
 /// Decodes common named and numeric HTML entities.
 pub(crate) fn decode_html_entities(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut rest = input;
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
-        let after = &rest[amp..];
-        if let Some(semi) = after.find(';')
-            && semi <= 12
-            && let Some(decoded) = decode_entity(&after[1..semi])
+        let after_amp = &rest[amp + 1..];
+        let lookahead_end = floor_char_boundary(after_amp, MAX_ENTITY_LOOKAHEAD_BYTES);
+        if let Some(semi) = after_amp[..lookahead_end].find(';')
+            && let Some(decoded) = decode_entity(&after_amp[..semi])
         {
             out.push_str(&decoded);
-            rest = &after[semi + 1..];
+            rest = &after_amp[semi + 1..];
             continue;
         }
         out.push('&');
-        rest = &rest[amp + 1..];
+        rest = after_amp;
     }
     out.push_str(rest);
     out
@@ -100,6 +102,43 @@ fn decode_entity(entity: &str) -> Option<String> {
         _ => return None,
     };
     Some(ch.to_string())
+}
+
+#[test]
+fn decode_html_entities_bounds_lookahead_and_preserves_utf8() {
+    // Mixed Chinese with named, numeric, and unknown entities.
+    assert_eq!(
+        decode_html_entities("中文&amp;测试&unknown;内容&#x4E2D;文"),
+        "中文&测试&unknown;内容中文"
+    );
+    assert_eq!(decode_html_entities("&中;&apos;"), "&中;'");
+
+    // Multi-byte Chinese characters at all three UTF-8 alignments across the 12-byte boundary.
+    assert_eq!(decode_html_entities("&中中中中;后&lt;"), "&中中中中;后<");
+    assert_eq!(decode_html_entities("&a中中中中;后&gt;"), "&a中中中中;后>");
+    assert_eq!(
+        decode_html_entities("&ab中中中中;后&quot;"),
+        "&ab中中中中;后\""
+    );
+
+    // Consecutive ampersands with valid, unknown, empty, and trailing cases.
+    assert_eq!(decode_html_entities("&&&&amp;"), "&&&&");
+    assert_eq!(
+        decode_html_entities("&&&unknown;&lt;&;&&&"),
+        "&&&unknown;<&;&&&"
+    );
+    let many_amps = "&".repeat(64);
+    assert_eq!(decode_html_entities(&many_amps), many_amps);
+    assert_eq!(
+        decode_html_entities(&format!("{many_amps}&amp;中文")),
+        format!("{many_amps}&中文")
+    );
+
+    // Exact 12-byte lookahead boundary after '&' (12 bytes decodes, 13 bytes stays raw).
+    assert_eq!(decode_html_entities("&#0000000065;尾"), "A尾");
+    assert_eq!(decode_html_entities("&#00000000065;尾"), "&#00000000065;尾");
+    assert_eq!(decode_html_entities("&#x00001F600;"), "😀");
+    assert_eq!(decode_html_entities("&#x000001F600;"), "&#x000001F600;");
 }
 
 fn find_anchor_with_class(haystack: &str, target_class: &str) -> Option<usize> {
