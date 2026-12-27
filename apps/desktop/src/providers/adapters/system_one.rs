@@ -324,12 +324,12 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     let obj = value.as_object()?;
     let explicit_input = obj
         .get("prompt_tokens")
-        .or_else(|| obj.get("input_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("input_tokens").and_then(Value::as_u64));
     let explicit_output = obj
         .get("completion_tokens")
-        .or_else(|| obj.get("output_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("output_tokens").and_then(Value::as_u64));
     let total_tokens = obj.get("total_tokens").and_then(Value::as_u64);
 
     let output_tokens = explicit_output.or_else(|| explicit_input.map(|_| 0));
@@ -342,8 +342,8 @@ fn parse_usage(value: &Value) -> Option<Usage> {
     });
     let cache_read = value
         .pointer("/prompt_tokens_details/cached_tokens")
-        .or_else(|| obj.get("cache_read_tokens"))
-        .and_then(Value::as_u64);
+        .and_then(Value::as_u64)
+        .or_else(|| obj.get("cache_read_tokens").and_then(Value::as_u64));
     let cache_write = obj.get("cache_write_tokens").and_then(Value::as_u64);
 
     if input_tokens.is_none()
@@ -414,6 +414,63 @@ mod tests {
             body["questions"]["verdict"]["criteria"]["allow"],
             "Safe to run"
         );
+    }
+
+    #[test]
+    fn parses_usage_explicit_zero_alias_fallbacks_defaults_and_saturation() {
+        assert_eq!(
+            parse_usage(&json!({
+                "prompt_tokens": 0, "input_tokens": 50,
+                "completion_tokens": 0, "output_tokens": 7,
+                "prompt_tokens_details": { "cached_tokens": 0 }, "cache_read_tokens": 9,
+            })),
+            Some(Usage::new(Some(0), Some(0), Some(0)).with_cache_read(Some(0)))
+        );
+        assert_eq!(
+            parse_usage(&json!({
+                "prompt_tokens": null, "input_tokens": 11,
+                "completion_tokens": null, "output_tokens": 2,
+                "prompt_tokens_details": { "cached_tokens": null },
+                "cache_read_tokens": 4, "cache_write_tokens": 3,
+            })),
+            Some(
+                Usage::new(Some(11), Some(2), Some(13))
+                    .with_cache_read(Some(4))
+                    .with_cache_write(Some(3))
+            )
+        );
+        assert_eq!(
+            parse_usage(&json!({
+                "prompt_tokens": "bad", "input_tokens": 15,
+                "completion_tokens": -1, "output_tokens": 3,
+                "prompt_tokens_details": { "cached_tokens": 1.5 }, "cache_read_tokens": 5,
+            })),
+            Some(Usage::new(Some(15), Some(3), Some(18)).with_cache_read(Some(5)))
+        );
+        assert_eq!(
+            parse_usage(&json!({ "prompt_tokens": 25 })),
+            Some(Usage::new(Some(25), Some(0), Some(25)))
+        );
+        assert_eq!(
+            parse_usage(&json!({ "total_tokens": 30, "output_tokens": 4 })),
+            Some(Usage::new(Some(26), Some(4), Some(30)))
+        );
+        assert_eq!(
+            parse_usage(&json!({ "total_tokens": 5, "output_tokens": 12 })),
+            Some(Usage::new(Some(0), Some(12), Some(5)))
+        );
+        assert_eq!(
+            parse_usage(&json!({ "prompt_tokens": u64::MAX, "completion_tokens": 5 })),
+            Some(Usage::new(Some(u64::MAX), Some(5), Some(u64::MAX)))
+        );
+        assert_eq!(
+            parse_usage(&json!({
+                "prompt_tokens": null, "completion_tokens": "bad",
+                "prompt_tokens_details": { "cached_tokens": -1 },
+            })),
+            None
+        );
+        assert_eq!(parse_usage(&json!(null)), None);
     }
 
     #[test]
