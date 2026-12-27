@@ -57,14 +57,14 @@ fn write_inner(
         fs::create_dir_all(parent)?;
     }
     let temporary = temporary_path(path);
-    // Every step after the temporary exists is covered by the guard, so a failed
-    // write, chmod or rename cannot leave a stray temporary behind.
-    let guard = TemporaryFile { path: &temporary };
     let mode = match mode {
         ModeSource::Preserve => existing_mode(path)?,
         ModeSource::Explicit(mode) => Some(mode),
     };
-    write_file(&temporary, data, mode)?;
+    let guard = write_file(&temporary, mode, |mut file| {
+        io::Write::write_all(&mut file, data)?;
+        file.sync_all()
+    })?;
     if let Some(expected) = expected
         && (!fs::symlink_metadata(path)?.is_file() || fs::read(path)? != expected)
     {
@@ -105,35 +105,30 @@ fn existing_mode(_path: &Path) -> io::Result<Option<u32>> {
     Ok(None)
 }
 
-fn write_file(path: &Path, data: &[u8], mode: Option<u32>) -> io::Result<()> {
+fn write_file(
+    path: &Path,
+    mode: Option<u32>,
+    populate: impl FnOnce(fs::File) -> io::Result<()>,
+) -> io::Result<TemporaryFile<'_>> {
+    let file = create_temporary(path, mode)?;
+    // Own cleanup only after `create_new` succeeds; write/sync/rename errors still clean up.
+    let guard = TemporaryFile { path };
+    populate(file)?;
+    Ok(guard)
+}
+
+fn create_temporary(path: &Path, mode: Option<u32>) -> io::Result<fs::File> {
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Set private permissions at creation, before any bytes are visible.
     #[cfg(unix)]
-    {
-        use std::io::Write as _;
+    if let Some(mode) = mode {
         use std::os::unix::fs::OpenOptionsExt;
-        let mut options = fs::OpenOptions::new();
-        options.write(true).create_new(true);
-        // `create_new` plus an initial mode means the file never exists with the
-        // umask default, so a 0600 replacement cannot be read mid-write.
-        if let Some(mode) = mode {
-            options.mode(mode);
-        }
-        let mut file = options.open(path)?;
-        file.write_all(data)?;
-        file.sync_all()
+        options.mode(mode);
     }
     #[cfg(not(unix))]
-    {
-        use std::io::Write as _;
-        // Windows keeps ACLs; a new file inherits the parent directory's, which is
-        // the same answer `fs::write` gives, so there is no mode to apply here.
-        let _ = mode;
-        let mut file = fs::OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(path)?;
-        file.write_all(data)?;
-        file.sync_all()
-    }
+    let _ = mode;
+    options.open(path)
 }
 
 fn replace(temporary: &Path, path: &Path) -> io::Result<()> {
@@ -153,6 +148,7 @@ fn temporary_path(path: &Path) -> PathBuf {
 }
 
 /// Removes the temporary file unless the write completed and renamed it away.
+#[derive(Debug)]
 struct TemporaryFile<'a> {
     path: &'a Path,
 }
@@ -244,5 +240,36 @@ mod tests {
             .filter(|entry| entry.file_name().to_string_lossy().contains(".tmp"))
             .count();
         assert_eq!(left_over, 0, "a failed write must clean its temporary");
+    }
+
+    #[test]
+    fn existing_temporary_is_preserved_on_collision() {
+        let dir = tempfile::tempdir().unwrap();
+        let temp = dir.path().join(".state.json.fixed.tmp");
+        fs::write(&temp, b"other writer").unwrap();
+        let err =
+            write_file(&temp, None, |_| panic!("must not open an existing file")).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::AlreadyExists);
+        assert_eq!(fs::read(&temp).unwrap(), b"other writer");
+    }
+
+    #[test]
+    fn write_sync_and_rename_failures_remove_created_temporary() {
+        let dir = tempfile::tempdir().unwrap();
+        let failed = dir.path().join(".state.json.fail.tmp");
+        let mut created = false;
+        let err = write_file(&failed, None, |mut file| {
+            io::Write::write_all(&mut file, b"partial")?;
+            created = failed.exists();
+            Err(io::Error::other("simulated write or sync failure"))
+        })
+        .unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::Other);
+        assert!(created && !failed.exists(), "failed write must clean up");
+        let target = dir.path().join("target");
+        fs::create_dir(&target).unwrap();
+        assert!(write_with_mode(&target, b"data", 0o600).is_err());
+        assert!(target.is_dir());
+        assert_eq!(fs::read_dir(dir.path()).unwrap().count(), 1);
     }
 }
