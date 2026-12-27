@@ -478,7 +478,8 @@ fn detect_windows_proxy() -> ProxySnapshot {
 #[cfg(test)]
 mod tests {
     use super::{
-        ProxySnapshot, is_local_bypass_host, normalize_proxy_url, parse_windows_proxy_values,
+        ProxySnapshot, is_local_bypass_host, normalize_no_proxy_entry, normalize_proxy_url,
+        parse_windows_proxy_values,
     };
     use std::collections::BTreeMap;
     use url::Url;
@@ -518,6 +519,125 @@ mod tests {
                 "expected proxied routing for {remote}"
             );
         }
+    }
+
+    #[test]
+    fn keeps_local_bypass_boundaries_separate_from_adjacent_hosts() {
+        for local in [
+            "http://LOCALHOST.",
+            "http://service.localhost.",
+            "http://0.0.0.0",
+            "http://10.0.0.0",
+            "http://10.255.255.255",
+            "http://172.16.0.0",
+            "http://172.31.255.255",
+            "http://192.168.0.0",
+            "http://192.168.255.255",
+            "http://169.254.0.0",
+            "http://169.254.255.255",
+            "http://[::]",
+            "http://[::ffff:127.0.0.1]",
+            "http://[::ffff:10.255.255.255]",
+            "http://[fe80::]",
+            "http://[febf:ffff:ffff:ffff:ffff:ffff:ffff:ffff]",
+            "http://[fc00::]",
+            "http://[fdff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]",
+        ] {
+            let url = Url::parse(local).expect("valid local boundary url");
+            assert!(
+                is_local_bypass_host(&url),
+                "expected local boundary to bypass for {local}"
+            );
+        }
+
+        for remote in [
+            "http://localhost.example",
+            "http://9.255.255.255",
+            "http://11.0.0.0",
+            "http://172.15.255.255",
+            "http://172.32.0.0",
+            "http://192.167.255.255",
+            "http://192.169.0.0",
+            "http://169.253.255.255",
+            "http://169.255.0.0",
+            "http://[::ffff:8.8.8.8]",
+            "http://[fe7f:ffff:ffff:ffff:ffff:ffff:ffff:ffff]",
+            "http://[fec0::]",
+            "http://[fbff:ffff:ffff:ffff:ffff:ffff:ffff:ffff]",
+            "http://[fe00::]",
+        ] {
+            let url = Url::parse(remote).expect("valid remote boundary url");
+            assert!(
+                !is_local_bypass_host(&url),
+                "expected adjacent host to use proxy for {remote}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalizes_proxy_urls_at_port_and_ipv6_boundaries() {
+        assert_eq!(
+            normalize_proxy_url(" 127.0.0.1:1 ", "http"),
+            Some("http://127.0.0.1:1".to_owned())
+        );
+        assert_eq!(
+            normalize_proxy_url("https://proxy.example:65535", "http"),
+            Some("https://proxy.example:65535".to_owned())
+        );
+        assert_eq!(
+            normalize_proxy_url("[::1]:7890", "http"),
+            Some("http://[::1]:7890".to_owned())
+        );
+        assert_eq!(
+            normalize_proxy_url("http://proxy.example:65536", "http"),
+            None
+        );
+        assert_eq!(normalize_proxy_url("http://:8080", "http"), None);
+    }
+
+    #[test]
+    fn normalizes_no_proxy_wildcards_and_deduplicates_entries() {
+        assert_eq!(normalize_no_proxy_entry("*.example.com"), ".example.com");
+        assert_eq!(normalize_no_proxy_entry("*example.com"), ".example.com");
+        assert_eq!(normalize_no_proxy_entry("example.com"), "example.com");
+        assert_eq!(normalize_no_proxy_entry("*"), "*");
+
+        let env = BTreeMap::from([
+            (
+                "NO_PROXY".to_owned(),
+                " *.Example.com, internal.test:8080 ; ; LOCALHOST ".to_owned(),
+            ),
+            (
+                "no_proxy".to_owned(),
+                "*.example.COM,INTERNAL.TEST:8080".to_owned(),
+            ),
+        ]);
+        let snapshot = ProxySnapshot::from_env_map(&env);
+        assert_eq!(
+            snapshot.no_proxy,
+            vec![
+                ".Example.com".to_owned(),
+                "internal.test:8080".to_owned(),
+                "LOCALHOST".to_owned(),
+            ]
+        );
+
+        let empty = ProxySnapshot::from_env_map(&BTreeMap::from([(
+            "NO_PROXY".to_owned(),
+            " , ; ".to_owned(),
+        )]));
+        assert_eq!(empty.no_proxy.len(), 0);
+
+        let merged = snapshot.merged_no_proxy_string();
+        assert_eq!(
+            merged
+                .split(',')
+                .filter(|entry| entry.eq_ignore_ascii_case("localhost"))
+                .count(),
+            1
+        );
+        assert!(merged.contains(".Example.com"));
+        assert!(merged.contains("internal.test:8080"));
     }
 
     #[test]
