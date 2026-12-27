@@ -430,4 +430,65 @@ mod tests {
             "healthy subscriber must continue receiving frames"
         );
     }
+
+    #[test]
+    fn offer_live_skips_heartbeat_at_critical_capacity_without_evicting_subscriber() {
+        let hub = OutputHub::new();
+        let (slow_sender, mut slow) = mpsc::channel(2);
+        let (fast_sender, mut fast) = mpsc::channel(2);
+        hub.state.lock().subscribers.extend([
+            Subscriber {
+                sender: slow_sender,
+            },
+            Subscriber {
+                sender: fast_sender,
+            },
+        ]);
+
+        // Fill slow to its 1-slot reserved boundary while fast stays drained.
+        assert!(hub.emit(Bytes::from_static(b"d1")), "emit d1");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"d1")), "fast d1");
+
+        // Heartbeat at critical capacity is skipped for slow without kicking it,
+        // while the fast subscriber still receives it.
+        assert!(hub.emit_live(&Bytes::from_static(b"hb1")), "emit hb1");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"hb1")), "fast hb1");
+        assert_eq!(hub.lagged(), 0, "skipped hb must not increment lagged");
+        assert_eq!(
+            hub.state.lock().subscribers.len(),
+            2,
+            "keep slow subscriber"
+        );
+
+        // Draining slow confirms hb1 was not queued and frees capacity for live frames.
+        assert_eq!(slow.try_recv(), Ok(Bytes::from_static(b"d1")), "slow d1");
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Empty),
+            "skipped hb must not occupy the reserved error slot"
+        );
+        assert!(hub.emit_live(&Bytes::from_static(b"hb2")), "emit hb2");
+        assert_eq!(slow.try_recv(), Ok(Bytes::from_static(b"hb2")), "slow hb2");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"hb2")), "fast hb2");
+
+        // Refill slow to critical capacity, skip another heartbeat, then overflow with
+        // a durable frame to verify the reserved slot still delivers `unavailable`.
+        assert!(hub.emit(Bytes::from_static(b"d2")), "emit d2");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"d2")), "fast d2");
+        assert!(hub.emit_live(&Bytes::from_static(b"hb3")), "emit hb3");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"hb3")), "fast hb3");
+        assert!(hub.emit(Bytes::from_static(b"d3")), "emit d3");
+        assert_eq!(fast.try_recv(), Ok(Bytes::from_static(b"d3")), "fast d3");
+        assert_eq!(hub.lagged(), 1, "durable overflow must increment lagged");
+        assert_eq!(hub.state.lock().subscribers.len(), 1, "drop only slow");
+
+        assert_eq!(slow.try_recv(), Ok(Bytes::from_static(b"d2")), "slow d2");
+        let terminal = slow.try_recv().expect("reserved unavailable frame");
+        assert_unavailable_end_stream(&terminal);
+        assert_eq!(
+            slow.try_recv(),
+            Err(mpsc::error::TryRecvError::Disconnected),
+            "lagged subscriber must close after unavailable frame"
+        );
+    }
 }
