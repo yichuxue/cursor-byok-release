@@ -300,4 +300,83 @@ mod tests {
         let restored = patch(&patched, &parse(bom_crlf).unwrap(), &managed).unwrap();
         assert_eq!(restored, bom_crlf);
     }
+
+    #[test]
+    fn parses_empty_documents_as_empty_objects() {
+        for text in ["", " \n\t", "\u{feff}\r\n"] {
+            let items = parse(text).unwrap();
+            assert_eq!(items.len(), 0, "{text:?}");
+        }
+    }
+
+    #[test]
+    fn patches_nested_object_without_consuming_following_properties() {
+        let text = r#"{
+  "editor": {
+    "formatOnSave": true,
+    "language": {"rust": {"format": "on"},},
+  },
+  "http.proxy": "old"
+}"#;
+        let mut target = parse(text).unwrap();
+        target.insert(
+            "editor".into(),
+            json!({
+                "formatOnSave": false,
+                "language": {"rust": {"format": "off"}},
+            }),
+        );
+        let patched = patch(text, &target, &managed_set(&["editor"])).unwrap();
+
+        assert_eq!(parse(&patched).unwrap(), target);
+        assert!(patched.contains("\"http.proxy\": \"old\""), "{patched}");
+    }
+
+    #[test]
+    fn treats_comment_markers_inside_strings_as_string_content() {
+        let text = r#"{
+  "http.proxy": "http://user:pa//ss@example.test/*literal*/?q=//",
+  "label": "text /* not comment */ // still text"
+}"#;
+        let parsed = parse(text).unwrap();
+        assert_eq!(
+            parsed.get("http.proxy"),
+            Some(&json!("http://user:pa//ss@example.test/*literal*/?q=//"))
+        );
+        assert_eq!(
+            parsed.get("label"),
+            Some(&json!("text /* not comment */ // still text"))
+        );
+
+        let mut target = parsed;
+        target.insert("http.proxy".into(), json!("http://127.0.0.1:41000"));
+        let patched = patch(text, &target, &managed_set(&["http.proxy"])).unwrap();
+        assert_eq!(parse(&patched).unwrap(), target);
+    }
+
+    #[test]
+    fn preserves_trailing_commas_in_unmanaged_nested_values() {
+        let text = r#"{
+  "nested": {"items": [1, {"enabled": true,},],},
+  "http.proxy": "old",
+}"#;
+        let mut target = parse(text).unwrap();
+        target.insert("http.proxy".into(), json!("new"));
+
+        let patched = patch(text, &target, &managed_set(&["http.proxy"])).unwrap();
+
+        assert_eq!(parse(&patched).unwrap(), target);
+        assert!(
+            patched.contains("\"items\": [1, {\"enabled\": true,},],"),
+            "{patched}"
+        );
+    }
+
+    #[test]
+    fn reports_parse_error_line_and_column() {
+        let error = parse("{\n  \"http.proxy\":,\n}").expect_err("invalid value should fail");
+        let message = error.to_string();
+
+        assert!(message.contains("line 2 column 16"), "{message}");
+    }
 }
