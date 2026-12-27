@@ -343,32 +343,32 @@ fn resolve_gemini_models_url(parsed: &Url) -> String {
 }
 
 pub(crate) fn resolve_models_url(base_url: &str, protocol: ProtocolKind) -> Result<String> {
-    let trimmed = base_url.trim().trim_end_matches('/');
-    let parsed = Url::parse(trimmed)
+    let mut parsed = Url::parse(base_url.trim())
         .map_err(|error| Error::Config(format!("invalid provider base URL: {error}")))?;
     if protocol == ProtocolKind::Gemini {
         return Ok(resolve_gemini_models_url(&parsed));
     }
-    if trimmed.ends_with("/models") {
-        return Ok(trimmed.to_owned());
-    }
-    for suffix in [
+    let path = parsed.path().trim_end_matches('/');
+    let models_path = if path.ends_with("/models") {
+        path.to_owned()
+    } else if let Some(prefix) = [
         "/chat/completions",
         "/responses",
         "/messages",
         "/systemone",
         "/decisions",
-    ] {
-        if let Some(prefix) = trimmed.strip_suffix(suffix) {
-            return Ok(format!("{prefix}/models"));
-        }
-    }
-    let path = parsed.path().trim_end_matches('/');
-    if path.is_empty() {
-        Ok(format!("{trimmed}/v1/models"))
+    ]
+    .into_iter()
+    .find_map(|suffix| path.strip_suffix(suffix))
+    {
+        format!("{prefix}/models")
+    } else if path.is_empty() {
+        "/v1/models".to_owned()
     } else {
-        Ok(format!("{trimmed}/models"))
-    }
+        format!("{path}/models")
+    };
+    parsed.set_path(&models_path);
+    Ok(parsed.into())
 }
 
 const SESSION_ID_PLACEHOLDER: &str = "{{SessionId}}";
@@ -662,6 +662,54 @@ mod tests {
     };
     use futures_util::StreamExt;
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
+
+    #[test]
+    fn resolves_non_gemini_models_url_preserving_query_and_fragment() {
+        for (input, protocol, expected) in [
+            (
+                "https://api.openai.com?next=/models",
+                ProtocolKind::OpenAiChat,
+                "https://api.openai.com/v1/models?next=/models",
+            ),
+            (
+                "https://api.openai.com/v1/models/?api-version=2025-01-01#frag",
+                ProtocolKind::OpenAiChat,
+                "https://api.openai.com/v1/models?api-version=2025-01-01#frag",
+            ),
+            (
+                "https://gateway.example/openai/chat/completions?tag=a&tag=b&p=x%2Fy/&dir=foo/",
+                ProtocolKind::OpenAiChat,
+                "https://gateway.example/openai/models?tag=a&tag=b&p=x%2Fy/&dir=foo/",
+            ),
+            (
+                "https://gateway.example/v1/responses/?v=1#top",
+                ProtocolKind::OpenAiResponses,
+                "https://gateway.example/v1/models?v=1#top",
+            ),
+            (
+                "https://api.anthropic.com/v1/messages#section",
+                ProtocolKind::Anthropic,
+                "https://api.anthropic.com/v1/models#section",
+            ),
+            (
+                "https://openrouter.ai/api/v1/systemone?a=1&a=2#frag",
+                ProtocolKind::SystemOne,
+                "https://openrouter.ai/api/v1/models?a=1&a=2#frag",
+            ),
+            (
+                "https://openrouter.ai/api/alpha/decisions?dir=a/",
+                ProtocolKind::SystemOne,
+                "https://openrouter.ai/api/alpha/models?dir=a/",
+            ),
+            (
+                "https://gateway.example/proxy?next=/chat/completions",
+                ProtocolKind::OpenAiChat,
+                "https://gateway.example/proxy/models?next=/chat/completions",
+            ),
+        ] {
+            assert_eq!(resolve_models_url(input, protocol).unwrap(), expected);
+        }
+    }
 
     #[test]
     fn resolves_protocol_endpoints_and_models_urls() {
