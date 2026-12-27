@@ -139,4 +139,102 @@ mod tests {
         let invalid = DisplayCatalog::capture(token, b"bad catalog").unwrap();
         assert!(invalid.payload_with_age_for(token).is_none());
     }
+
+    #[test]
+    fn isolates_domains_tokens_and_rejects_empty_catalogs() {
+        let token = [7; 32];
+        let other = [8; 32];
+        // Valid for both AvailableModelsView (tag 2) and UsableModelsView (tag 1).
+        let dual: &[u8] = b"\x0a\x03\x0a\x01a\x12\x03\x0a\x01a";
+        assert!(has_official_models(dual));
+        assert!(has_usable_models(dual));
+
+        let avail = DisplayCatalog::capture(token, dual).unwrap();
+        assert_eq!(avail.payload_with_age_for(token).unwrap().0.as_ref(), dual);
+        assert!(avail.usable_payload_for(token).is_none());
+        assert!(avail.matches_available(token));
+        assert!(!avail.matches_available(other));
+        assert!(!avail.matches_usable(token));
+
+        let usable = DisplayCatalog::capture_usable(token, dual).unwrap();
+        assert_eq!(usable.usable_payload_for(token).unwrap().as_ref(), dual);
+        assert!(usable.payload_with_age_for(token).is_none());
+        assert!(usable.usable_payload_for(other).is_none());
+        assert!(usable.matches_usable(token));
+        assert!(!usable.matches_usable(other));
+        assert!(!usable.matches_available(token));
+
+        // Expired snapshots cannot be replayed, but still match their owner for eviction.
+        let expired = DisplayCatalog::capture_at(token, dual, 0).unwrap();
+        assert!(expired.payload_with_age_for(token).is_none());
+        assert!(expired.matches_available(token));
+        assert!(!expired.matches_available(other));
+
+        // Valid protobuf payloads without usable model metadata must not restore.
+        for empty in [b"".as_slice(), b"\x0a\x01a".as_slice()] {
+            let snapshot = DisplayCatalog::capture(token, empty).unwrap();
+            assert!(snapshot.payload_with_age_for(token).is_none());
+        }
+        for empty in [b"".as_slice(), b"\x0a\x00".as_slice()] {
+            let snapshot = DisplayCatalog::capture_usable(token, empty).unwrap();
+            assert!(snapshot.usable_payload_for(token).is_none());
+        }
+    }
+
+    #[test]
+    fn round_trips_encoded_snapshots_and_rejects_tampering() {
+        let token = [9; 32];
+        let avail_raw: &[u8] = b"\x12\x03\x0a\x01a";
+        let usable_raw: &[u8] = b"\x0a\x03\x0a\x01a";
+
+        let avail = DisplayCatalog::capture(token, avail_raw).unwrap();
+        let decoded = DisplayCatalog::decode(avail.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded.payload_with_age_for(token).unwrap().0.as_ref(),
+            avail_raw
+        );
+
+        let usable = DisplayCatalog::capture_usable(token, usable_raw).unwrap();
+        let decoded_usable = DisplayCatalog::decode(usable.encode_to_vec().as_slice()).unwrap();
+        assert_eq!(
+            decoded_usable.usable_payload_for(token).unwrap().as_ref(),
+            usable_raw
+        );
+
+        let mut bad_payload = avail.clone();
+        bad_payload.payload = Bytes::from_static(b"\x12\x03\x0a\x01b");
+        assert!(has_official_models(&bad_payload.payload));
+        assert!(bad_payload.payload_with_age_for(token).is_none());
+        assert!(!bad_payload.matches_available(token));
+
+        let mut bad_time = DisplayCatalog::capture_at(token, avail_raw, 0).unwrap();
+        bad_time.fetched_at = avail.fetched_at;
+        assert!(bad_time.payload_with_age_for(token).is_none());
+        assert!(!bad_time.matches_available(token));
+
+        let mut bad_digest = avail;
+        let mut digest = bad_digest.digest.to_vec();
+        digest[0] ^= 0xff;
+        bad_digest.digest = Bytes::from(digest);
+        assert!(bad_digest.payload_with_age_for(token).is_none());
+        assert!(!bad_digest.matches_available(token));
+    }
+
+    #[test]
+    fn capture_enforces_encoded_max_file_bytes_limit() {
+        let token = [10; 32];
+        let max_bytes = usize::try_from(MAX_FILE_BYTES).unwrap();
+        let mut payload = vec![0_u8; max_bytes - 64];
+        let probe = DisplayCatalog::capture_at(token, &payload, 1).unwrap();
+        let exact_len = max_bytes - (probe.encoded_len() - payload.len());
+        payload.resize(exact_len, 0);
+
+        let exact = DisplayCatalog::capture_at(token, &payload, 1).unwrap();
+        assert_eq!(exact.encoded_len(), max_bytes);
+
+        payload.push(0);
+        assert!(DisplayCatalog::capture_at(token, &payload, 1).is_none());
+        payload.resize(max_bytes + 1, 0);
+        assert!(DisplayCatalog::capture_at(token, &payload, 1).is_none());
+    }
 }
