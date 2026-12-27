@@ -334,7 +334,7 @@ pub(crate) async fn fetch_andi(
         .and_then(|value| value.to_str().ok())
         .unwrap_or("")
         .to_ascii_lowercase();
-    if content_type.contains("application/json") {
+    if is_json_content_type(&content_type) {
         let payload = read_json_response(response, "Andi")
             .await
             .map_err(FetchFailure::other)?;
@@ -448,7 +448,7 @@ fn format_fetched_body(text: &str, content_type: &str, final_url: &str) -> Strin
     if looks_html {
         return html_to_markdown(text, final_url);
     }
-    if content_type.contains("application/json") {
+    if is_json_content_type(content_type) {
         if let Ok(parsed) = serde_json::from_str::<Value>(text)
             && let Ok(pretty) = serde_json::to_string_pretty(&parsed)
         {
@@ -468,6 +468,71 @@ fn is_binary_content_type(content_type: &str) -> bool {
             mime,
             "application/pdf" | "application/octet-stream" | "application/zip"
         )
+}
+
+fn is_json_content_type(content_type: &str) -> bool {
+    let mime = content_type.split(';').next().unwrap_or("").trim();
+    let Some((media_type, subtype)) = mime.split_once('/') else {
+        return false;
+    };
+    if !media_type.eq_ignore_ascii_case("application") {
+        return false;
+    }
+    subtype.eq_ignore_ascii_case("json")
+        || subtype.rsplit_once('+').is_some_and(|(base, suffix)| {
+            !base.is_empty()
+                && !base.contains('/')
+                && !base.contains(char::is_whitespace)
+                && suffix.eq_ignore_ascii_case("json")
+        })
+}
+
+#[test]
+fn is_json_content_type_matches_json_media_types() {
+    let cases = [
+        ("application/json", true),
+        ("  APPLICATION/JSON ; charset=utf-8 ", true),
+        ("application/problem+json; charset=utf-8", true),
+        ("application/vnd.api+JSON", true),
+        ("application/jsonp", false),
+        ("application/problem+jsonp", false),
+        ("application/+json", false),
+        ("application/ +json", false),
+        ("text/plain; note=application/json", false),
+        ("text/json", false),
+        ("", false),
+    ];
+    for (content_type, expected) in cases {
+        assert_eq!(
+            is_json_content_type(content_type),
+            expected,
+            "content_type={content_type:?}"
+        );
+    }
+}
+
+#[test]
+fn format_fetched_body_pretty_prints_json_and_falls_back_on_invalid_json() {
+    let url = "https://example.com/api";
+    assert_eq!(
+        format_fetched_body(
+            r#"{"ok":true}"#,
+            "application/problem+json; charset=utf-8",
+            url
+        ),
+        "# https://example.com/api\n\n```json\n{\n  \"ok\": true\n}\n```",
+        "valid JSON should be pretty-printed in a json fence"
+    );
+    assert_eq!(
+        format_fetched_body("{not-json", " APPLICATION/JSON ", url),
+        "# https://example.com/api\n\n```\n{not-json\n```",
+        "invalid JSON should fall back to an unlabeled fence"
+    );
+    assert_eq!(
+        format_fetched_body(r#"{"ok":true}"#, "text/plain; note=application/json", url),
+        "# https://example.com/api\n\n{\"ok\":true}",
+        "non-JSON content type should not be formatted as JSON"
+    );
 }
 
 fn map_reqwest_error(error: &reqwest::Error) -> FetchFailure {
