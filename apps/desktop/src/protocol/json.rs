@@ -209,4 +209,65 @@ mod tests {
             "integer past u64::MAX must be rejected before Value rounds to f64"
         );
     }
+
+    #[test]
+    fn try_json_struct_skips_escaped_strings_and_keys_and_round_trips_safe_numbers() {
+        let raw = concat!(
+            "{",
+            r#""key\"18446744073709551617\\":"prefix \\\"9007199254740993\\\" \\\\","#,
+            r#""tail\\":"\"-9223372036854775809\"","#,
+            r#""bounds":[0,-9007199254740992,9007199254740992],"#,
+            r#""decimals":{"neg":-12.75,"sci":2.5E-1,"pos_exp":1.5e+0}"#,
+            "}",
+        );
+        let expected = serde_json::json!({
+            "key\"18446744073709551617\\": "prefix \\\"9007199254740993\\\" \\\\",
+            "tail\\": "\"-9223372036854775809\"",
+            "bounds": [0, -9_007_199_254_740_992_i64, 9_007_199_254_740_992_u64],
+            "decimals": { "neg": -12.75, "sci": 0.25, "pos_exp": 1.5 }
+        });
+        let structured = try_json_struct_from_str(raw)
+            .expect("escaped digit strings, keys, safe integers, and finite decimals must convert");
+        assert_eq!(
+            prost_struct(&structured),
+            expected,
+            "safe numbers and escaped strings must round-trip without loss"
+        );
+    }
+
+    #[test]
+    fn try_json_struct_rejects_lossy_numbers_after_escaped_strings_and_non_objects() {
+        let rejected = [
+            (
+                "nested u64 past 2^53 after escaped backslash and quote",
+                r#"{"k\\":"v \\\"18446744073709551617\\\" \\","nested":{"big":9007199254740993}}"#,
+            ),
+            (
+                "nested u64 overflow after escaped key",
+                r#"{"k\"9007199254740993\"\\":"ok\\","nested":{"items":[18446744073709551617]}}"#,
+            ),
+            (
+                "nested negative past -2^53 after escaped string",
+                r#"{"tail\\":"\"-9007199254740993\"","nested":{"neg":-9007199254740993}}"#,
+            ),
+            (
+                "nested negative below i64::MIN after escaped key",
+                r#"{"tail\\":"ok","nested":{"underflow":-9223372036854775809}}"#,
+            ),
+            ("non-finite float overflow", r#"{"inf":1e309}"#),
+            ("json array", "[1,2]"),
+            ("json string", r#""hello""#),
+            ("json number", "42"),
+            ("json bool", "true"),
+            ("json null", "null"),
+            ("empty input", ""),
+        ];
+
+        for (label, payload) in rejected {
+            assert!(
+                try_json_struct_from_str(payload).is_none(),
+                "{label} must be rejected: {payload}"
+            );
+        }
+    }
 }
