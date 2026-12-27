@@ -40,39 +40,84 @@ if (currentOs) document.querySelector(".platforms")?.setAttribute("data-os", cur
 
 // 当前版本和安装包地址跟 OSS 上的统一更新清单 latest.json 走（包含 macOS 与 Windows）。
 // 清单里的 url 是应用内更新包，安装包按版本号拼出来。
-// 请求失败时保留 HTML 里的链接，没有 JavaScript 时也是这些链接。
+// 请求失败或清单损坏时保留 HTML 里的链接，没有 JavaScript 时也是这些链接。
 const RELEASE_CHANNEL = "https://cursor-byok.oss-cn-guangzhou.aliyuncs.com";
+const RELEASE_APP_ID = "dev.cursorbyok.desktop";
 const RELEASE_VERSION = /^\d+\.\d+\.\d+$/;
-const RELEASE_INSTALLERS = {
-  macos: (version) => `${RELEASE_CHANNEL}/${version}/cursor-byok-${version}-macos-arm64.dmg`,
-  "macos-x64": (version) => `${RELEASE_CHANNEL}/${version}/cursor-byok-${version}-macos-x64.dmg`,
-  windows: (version) => `${RELEASE_CHANNEL}/${version}/cursor-byok-${version}-windows-x64-setup.exe`,
-};
+const RELEASE_SHA256 = /^[0-9a-f]{64}$/i;
+const RELEASE_PLATFORMS = [
+  {
+    platform: "macos-aarch64",
+    selector: '[data-release="macos"]',
+    artifactSuffix: "-macos-aarch64.app.tar.gz",
+    installerSuffix: "-macos-arm64.dmg",
+  },
+  {
+    platform: "macos-x86_64",
+    selector: '[data-release="macos-x64"]',
+    artifactSuffix: "-macos-x86_64.app.tar.gz",
+    installerSuffix: "-macos-x64.dmg",
+  },
+  {
+    platform: "windows-x86_64",
+    selector: '[data-release="windows"]',
+    artifactSuffix: "-windows-amd64.zip",
+    installerSuffix: "-windows-x64-setup.exe",
+  },
+];
+
+function isPlainObject(value) {
+  return value !== null && typeof value === "object" && !Array.isArray(value);
+}
+
+function isValidPlatformEntry(entry, version, artifactSuffix) {
+  if (!isPlainObject(entry)) return false;
+  const expectedUrl = `${RELEASE_CHANNEL}/${version}/cursor-byok-${version}${artifactSuffix}`;
+  return (
+    entry.url === expectedUrl &&
+    typeof entry.sha256 === "string" &&
+    RELEASE_SHA256.test(entry.sha256) &&
+    Number.isSafeInteger(entry.size) &&
+    entry.size > 0
+  );
+}
+
+function parseReleaseManifest(manifest) {
+  if (!isPlainObject(manifest)) return null;
+  if (manifest.id !== RELEASE_APP_ID) return null;
+  if (typeof manifest.version !== "string" || !RELEASE_VERSION.test(manifest.version)) return null;
+  if (!isPlainObject(manifest.platforms)) return null;
+
+  const updates = [];
+  for (const target of RELEASE_PLATFORMS) {
+    if (!Object.prototype.hasOwnProperty.call(manifest.platforms, target.platform)) continue;
+    const entry = manifest.platforms[target.platform];
+    if (!isValidPlatformEntry(entry, manifest.version, target.artifactSuffix)) return null;
+    updates.push({
+      selector: target.selector,
+      href: `${RELEASE_CHANNEL}/${manifest.version}/cursor-byok-${manifest.version}${target.installerSuffix}`,
+    });
+  }
+  if (updates.length === 0) return null;
+  return { version: manifest.version, updates };
+}
 
 async function showCurrentRelease() {
-  const versionLead = document.querySelector("[data-release-version]");
-  let manifest;
+  let release;
   try {
     const response = await fetch(`${RELEASE_CHANNEL}/latest.json`, { cache: "no-store" });
     if (!response.ok) return;
-    manifest = await response.json();
-    if (!RELEASE_VERSION.test(manifest.version)) return;
+    release = parseReleaseManifest(await response.json());
   } catch {
     // 保留页面上一次部署时写死的链接。
     return;
   }
-  const version = manifest.version;
-  const platforms = manifest.platforms ?? {};
-  if (platforms["macos-aarch64"]) {
-    document.querySelector('[data-release="macos"]')?.setAttribute("href", RELEASE_INSTALLERS.macos(version));
+  if (!release) return;
+  for (const { selector, href } of release.updates) {
+    document.querySelector(selector)?.setAttribute("href", href);
   }
-  if (platforms["macos-x86_64"]) {
-    document.querySelector('[data-release="macos-x64"]')?.setAttribute("href", RELEASE_INSTALLERS["macos-x64"](version));
-  }
-  if (platforms["windows-x86_64"]) {
-    document.querySelector('[data-release="windows"]')?.setAttribute("href", RELEASE_INSTALLERS.windows(version));
-  }
-  if (versionLead) versionLead.textContent = `当前版本 ${version}。`;
+  const versionLead = document.querySelector("[data-release-version]");
+  if (versionLead) versionLead.textContent = `当前版本 ${release.version}。`;
 }
 
 void showCurrentRelease();
