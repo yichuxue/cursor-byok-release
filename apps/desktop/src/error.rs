@@ -160,7 +160,10 @@ impl IntoResponse for Error {
 
 #[cfg(test)]
 mod tests {
-    use super::format_error_chain;
+    use axum::http::{HeaderValue, header};
+    use axum::{body::to_bytes, response::IntoResponse};
+
+    use super::{Error, format_error_chain};
 
     #[derive(Debug, thiserror::Error)]
     #[error("outer")]
@@ -174,5 +177,58 @@ mod tests {
     fn format_error_chain_appends_nested_sources() {
         let error = Outer(Inner);
         assert_eq!(format_error_chain(&error), "outer: inner cause");
+    }
+
+    #[tokio::test]
+    async fn local_errors_map_to_expected_http_responses() {
+        let db_cause = sqlx::Error::RowNotFound;
+        let db_msg = format!("storage error while saving call: {db_cause}");
+        let json_type = HeaderValue::from_static("application/json");
+        for (error, status, code, message) in [
+            (
+                Error::Config("bad config".into()),
+                400,
+                "invalid_argument",
+                "bad config",
+            ),
+            (
+                Error::Timeout("route wait".into()),
+                504,
+                "deadline_exceeded",
+                "timeout: route wait",
+            ),
+            (Error::Cancelled, 409, "aborted", "run was cancelled"),
+            (
+                Error::Busy("queue full".into()),
+                429,
+                "resource_exhausted",
+                "busy: queue full",
+            ),
+            (Error::NotFound("no run".into()), 404, "not_found", "no run"),
+            (Error::Storage("locked".into()), 500, "internal", "locked"),
+            (
+                Error::database("saving call", sqlx::Error::RowNotFound),
+                500,
+                "internal",
+                db_msg.as_str(),
+            ),
+        ] {
+            let response = error.into_response();
+            assert_eq!(response.status().as_u16(), status, "{code} status");
+            let headers = response.headers();
+            let content_type = headers.get(header::CONTENT_TYPE);
+            assert_eq!(content_type, Some(&json_type), "{code} content-type");
+            #[cfg(feature = "cursor-capture")]
+            assert!(
+                headers.get(crate::harness::ROUTE_HEADER).is_none(),
+                "{code} route"
+            );
+            let bytes = to_bytes(response.into_body(), 4096)
+                .await
+                .expect("read body");
+            let parsed: serde_json::Value = serde_json::from_slice(&bytes).expect("parse json");
+            let expected = serde_json::json!({ "code": code, "message": message });
+            assert_eq!(parsed, expected, "{code} body");
+        }
     }
 }
