@@ -199,34 +199,79 @@ fn has_class_token(attrs: &str, target: &str) -> bool {
 }
 
 fn extract_attr(attrs: &str, name: &str) -> Option<String> {
-    let lower = attrs.to_ascii_lowercase();
-    let needle = format!("{name}=");
-    let mut pos = 0;
-    while let Some(rel) = lower[pos..].find(&needle) {
-        let idx = pos + rel;
-        let boundary_ok = idx == 0
-            || attrs.as_bytes()[idx - 1].is_ascii_whitespace()
-            || attrs.as_bytes()[idx - 1] == b'<';
-        if !boundary_ok {
-            pos = idx + needle.len();
-            continue;
+    let ws = |c: char| c.is_ascii_whitespace();
+    let mut rest = attrs.trim_start_matches(ws);
+    if rest.starts_with('<') {
+        rest = &rest[rest
+            .find(|c| ws(c) || matches!(c, '/' | '>'))
+            .unwrap_or(rest.len())..];
+    }
+    while !rest.is_empty() {
+        rest = rest.trim_start_matches(|c| ws(c) || c == '/');
+        if rest.is_empty() || rest.starts_with('>') {
+            break;
         }
-        let val_start = idx + needle.len();
-        let rest = attrs[val_start..].trim_start();
-        if let Some(quoted) = rest.strip_prefix('"') {
-            let end = quoted.find('"')?;
-            return Some(quoted[..end].to_owned());
-        }
-        if let Some(quoted) = rest.strip_prefix('\'') {
-            let end = quoted.find('\'')?;
-            return Some(quoted[..end].to_owned());
-        }
-        let end = rest
-            .find(|c: char| c.is_ascii_whitespace() || c == '>')
+        let name_end = rest
+            .find(|c| ws(c) || matches!(c, '=' | '/' | '>'))
             .unwrap_or(rest.len());
-        return Some(rest[..end].to_owned());
+        let (attr_name, tail) = rest.split_at(name_end);
+        rest = tail.trim_start_matches(ws);
+        let value = if let Some(after_eq) = rest.strip_prefix('=') {
+            rest = after_eq.trim_start_matches(ws);
+            if let Some(quote) = rest.chars().next().filter(|&c| c == '"' || c == '\'') {
+                let (parsed, next) = rest[1..].split_once(quote)?;
+                rest = next;
+                parsed
+            } else {
+                let end = rest.find(|c| ws(c) || c == '>').unwrap_or(rest.len());
+                let (parsed, next) = rest.split_at(end);
+                rest = next;
+                parsed
+            }
+        } else {
+            ""
+        };
+        if !attr_name.is_empty() && attr_name.eq_ignore_ascii_case(name) {
+            return Some(value.to_owned());
+        }
     }
     None
+}
+
+#[test]
+fn extracts_spaced_html_attributes_without_reading_quoted_decoys() {
+    let doc = "<main><div data-note=\"class='sidebar' 侧边栏\" data-class=\"sidebar\">\
+        <p><a data-href=\"/bad\" hreflang=\"zh\" title='说明 href=\"https://fake.test\"' \
+        download HREF = '/docs/guide'>中文文档</a></p>\
+        <img data-alt=\"假图\" ALT\n=\n中文配图></div>\
+        <div hidden CLASS\n=\n\"sidebar\"><p>隐藏广告</p></div></main>";
+    let md = html_to_markdown(doc, "https://example.com/blog/post");
+    assert!(
+        md.contains("[中文文档](https://example.com/docs/guide)"),
+        "md={md}"
+    );
+    assert!(
+        md.contains("[中文配图]") && !md.contains("fake.test") && !md.contains("隐藏广告"),
+        "md={md}"
+    );
+    assert_eq!(
+        extract_attr("<a DISABLED data-disabled>", "disabled").as_deref(),
+        Some("")
+    );
+    assert_eq!(extract_attr("<a data-disabled>", "disabled"), None);
+
+    let ddg = "<div class=\"result\"><a data-class=\"result__a\" data-href=\"https://bad.test\" \
+        title=\"示例 class='result__a' href='https://fake.test'\" download CLASS = \"result__a\" \
+        HREF\n= 'https://example.com/rust'>中文检索结果</a>\
+        <span data-note='class=\"result__snippet\"' class = result__snippet>中文摘要</span></div>";
+    let refs = parse_duckduckgo_html(ddg, 5);
+    assert_eq!(refs.len(), 1);
+    assert_eq!(refs[0].title, "中文检索结果");
+    assert_eq!(refs[0].url, "https://example.com/rust");
+    assert_eq!(refs[0].chunk, "中文摘要");
+
+    let fake = "<a title='class=\"result__a\" href=\"https://fake.test\"' data-href=\"https://bad.test\">误匹配中文</a>";
+    assert_eq!(parse_duckduckgo_html(fake, 5).len(), 0);
 }
 
 fn find_ascii_ci(haystack: &str, needle_lower: &str) -> Option<usize> {
