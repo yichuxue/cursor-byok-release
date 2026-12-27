@@ -198,3 +198,92 @@ impl Usage {
         self
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, from_str as de};
+
+    use super::{ModelLatency, ModelRequest, ModelSpec, NativeWebSearch, PromptSpec};
+    use super::{Reasoning, Usage};
+
+    #[test]
+    fn legacy_request_defaults_and_reasoning_wire_compatibility() {
+        let req: ModelRequest = de(
+            r#"{"prompt":{"instructions":"Be brief.","tools":[]},"model":{"model_id":"gpt-5","reasoning":"off","latency":"standard"},"history":[]}"#,
+        )
+        .expect("legacy ModelRequest");
+        assert_eq!(req.history.len(), 0);
+        assert_eq!(req.prompt.instructions, "Be brief.");
+        assert_eq!(req.prompt.tools.len(), 0);
+        assert_eq!(req.prompt.web_search, NativeWebSearch::Disabled);
+        let m = req.model;
+        assert_eq!(m.model_id, "gpt-5");
+        assert_eq!(m.stop_sequences.len(), 0);
+        assert_eq!(m.extra_params, Value::Null);
+        assert_eq!(m.display_name, None);
+        assert_eq!([m.max_output_tokens, m.context_window_tokens], [None, None]);
+        assert_eq!(m.reasoning, Reasoning::Off);
+        assert_eq!(m.latency, ModelLatency::Standard);
+        assert_eq!(Reasoning::default(), Reasoning::Off);
+        assert_eq!(ModelLatency::default(), ModelLatency::Standard);
+        assert_eq!(NativeWebSearch::default(), NativeWebSearch::Disabled);
+        let off: Reasoning = de(r#""off""#).expect("off");
+        let adaptive: Reasoning = de(r#""adaptive""#).expect("adaptive");
+        let effort: Reasoning = de(r#"{"effort":"high"}"#).expect("effort");
+        assert!(!off.is_enabled() && adaptive.is_enabled() && effort.is_enabled());
+        assert_eq!(off.effort(), None);
+        assert_eq!(adaptive.effort(), None);
+        assert_eq!(effort.effort(), Some("high"));
+        assert!(de::<ModelSpec>(r#"{"model_id":"m","reasoning":"off"}"#).is_err());
+        assert!(de::<ModelSpec>(r#"{"model_id":"m","reasoning":"off","latency":"x"}"#).is_err());
+        assert!(de::<PromptSpec>(r#"{"instructions":"","tools":[],"web_search":"x"}"#).is_err());
+        for bad in [r#""effort""#, r#""high""#, r#"{"off":true}"#] {
+            assert!(de::<Reasoning>(bad).is_err());
+        }
+    }
+
+    #[test]
+    fn usage_wire_compatibility_and_boundaries() {
+        assert_eq!(de::<Usage>("{}").expect("empty"), Usage::default());
+        let top = u64::MAX;
+        for (wire, expected) in [
+            (
+                r#"{"input_tokens":120,"output_tokens":30,"total_tokens":150}"#,
+                [Some(120), None, Some(30), Some(150), None, None, None],
+            ),
+            (
+                r#"{"input_tokens":0,"context_input_tokens":0,"output_tokens":0,"total_tokens":0,"cache_read_tokens":0,"cache_write_tokens":0,"reasoning_tokens":0}"#,
+                [Some(0); 7],
+            ),
+            (
+                r#"{"input_tokens":0,"context_input_tokens":null}"#,
+                [Some(0), None, None, None, None, None, None],
+            ),
+            (
+                r#"{"input_tokens":50000,"context_input_tokens":65000,"output_tokens":1000,"total_tokens":66000,"cache_read_tokens":10000,"cache_write_tokens":5000,"reasoning_tokens":700}"#,
+                [50_000, 65_000, 1_000, 66_000, 10_000, 5_000, 700].map(Some),
+            ),
+            (
+                r#"{"input_tokens":18446744073709551615,"context_input_tokens":18446744073709551614,"output_tokens":18446744073709551613,"total_tokens":18446744073709551612,"cache_read_tokens":18446744073709551611,"cache_write_tokens":18446744073709551610,"reasoning_tokens":18446744073709551609}"#,
+                [top, top - 1, top - 2, top - 3, top - 4, top - 5, top - 6].map(Some),
+            ),
+        ] {
+            let u: Usage = de(wire).expect("valid usage JSON");
+            assert_eq!(
+                [
+                    u.input_tokens,
+                    u.context_input_tokens,
+                    u.output_tokens,
+                    u.total_tokens,
+                    u.cache_read_tokens,
+                    u.cache_write_tokens,
+                    u.reasoning_tokens
+                ],
+                expected
+            );
+        }
+        assert!(de::<Usage>(r#"{"input_tokens":-1}"#).is_err());
+        assert!(de::<Usage>(r#"{"total_tokens":18446744073709551616}"#).is_err());
+        assert!(de::<Usage>(r#"{"reasoning_tokens":"42"}"#).is_err());
+    }
+}
