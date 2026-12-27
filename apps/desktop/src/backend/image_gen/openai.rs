@@ -505,3 +505,91 @@ fn resolve_redirect(base: &Url, headers: &HeaderMap) -> std::result::Result<Url,
     base.join(location)
         .map_err(|error| format!("invalid image download redirect URL: {error}"))
 }
+
+#[cfg(test)]
+mod tests {
+    use super::parse_openai_usage;
+    use crate::model::Usage;
+    use serde_json::Value;
+
+    fn parse_json(raw: &str) -> Option<Usage> {
+        let value: Value = serde_json::from_str(raw).expect("valid test JSON");
+        parse_openai_usage(Some(&value))
+    }
+
+    #[test]
+    fn parse_openai_usage_returns_none_without_usable_counts() {
+        assert_eq!(parse_openai_usage(None), None, "missing usage field");
+        for raw in ["null", "[]", r#""123""#, "42", "true", "{}"] {
+            assert_eq!(parse_json(raw), None, "{raw}");
+        }
+        for raw in [
+            r#"{"cached_tokens":8,"input_tokens_details":{"text_tokens":10,"image_tokens":5},"output_tokens_details":{"reasoning_tokens":9}}"#,
+            r#"{"input_tokens":null,"output_tokens":false,"total_tokens":[],"input_tokens_details":"bad"}"#,
+            r#"{"input_tokens":-1,"output_tokens":12.0,"total_tokens":18446744073709551616,"input_tokens_details":{"cached_tokens":"5"}}"#,
+        ] {
+            assert_eq!(parse_json(raw), None, "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_openai_usage_distinguishes_fields_partial_counts_cache_miss_and_zeros() {
+        assert_eq!(
+            parse_json(
+                r#"{"input_tokens":120,"output_tokens":250,"total_tokens":370,"input_tokens_details":{"text_tokens":40,"image_tokens":80,"cached_tokens":30},"output_tokens_details":{"reasoning_tokens":9}}"#,
+            ),
+            Some(Usage {
+                input_tokens: Some(120),
+                context_input_tokens: Some(120),
+                output_tokens: Some(250),
+                total_tokens: Some(370),
+                cache_read_tokens: Some(30),
+                cache_write_tokens: None,
+                reasoning_tokens: None,
+            }),
+            "full usage maps cached_tokens and leaves unmapped fields None"
+        );
+        for (raw, expected) in [
+            (
+                r#"{"input_tokens":12,"input_tokens_details":{"text_tokens":12}}"#,
+                Usage::new(Some(12), None, None),
+            ),
+            (
+                r#"{"input_tokens":12,"input_tokens_details":{"cached_tokens":0}}"#,
+                Usage::new(Some(12), None, None).with_cache_read(Some(0)),
+            ),
+            (r#"{"output_tokens":40}"#, Usage::new(None, Some(40), None)),
+            (r#"{"total_tokens":55}"#, Usage::new(None, None, Some(55))),
+            (
+                r#"{"input_tokens_details":{"cached_tokens":0}}"#,
+                Usage::default().with_cache_read(Some(0)),
+            ),
+            (
+                r#"{"input_tokens":0,"output_tokens":0,"total_tokens":0,"input_tokens_details":{"cached_tokens":0}}"#,
+                Usage::new(Some(0), Some(0), Some(0)).with_cache_read(Some(0)),
+            ),
+        ] {
+            assert_eq!(parse_json(raw), Some(expected), "{raw}");
+        }
+    }
+
+    #[test]
+    fn parse_openai_usage_accepts_u64_max_and_drops_invalid_or_overflowing_fields() {
+        for (raw, expected) in [
+            (
+                r#"{"input_tokens":18446744073709551615,"output_tokens":0,"input_tokens_details":{"cached_tokens":18446744073709551615}}"#,
+                Usage::new(Some(u64::MAX), Some(0), None).with_cache_read(Some(u64::MAX)),
+            ),
+            (
+                r#"{"input_tokens":18446744073709551616,"output_tokens":42,"total_tokens":"99","input_tokens_details":{"cached_tokens":1.5}}"#,
+                Usage::new(None, Some(42), None),
+            ),
+            (
+                r#"{"input_tokens":10,"output_tokens":-3,"total_tokens":true,"input_tokens_details":[7]}"#,
+                Usage::new(Some(10), None, None),
+            ),
+        ] {
+            assert_eq!(parse_json(raw), Some(expected), "{raw}");
+        }
+    }
+}
