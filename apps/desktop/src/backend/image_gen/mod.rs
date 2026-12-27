@@ -513,3 +513,92 @@ pub(super) fn truncate_chars(text: &str, max_chars: usize) -> String {
         prefix
     }
 }
+
+#[cfg(test)]
+mod image_type_tests {
+    use base64::Engine as _;
+
+    use super::{
+        BASE64_STANDARD, GenerateImageReferenceImage, extension_for_mime, mime_from_base64_prefix,
+        normalize_mime_type, openai::build_multipart_body, sniff_image_mime, strip_data_uri,
+    };
+
+    #[test]
+    fn strip_data_uri_and_mime_extension_mapping() {
+        for (raw, expected) in [
+            (" data: image/webp ;base64,AA\n", (Some("image/webp"), "AA")),
+            ("data:image/png,a,b", (Some("image/png"), "a,b")),
+            ("data:;base64,AA", (None, "AA")),
+            ("data:image/png;base64", (None, "data:image/png;base64")),
+            ("DATA:image/png,AA", (None, "DATA:image/png,AA")),
+        ] {
+            assert_eq!(strip_data_uri(raw), expected, "raw={raw:?}");
+        }
+        for (raw, mime, ext) in [
+            (" IMAGE/JPG ; q=0.9 ", Some("image/jpeg"), "jpg"),
+            ("image/webp; charset=binary", Some("image/webp"), "webp"),
+            ("GIF", Some("image/gif"), "gif"),
+            ("", None, "png"),
+            (";base64", None, "png"),
+            ("image/svg+xml", None, "png"),
+        ] {
+            assert_eq!(normalize_mime_type(raw), mime, "raw={raw:?}");
+            assert_eq!(extension_for_mime(raw), ext, "raw={raw:?}");
+        }
+    }
+
+    #[test]
+    fn sniff_mime_and_base64_prefix_boundaries() {
+        let cases: [(&[u8], &str); 5] = [
+            (b"GIF87a\x01\x00", "image/gif"),
+            (b"", "image/png"),
+            (b"\xFF\xD8", "image/png"),
+            (b"RIFF\x00\x00\x00\x00WEB", "image/png"),
+            (b"RIFF\x00\x00\x00\x00WAVE", "image/png"),
+        ];
+        for (bytes, expected) in cases {
+            assert_eq!(sniff_image_mime(bytes), expected);
+        }
+        for (b64, expected) in [
+            (" UklG\nRgAA\r\nAABX RUJQ==== ", "image/webp"),
+            ("/9j/4A", "image/jpeg"),
+            ("  /9j ", "image/png"),
+            ("data:image/jpeg;base64,/9j/4A==", "image/png"),
+        ] {
+            assert_eq!(mime_from_base64_prefix(b64), expected, "b64={b64:?}");
+        }
+    }
+
+    #[test]
+    fn multipart_mime_precedence_on_mismatch_and_missing() {
+        let mk = |data: String, mime: &str| GenerateImageReferenceImage {
+            data,
+            mime_type: mime.into(),
+        };
+        let raw: [(&str, &[u8], &str); 4] = [
+            ("data:image/webp;base64,", b"\x89PNG\r\n\x1a\n", "image/gif"),
+            ("data:image/svg+xml;base64,", b"GIF87a\x01\x00", "image/jpg"),
+            ("data:;base64,", b"RIFF\x00\x00\x00\x00WEBP", "text/plain"),
+            ("", b"not-an-image", ""),
+        ];
+        let refs = raw.map(|(pre, buf, m)| mk(format!("{pre}{}", BASE64_STANDARD.encode(buf)), m));
+        let (_, body, sum) = build_multipart_body("gpt-image-1", "e", None, None, &refs).unwrap();
+        let text = String::from_utf8_lossy(&body);
+        let expected = [
+            ("webp", "image/webp"),
+            ("jpg", "image/jpeg"),
+            ("webp", "image/webp"),
+            ("png", "image/png"),
+        ];
+        for (idx, (ext, mime)) in expected.into_iter().enumerate() {
+            assert_eq!(sum["referenceImages"][idx]["mimeType"], mime);
+            let hdr = format!("filename=\"reference_{idx}.{ext}\"\r\nContent-Type: {mime}");
+            assert!(text.contains(&hdr), "missing {hdr:?}");
+        }
+        let err = |s: &str| {
+            build_multipart_body("gpt-image-1", "e", None, None, &[mk(s.into(), "")]).unwrap_err()
+        };
+        assert!(err("data:image/png;base64,").contains("is empty"));
+        assert!(err("data:image/png;base64,!!!").contains("invalid reference image #0 base64"));
+    }
+}
