@@ -737,9 +737,17 @@ fn judge(line: &str) -> Option<Verdict> {
                         .and_then(Value::as_array)
                         .is_some_and(|parts| {
                             parts.iter().any(|part| {
-                                part.get("text").and_then(Value::as_str).is_some()
+                                part.get("text")
+                                    .and_then(Value::as_str)
+                                    .is_some_and(|text| !text.is_empty())
                                     || part.get("thought").and_then(Value::as_bool) == Some(true)
-                                    || part.get("functionCall").is_some()
+                                    || part.get("functionCall").is_some_and(|call| {
+                                        token(call.get("name"))
+                                            || call
+                                                .get("args")
+                                                .and_then(Value::as_object)
+                                                .is_some_and(|args| !args.is_empty())
+                                    })
                             })
                         })
                 })
@@ -758,13 +766,33 @@ fn spoke(choice: &Value) -> bool {
     let Some(delta) = choice.get("delta") else {
         return false;
     };
-    ["content", "reasoning", "reasoning_content", "tool_calls"]
+    ["content", "reasoning", "reasoning_content"]
         .iter()
         .any(|field| {
-            delta
-                .get(*field)
-                .is_some_and(|value| !value.is_null() && value.as_str() != Some(""))
+            let value = delta.get(*field);
+            token(value)
+                || value.and_then(Value::as_array).is_some_and(|parts| {
+                    parts.iter().any(|part| {
+                        token(Some(part)) || token(part.get("text")) || token(part.get("thinking"))
+                    })
+                })
         })
+        || delta
+            .get("tool_calls")
+            .and_then(Value::as_array)
+            .is_some_and(|tools| {
+                tools.iter().any(|tool| {
+                    token(tool.get("id"))
+                        || token(tool.pointer("/function/name"))
+                        || token(tool.pointer("/function/arguments"))
+                })
+            })
+}
+
+fn token(value: Option<&Value>) -> bool {
+    value
+        .and_then(Value::as_str)
+        .is_some_and(|text| !text.is_empty())
 }
 
 fn is_set(value: Option<&Value>) -> bool {
@@ -1050,6 +1078,55 @@ mod tests {
             ),
             Verdict::Answer
         ));
+    }
+
+    #[test]
+    fn ignores_empty_deltas_until_a_real_token_or_error() {
+        let mut chat = StreamLines::default();
+        for empty in [
+            r#"data: {"choices":[{"delta":{"content":"","tool_calls":[]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":false,"reasoning":false}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":{"metadata":"not a token"},"tool_calls":[{"type":"function"}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":[],"tool_calls":[{"index":0,"type":"function","function":{"name":"","arguments":""}}]}}]}"#,
+        ] {
+            assert!(matches!(
+                chat.feed(format!("{empty}\n").as_bytes()),
+                Verdict::Pending
+            ));
+        }
+        match chat.feed(b"data: {\"error\":{\"message\":\"chat failed\"}}\n") {
+            Verdict::Failed(reason) => assert_eq!(reason, "chat failed"),
+            _ => panic!("error after empty chat deltas must fail"),
+        }
+        let mut gemini = StreamLines::default();
+        for empty in [
+            r#"data: {"candidates":[{"content":{"parts":[{"text":"","functionCall":null}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"thought":false,"functionCall":{}}]}}]}"#,
+        ] {
+            assert!(matches!(
+                gemini.feed(format!("{empty}\n").as_bytes()),
+                Verdict::Pending
+            ));
+        }
+        match gemini.feed(b"data: {\"error\":{\"message\":\"gemini failed\"}}\n") {
+            Verdict::Failed(reason) => assert_eq!(reason, "gemini failed"),
+            _ => panic!("error after empty gemini parts must fail"),
+        }
+        for answer in [
+            r#"data: {"choices":[{"delta":{"content":" "}}]}"#,
+            r#"data: {"choices":[{"delta":{"content":[{"type":"text","text":"hi"}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"{\"q\":1}"}}]}}]}"#,
+            r#"data: {"choices":[{"delta":{"tool_calls":[{"index":0,"id":"call_1","type":"function","function":{"name":"lookup","arguments":""}}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"text":" "}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"thought":true,"text":""}]}}]}"#,
+            r#"data: {"candidates":[{"content":{"parts":[{"functionCall":{"name":"lookup","args":{}}}]}}]}"#,
+        ] {
+            let mut stream = StreamLines::default();
+            assert!(matches!(
+                stream.feed(format!("{answer}\n").as_bytes()),
+                Verdict::Answer
+            ));
+        }
     }
 
     #[test]
