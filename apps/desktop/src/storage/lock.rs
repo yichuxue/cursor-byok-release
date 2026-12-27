@@ -17,12 +17,8 @@ pub(crate) struct LockHolder {
     pub data_dir: Option<String>,
 }
 
-/// An active file lock released automatically by the OS when dropped.
+/// An active exclusive file lock explicitly unlocked and closed when dropped.
 pub(crate) struct FileLock {
-    #[cfg_attr(
-        not(test),
-        expect(dead_code, reason = "kept open for the lifetime of the OS file lock")
-    )]
     file: File,
     path: PathBuf,
 }
@@ -32,6 +28,22 @@ impl std::fmt::Debug for FileLock {
         f.debug_struct("FileLock")
             .field("path", &self.path)
             .finish_non_exhaustive()
+    }
+}
+
+impl Drop for FileLock {
+    fn drop(&mut self) {
+        // Explicitly release the OS lock before closing the handle: if another
+        // descriptor duplicated or briefly inherited the same open file
+        // description, closing our handle alone would leave the lock held
+        // until that descriptor also closed.
+        if let Err(error) = self.file.unlock() {
+            tracing::warn!(
+                %error,
+                path = %self.path.display(),
+                "could not explicitly unlock file lock on drop"
+            );
+        }
     }
 }
 
@@ -67,20 +79,21 @@ impl FileLock {
         let mut file = options.open(path)?;
         match file.try_lock() {
             Ok(()) => {
+                let mut lock = Self {
+                    file,
+                    path: path.to_path_buf(),
+                };
                 let holder = LockHolder {
                     pid: std::process::id(),
                     data_dir: data_dir.map(|dir| dir.display().to_string()),
                 };
                 let mut payload = serde_json::to_vec(&holder).map_err(io::Error::other)?;
                 payload.push(b'\n');
-                file.set_len(0)?;
-                file.seek(SeekFrom::Start(0))?;
-                file.write_all(&payload)?;
-                file.flush()?;
-                Ok(LockOutcome::Acquired(Self {
-                    file,
-                    path: path.to_path_buf(),
-                }))
+                lock.file.set_len(0)?;
+                lock.file.seek(SeekFrom::Start(0))?;
+                lock.file.write_all(&payload)?;
+                lock.file.flush()?;
+                Ok(LockOutcome::Acquired(lock))
             }
             Err(TryLockError::WouldBlock) => {
                 let holder = read_holder(&mut file);
@@ -171,6 +184,58 @@ mod tests {
             matches!(reacquired, LockOutcome::Acquired(_)),
             "lock must be acquirable again after dropping the first holder"
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn dropping_owner_unlocks_even_while_duplicated_descriptor_remains_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let lock_path = dir.path().join("locks").join("takeover.lock");
+        let data_dir = dir.path().join("data");
+
+        let LockOutcome::Acquired(owner) =
+            FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap()
+        else {
+            panic!("initial acquisition must succeed");
+        };
+
+        // Simulate a duplicated or briefly inherited descriptor referencing
+        // the same open file description as the lock owner.
+        let duplicated = owner.file.try_clone().unwrap();
+
+        let LockOutcome::HeldByOther(holder) =
+            FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap()
+        else {
+            panic!("second opener must be rejected while the owner is alive");
+        };
+        let holder = holder.expect("holder metadata should be readable on Unix");
+        assert_eq!(
+            holder.pid,
+            std::process::id(),
+            "contending opener must see the active owner's PID"
+        );
+
+        drop(owner);
+
+        // Even though `duplicated` still keeps the original open file
+        // description alive, dropping `owner` must have explicitly unlocked it.
+        let LockOutcome::Acquired(replacement) =
+            FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap()
+        else {
+            panic!("new owner must acquire lock after previous owner drops");
+        };
+
+        drop(duplicated);
+
+        assert!(
+            matches!(
+                FileLock::try_acquire(&lock_path, Some(&data_dir)).unwrap(),
+                LockOutcome::HeldByOther(_)
+            ),
+            "replacement owner must hold a real exclusive lock"
+        );
+
+        drop(replacement);
     }
 
     #[test]
