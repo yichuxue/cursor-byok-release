@@ -42,20 +42,22 @@ pub(super) fn resolve_openai_endpoint(
     base_url: &str,
     endpoint: OpenAiImageEndpoint,
 ) -> std::result::Result<String, String> {
-    let stripped = strip_known_chat_suffix(base_url);
+    let mut url =
+        Url::parse(base_url.trim()).map_err(|error| format!("invalid base URL: {error}"))?;
     let suffix = endpoint.suffix();
-    for known in ["/images/generations", "/images/edits"] {
-        if let Some(prefix) = stripped.strip_suffix(known) {
-            return Ok(format!("{prefix}{suffix}"));
-        }
-    }
-    let parsed = Url::parse(stripped).map_err(|error| format!("invalid base URL: {error}"))?;
-    let path = parsed.path().trim_end_matches('/');
-    if path.is_empty() {
-        Ok(format!("{stripped}/v1{suffix}"))
+    let path = strip_known_chat_suffix(url.path());
+    let next_path = if let Some(prefix) = path
+        .strip_suffix("/images/generations")
+        .or_else(|| path.strip_suffix("/images/edits"))
+    {
+        format!("{}{suffix}", prefix.trim_end_matches('/'))
+    } else if path.is_empty() {
+        format!("/v1{suffix}")
     } else {
-        Ok(format!("{stripped}{suffix}"))
-    }
+        format!("{path}{suffix}")
+    };
+    url.set_path(&next_path);
+    Ok(url.into())
 }
 
 fn model_tail(model: &str) -> &str {

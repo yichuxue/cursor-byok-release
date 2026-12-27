@@ -306,6 +306,51 @@ fn gemini_endpoint_resolution_handles_versions_and_proxies() {
 }
 
 #[test]
+fn image_endpoints_preserve_query_and_fragment_without_path_spoofing() {
+    use OpenAiImageEndpoint::{Edits, Generations};
+    let (host, query) = ("https://p.test", "?k=a%20b%2Bc&k=2#h");
+    for (path, kind, want) in [
+        ("/chat/completions", Generations, "/v1/images/generations"),
+        ("/c/chat/completions/", Generations, "/c/images/generations"),
+        ("/v1/images/edits/", Generations, "/v1/images/generations"),
+    ] {
+        let out = resolve_openai_endpoint(&format!("{host}{path}{query}"), kind).unwrap();
+        assert_eq!(out, format!("{host}{want}{query}"), "{path}");
+    }
+    let openai_spoof = "?p=/images/generations#/responses";
+    assert_eq!(
+        resolve_openai_endpoint(&format!("{host}{openai_spoof}"), Edits).unwrap(),
+        format!("{host}/v1/images/edits{openai_spoof}")
+    );
+    for (path, model, want) in [
+        ("/g/chat/completions/", "models/m", "/g/v1beta/models/m"),
+        ("/v1alpha/", "m", "/v1alpha/models/m"),
+        ("/v1/models/", "models/m", "/v1/models/m"),
+        ("/c:generateContent/", "m", "/c"),
+    ] {
+        let out = resolve_gemini_endpoint(&format!("{host}{path}{query}"), model).unwrap();
+        assert_eq!(
+            out,
+            format!("{host}{want}:generateContent{query}"),
+            "{path}"
+        );
+    }
+    let gemini_spoof = "?a=:generateContent#/v1beta";
+    assert_eq!(
+        resolve_gemini_endpoint(&format!("{host}{gemini_spoof}"), "m").unwrap(),
+        format!("{host}/v1beta/models/m:generateContent{gemini_spoof}")
+    );
+    assert!(
+        resolve_openai_endpoint("not a url/images/edits", Edits).is_err(),
+        "invalid OpenAI URL"
+    );
+    assert!(
+        resolve_gemini_endpoint("not a url:generateContent", "m").is_err(),
+        "invalid Gemini URL"
+    );
+}
+
+#[test]
 fn multipart_builder_and_mime_sniffing() {
     assert_eq!(sniff_image_mime(TINY_PNG), "image/png");
     assert_eq!(sniff_image_mime(TINY_JPEG), "image/jpeg");

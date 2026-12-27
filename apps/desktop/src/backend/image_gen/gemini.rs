@@ -26,26 +26,24 @@ pub(super) fn resolve_gemini_endpoint(
     base_url: &str,
     model: &str,
 ) -> std::result::Result<String, String> {
-    let stripped = strip_known_chat_suffix(base_url);
     let clean_model = model.trim().strip_prefix("models/").unwrap_or(model.trim());
     if clean_model.is_empty() {
         return Err("Gemini image model name must not be empty".to_owned());
     }
-    if stripped.ends_with(":generateContent") {
-        return Ok(stripped.to_owned());
-    }
-    let parsed =
-        Url::parse(stripped).map_err(|error| format!("invalid Gemini base URL: {error}"))?;
-    let path = parsed.path().trim_end_matches('/');
-    if path.ends_with("/v1beta") || path.ends_with("/v1") || path.ends_with("/v1alpha") {
-        Ok(format!("{stripped}/models/{clean_model}:generateContent"))
+    let mut url =
+        Url::parse(base_url.trim()).map_err(|error| format!("invalid Gemini base URL: {error}"))?;
+    let path = strip_known_chat_suffix(url.path());
+    let next_path = if path.ends_with(":generateContent") {
+        path.to_owned()
+    } else if path.ends_with("/v1beta") || path.ends_with("/v1") || path.ends_with("/v1alpha") {
+        format!("{path}/models/{clean_model}:generateContent")
     } else if path.ends_with("/models") {
-        Ok(format!("{stripped}/{clean_model}:generateContent"))
+        format!("{path}/{clean_model}:generateContent")
     } else {
-        Ok(format!(
-            "{stripped}/v1beta/models/{clean_model}:generateContent"
-        ))
-    }
+        format!("{path}/v1beta/models/{clean_model}:generateContent")
+    };
+    url.set_path(&next_path);
+    Ok(url.into())
 }
 
 pub(super) async fn generate(
