@@ -104,6 +104,12 @@ test("the guide works identically across desktop platforms and Escape preserves 
   }
 });
 
+const guideNavKeys = ["down", "up", "pagedown", "pageup", "end", "home"] as const;
+
+function expectNear(actual: number, expected: number) {
+  expect(Math.abs(actual - expected)).toBeLessThan(1);
+}
+
 test("a failed gateway does not block help and reopening closes help", async () => {
   const app = await desktop("macos", "en-US", "light", { "fixture.startupFailed": "yes" });
   expect(app.shows("desktop-error")).toBe(true);
@@ -122,4 +128,161 @@ test("a failed gateway does not block help and reopening closes help", async () 
   await app.press("refresh");
   await app.press("status-help");
   expect(app.shows("guide-dialog")).toBe(true);
+});
+
+test("keyboard navigation scrolls the guide with arrows, PageDown/PageUp, End and Home while clamping bounds", async () => {
+  const app = await desktop("macos");
+  await app.setViewport(820, 270);
+  const storage = app.storage();
+  await app.press("status-help");
+  expect(app.shows("guide-dialog")).toBe(true);
+
+  const viewport = app.layout("guide-steps")!;
+  const bottom = viewport.y + viewport.height;
+  const page = Math.max(1, viewport.height - 32);
+  const step1Top = app.layout("guide-step-1")!;
+  const step3Top = app.layout("guide-step-3")!;
+  const scrollOffset = () => step1Top.y - app.layout("guide-step-1")!.y;
+
+  expect(viewport.height).toBeGreaterThan(32);
+  expect(step1Top).toMatchObject({ hidden: false, clipped: false });
+  expect(step3Top.clipped).toBe(true);
+  expect(step3Top.y + step3Top.height).toBeGreaterThan(bottom);
+
+  // Top boundary clamps upward and Home navigation at offset 0.
+  for (const key of ["up", "pageup", "home"] as const) {
+    await app.keyboard.press(key);
+    expect(scrollOffset()).toBe(0);
+  }
+
+  // Arrow keys step by 32pt down and back to the top.
+  await app.keyboard.press("down");
+  const afterDown = scrollOffset();
+  expectNear(afterDown, 32);
+  await app.keyboard.press("up");
+  expect(scrollOffset()).toBe(0);
+  expect(app.layout("guide-step-1")).toMatchObject({ y: step1Top.y, hidden: false, clipped: false });
+
+  // PageDown advances by one page, chains with Down, and PageUp steps back by one page.
+  await app.keyboard.press("pagedown");
+  const afterPageDown = scrollOffset();
+  expect(afterPageDown).toBeGreaterThan(afterDown);
+  expectNear(afterPageDown, page);
+  await app.keyboard.press("down");
+  const afterPageAndDown = scrollOffset();
+  expect(afterPageAndDown).toBeGreaterThan(afterPageDown);
+  expectNear(afterPageAndDown, afterPageDown + 32);
+  await app.keyboard.press("pageup");
+  const afterPageUp = scrollOffset();
+  expect(afterPageUp).toBeGreaterThan(0);
+  expect(afterPageUp).toBeLessThan(afterPageAndDown);
+  expectNear(afterPageUp, afterPageAndDown - page);
+
+  // End jumps to the bottom boundary, reveals step 3, and clamps further downward keys.
+  await app.keyboard.press("end");
+  const endOffset = scrollOffset();
+  expect(endOffset).toBeGreaterThan(afterPageAndDown);
+  const step3AtEnd = app.layout("guide-step-3")!;
+  expect(step3AtEnd).toMatchObject({ hidden: false, clipped: false });
+  expect(step3AtEnd.y).toBeGreaterThanOrEqual(viewport.y);
+  expect(step3AtEnd.y + step3AtEnd.height).toBeLessThanOrEqual(bottom);
+  const step1AtEnd = app.layout("guide-step-1")!;
+  expect(step1AtEnd.clipped).toBe(true);
+  expect(step1AtEnd.y).toBeLessThan(viewport.y);
+  for (const key of ["down", "pagedown", "end"] as const) {
+    await app.keyboard.press(key);
+    expect(scrollOffset()).toBe(endOffset);
+  }
+
+  // Up steps back from the synced bottom offset, and Home returns cleanly to the top.
+  await app.keyboard.press("up");
+  const afterUpFromEnd = scrollOffset();
+  expect(afterUpFromEnd).toBeLessThan(endOffset);
+  expectNear(afterUpFromEnd, endOffset - 32);
+  await app.keyboard.press("home");
+  expect(scrollOffset()).toBe(0);
+  expect(app.layout("guide-step-1")).toMatchObject({ y: step1Top.y, hidden: false, clipped: false });
+  expect(app.layout("guide-step-3")).toMatchObject({ y: step3Top.y, clipped: true });
+
+  // Closing from the bottom and reopening resets both viewport position and tracked offset.
+  await app.keyboard.press("end");
+  expect(scrollOffset()).toBe(endOffset);
+  await app.press("guide-close");
+  expect(app.shows("guide-dialog")).toBe(false);
+  await app.press("status-help");
+  expect(app.shows("guide-dialog")).toBe(true);
+  expect(scrollOffset()).toBe(0);
+  expect(app.layout("guide-step-1")).toMatchObject({ y: step1Top.y, hidden: false, clipped: false });
+  await app.keyboard.press("down");
+  expectNear(scrollOffset(), 32);
+  await app.keyboard.press("escape");
+  expect(app.shows("guide-dialog")).toBe(false);
+  checkOffline(app, storage);
+});
+
+test("closing the guide unbinds its navigation shortcuts and leaves the host window interactive", async () => {
+  const app = await desktop("macos");
+  const overviewStorage = app.storage();
+
+  // Positive control while open, then verify button close unbinds all guide keys.
+  await app.press("status-help");
+  expect(app.shows("guide-dialog")).toBe(true);
+  const whileOpen = app.workCounts();
+  await app.keyboard.press("pagedown");
+  expect(app.workCounts().ops).toBeGreaterThan(whileOpen.ops);
+  await app.press("guide-close");
+  expect(app.shows("guide-dialog")).toBe(false);
+  const afterButtonClose = app.workCounts();
+  for (const key of guideNavKeys) await app.keyboard.press(key);
+  expect(app.workCounts().ops).toBe(afterButtonClose.ops);
+  expect(app.shows("guide-dialog")).toBe(false);
+  checkOffline(app, overviewStorage);
+
+  // Switch to Calls, open and close via Escape, and verify guide shortcuts are unbound.
+  await app.press("nav-calls");
+  expect(app.accessibility("nav-calls")?.selected).toBe(true);
+  expect(app.accessibility("calls-search-mode")?.value).toBe("All fields");
+  const callsStorage = app.storage();
+  await app.press("status-help");
+  expect(app.shows("guide-dialog")).toBe(true);
+  const whileOpenOnCalls = app.workCounts();
+  await app.keyboard.press("end");
+  expect(app.workCounts().ops).toBeGreaterThan(whileOpenOnCalls.ops);
+  await app.keyboard.press("home");
+  await app.keyboard.press("escape");
+  expect(app.shows("guide-dialog")).toBe(false);
+  const afterEscapeClose = app.workCounts();
+  for (const key of guideNavKeys) await app.keyboard.press(key);
+  expect(app.workCounts().ops).toBe(afterEscapeClose.ops);
+  expect(app.accessibility("nav-calls")?.selected).toBe(true);
+  expect(app.accessibility("calls-search-mode")?.value).toBe("All fields");
+  checkOffline(app, callsStorage);
+
+  // Host keyboard controls and navigation remain interactive after closing the guide.
+  await app.press("calls-search-mode");
+  await app.keyboard.press("pagedown");
+  await app.keyboard.press("up");
+  await app.keyboard.press("enter");
+  expect(app.accessibility("calls-search-mode")?.value).toBe("Exact call ID");
+  await app.press("calls-search-mode");
+  await app.keyboard.press("end");
+  await app.keyboard.press("enter");
+  expect(app.accessibility("calls-search-mode")?.value).toBe("Exact session ID");
+  await app.press("calls-search-mode");
+  await app.keyboard.press("home");
+  await app.keyboard.press("down");
+  await app.keyboard.press("pageup");
+  await app.keyboard.press("enter");
+  expect(app.accessibility("calls-search-mode")?.value).toBe("All fields");
+
+  await app.press("nav-models");
+  expect(app.accessibility("nav-models")?.selected).toBe(true);
+  await app.type("models-search", "alpha-1");
+  expect(app.value("models-search")).toBe("alpha-1");
+  expect(app.shows("models-row-alpha")).toBe(true);
+  expect(app.shows("models-row-beta")).toBe(false);
+  expect(app.clipboard()).toBe("unchanged");
+  expect(app.requests()).toEqual([]);
+  expect(app.openedUrls()).toEqual([]);
+  expect(app.dialogs()).toEqual([]);
 });
