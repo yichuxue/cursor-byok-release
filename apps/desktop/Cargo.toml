@@ -22,7 +22,7 @@ futures-util = "0.3"
 hex = "0.4"
 hudsucker = { version = "0.25", features = ["http2"] }
 json5 = "1.3"
-notify = "8"
+notify = "9"
 nsh-core = "=0.9.0"
 # `nsh-base` has no hand-written caller in this crate, but every generated
 # platform entry under `.nsh/rust/` calls `nsh_base::registry()`, so removing it
